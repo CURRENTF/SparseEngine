@@ -421,10 +421,17 @@ def test_deltakv_profile_budget_funds_fixed_pools_and_profile_requests(latent_bi
     manager._get_available_slots_info = lambda: (budget, 2 * 8 * 128 * 2)
     manager.allocate_kv_cache()
 
-    # An independent workload bound: keep the entire profiling prompt in raw
-    # form alongside the allocator's reserved decode scratch, and allow its
-    # latent representation plus all full-layer tokens.
-    assert manager.deltakv_full_num_slots - manager._deltakv_decode_reconstruct_full_reserve >= slots
+    # Prefill stages the full batch, then retains only the raw slots required
+    # by the compressed representation. Decode scratch is unavailable for admission.
+    prompt_lengths = profiling_prefill_chunk_lengths(config)
+    raw_slots = sum(
+        manager.prompt_admission_costs(SimpleNamespace(num_prompt_tokens=length))["deltakv_raw"]
+        for length in prompt_lengths
+    )
+    reconstruct_reserve = manager._deltakv_decode_reconstruct_full_reserve
+    assert manager.deltakv_prefill_staging_num_slots >= sum(prompt_lengths)
+    assert reconstruct_reserve >= config.max_decoding_seqs * config.decode_keep_tokens
+    assert manager.deltakv_full_num_slots - reconstruct_reserve >= raw_slots
     assert manager.deltakv_latent_num_slots >= slots
     assert manager.full_num_slots >= slots
     # Sum actual KV payloads and workspaces, including quantization scales,

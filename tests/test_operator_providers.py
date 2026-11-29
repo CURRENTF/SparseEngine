@@ -49,8 +49,12 @@ from sparseengine.quantization.registry import QuantizationRegistry
 
 
 @pytest.fixture(autouse=True)
-def _mock_sgl_fp8_quantization_contract():
+def _mock_external_provider_contracts():
     with (
+        patch(
+            "sparseengine.kernels.external.sgl.moe.sgl_moe_alignment_support",
+            return_value=(True, "sgl alignment available"),
+        ),
         patch(
             "sparseengine.kernels.external.sgl.moe.sgl_fp8_group_quantization_support",
             return_value=(True, "sgl quant available"),

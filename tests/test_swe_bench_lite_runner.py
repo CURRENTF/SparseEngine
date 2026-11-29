@@ -494,12 +494,12 @@ class SweBenchLiteRunnerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runner = object.__new__(SweBenchLiteRunner)
-            runner.args = Namespace(
-                dataset="SWE-bench/SWE-bench_Lite",
-                split="test",
-                eval_workers=1,
-                eval_timeout=60,
-            )
+            runner.args = build_parser().parse_args([
+                "--stage", "evaluate",
+                "--run-dir", str(root),
+                "--eval-workers", "1",
+                "--eval-timeout", "60",
+            ])
             runner.run_dir = root
             runner.official_dir = root / "official"
             runner.predictions_path = root / "preds_all.json"

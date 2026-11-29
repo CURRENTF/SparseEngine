@@ -200,10 +200,10 @@ class FakeService:
                 else str(matched_tokens)
             )
             headers = {
-                "x-sparseengine-worker": worker,
-                "x-sparseengine-route-reason": "lowest_load_no_prefix_match",
-                "x-sparseengine-sparse-method": method,
-                "x-sparseengine-prefix-matched-tokens": (
+                "x-sparsevllm-worker": worker,
+                "x-sparsevllm-route-reason": "lowest_load_no_prefix_match",
+                "x-sparsevllm-sparse-method": method,
+                "x-sparsevllm-prefix-matched-tokens": (
                     matched_tokens_header
                 ),
             }
@@ -1183,9 +1183,9 @@ class SimulatedDeepResearchTest(unittest.TestCase):
                     },
                 },
                 headers={
-                    "x-sparseengine-worker": "http://snap-worker",
-                    "x-sparseengine-route-reason": "test",
-                    "x-sparseengine-sparse-method": "snapkv",
+                    "x-sparsevllm-worker": "http://snap-worker",
+                    "x-sparsevllm-route-reason": "test",
+                    "x-sparsevllm-sparse-method": "snapkv",
                 },
             )
 
@@ -1225,9 +1225,9 @@ class SimulatedDeepResearchTest(unittest.TestCase):
                     },
                 },
                 headers={
-                    "x-sparseengine-worker": "http://snap-worker",
-                    "x-sparseengine-route-reason": "test",
-                    "x-sparseengine-sparse-method": "snapkv",
+                    "x-sparsevllm-worker": "http://snap-worker",
+                    "x-sparsevllm-route-reason": "test",
+                    "x-sparsevllm-sparse-method": "snapkv",
                 },
             )
 
@@ -1551,10 +1551,10 @@ class SimulatedDeepResearchTest(unittest.TestCase):
                 if payload["sengine_method_preference"] == "snapkv":
                     return response
                 headers = dict(response.headers)
-                headers["x-sparseengine-worker"] = self.main_workers[
+                headers["x-sparsevllm-worker"] = self.main_workers[
                     self.main_request_index
                 ]
-                headers["x-sparseengine-prefix-matched-tokens"] = "0"
+                headers["x-sparsevllm-prefix-matched-tokens"] = "0"
                 self.main_request_index += 1
                 return run.HttpResponse(
                     status=response.status,
@@ -1681,7 +1681,7 @@ class SimulatedDeepResearchTest(unittest.TestCase):
 
             with self.assertRaisesRegex(
                 run.BenchmarkFailed,
-                "invalid x-sparseengine-prefix-matched-tokens",
+                "invalid x-sparsevllm-prefix-matched-tokens",
             ):
                 asyncio.run(
                     run.run_benchmark(
@@ -1760,10 +1760,10 @@ class SimulatedDeepResearchTest(unittest.TestCase):
                     },
                 },
                 headers={
-                    "x-sparseengine-worker": worker,
-                    "x-sparseengine-route-reason": "test",
-                    "x-sparseengine-sparse-method": method,
-                    "x-sparseengine-prefix-matched-tokens": str(
+                    "x-sparsevllm-worker": worker,
+                    "x-sparsevllm-route-reason": "test",
+                    "x-sparsevllm-sparse-method": method,
+                    "x-sparsevllm-prefix-matched-tokens": str(
                         matched_tokens
                     ),
                 },

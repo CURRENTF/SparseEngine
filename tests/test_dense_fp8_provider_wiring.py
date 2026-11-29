@@ -7,6 +7,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from sparseengine.distributed import ParallelContext, ParallelGroup
 from sparseengine.models.llama import LlamaForCausalLM
 from sparseengine.models.qwen2 import Qwen2ForCausalLM
 from sparseengine.models.qwen3 import Qwen3ForCausalLM
@@ -16,12 +17,16 @@ from fp8_reference import fp8_blockwise_linear_reference
 from sparseengine.utils.loader import load_model
 
 
-def _parallel_context() -> SimpleNamespace:
-    return SimpleNamespace(
-        attn_tp_rank=0,
-        attn_tp_size=1,
-        attn_tp=SimpleNamespace(all_reduce=lambda tensor: tensor),
+@pytest.fixture
+def tp1_context(monkeypatch) -> ParallelContext:
+    group = ParallelGroup(process_group=None, ranks=(0,), rank=0, size=1)
+    context = ParallelContext(
+        world=group, attn_dp=group, attn_tp=group, moe_ep=group, moe_tp=group
     )
+    monkeypatch.setattr(
+        "sparseengine.distributed.parallel_context._PARALLEL_CONTEXT", context
+    )
+    return context
 
 
 def _dense_config(model_name: str) -> SimpleNamespace:
@@ -109,40 +114,25 @@ def _block_fp8_checkpoint(model) -> dict[str, torch.Tensor]:
 
 
 @pytest.mark.parametrize(
-    ("module_name", "model_type", "model_name"),
+    ("model_type", "model_name"),
     [
-        ("llama", LlamaForCausalLM, "Llama"),
-        ("qwen2", Qwen2ForCausalLM, "Qwen2"),
-        ("qwen3", Qwen3ForCausalLM, "Qwen3"),
+        (LlamaForCausalLM, "Llama"),
+        (Qwen2ForCausalLM, "Qwen2"),
+        (Qwen3ForCausalLM, "Qwen3"),
     ],
 )
+@pytest.mark.usefixtures("tp1_context")
 def test_dense_models_bind_all_fp8_projections_through_shared_registry(
-    module_name,
     model_type,
     model_name,
 ):
     config = _dense_config(model_name)
-    context = _parallel_context()
     provider = Mock(name="bound_fp8_linear")
 
-    with (
-        patch(
-            f"sparseengine.models.{module_name}.get_parallel_context",
-            return_value=context,
-        ),
-        patch(
-            "sparseengine.layers.linear.get_parallel_context",
-            return_value=context,
-        ),
-        patch(
-            "sparseengine.layers.embed_head.get_parallel_context",
-            return_value=context,
-        ),
-        patch(
-            "sparseengine.layers.linear.QuantizationRegistry.resolve_linear_provider",
-            return_value=provider,
-        ) as resolve_provider,
-    ):
+    with patch(
+        "sparseengine.layers.linear.QuantizationRegistry.resolve_linear_provider",
+        return_value=provider,
+    ) as resolve_provider:
         model = model_type(config)
 
     layer = model.model.layers[0]
@@ -167,37 +157,22 @@ def test_dense_models_bind_all_fp8_projections_through_shared_registry(
 
 
 @pytest.mark.parametrize(
-    ("module_name", "model_type", "model_name"),
+    ("model_type", "model_name"),
     [
-        ("llama", LlamaForCausalLM, "Llama"),
-        ("qwen2", Qwen2ForCausalLM, "Qwen2"),
+        (LlamaForCausalLM, "Llama"),
+        (Qwen2ForCausalLM, "Qwen2"),
     ],
 )
+@pytest.mark.usefixtures("tp1_context")
 def test_new_dense_fp8_models_load_shared_packed_weight_contract(
     tmp_path,
-    module_name,
     model_type,
     model_name,
 ):
     config = _dense_config(model_name)
-    context = _parallel_context()
-    with (
-        patch(
-            f"sparseengine.models.{module_name}.get_parallel_context",
-            return_value=context,
-        ),
-        patch(
-            "sparseengine.layers.linear.get_parallel_context",
-            return_value=context,
-        ),
-        patch(
-            "sparseengine.layers.embed_head.get_parallel_context",
-            return_value=context,
-        ),
-        patch(
-            "sparseengine.layers.linear.QuantizationRegistry.resolve_linear_provider",
-            return_value=Mock(side_effect=fp8_blockwise_linear_reference),
-        ),
+    with patch(
+        "sparseengine.layers.linear.QuantizationRegistry.resolve_linear_provider",
+        return_value=Mock(side_effect=fp8_blockwise_linear_reference),
     ):
         model = model_type(config)
 
@@ -246,20 +221,18 @@ def test_new_dense_fp8_models_load_shared_packed_weight_contract(
 
 
 @pytest.mark.parametrize(
-    ("module_name", "model_type", "model_name"),
+    ("model_type", "model_name"),
     [
-        ("llama", LlamaForCausalLM, "Llama"),
-        ("qwen2", Qwen2ForCausalLM, "Qwen2"),
+        (LlamaForCausalLM, "Llama"),
+        (Qwen2ForCausalLM, "Qwen2"),
     ],
 )
 def test_dense_mha_models_build_and_bind_full_attention_provider(
-    module_name,
     model_type,
     model_name,
+    tp1_context,
 ):
     config = _dense_config(model_name)
-    context = _parallel_context()
-    context.attn_tp_size = 1
     engine_config = SimpleNamespace(sparse_method="vanilla")
     engine_config.max_decoding_seqs = 64
     engine_config.decode_graph = True
@@ -281,13 +254,13 @@ def test_dense_mha_models_build_and_bind_full_attention_provider(
     full_attention.bind.side_effect = bind_full_attention
 
     with patch(
-        f"sparseengine.models.{module_name}.build_mha_full_attention_provider",
+        "sparseengine.models.standard_mha.build_mha_full_attention_provider",
         return_value=full_attention,
     ) as build_full_attention:
         kwargs = model_type.build_runtime_kwargs(
             config,
             engine_config=engine_config,
-            parallel_context=context,
+            parallel_context=tp1_context,
             device=torch.device("cpu"),
         )
 
@@ -302,23 +275,9 @@ def test_dense_mha_models_build_and_bind_full_attention_provider(
         runtime_config=engine_config,
     )
 
-    with (
-        patch(
-            f"sparseengine.models.{module_name}.get_parallel_context",
-            return_value=context,
-        ),
-        patch(
-            "sparseengine.layers.linear.get_parallel_context",
-            return_value=context,
-        ),
-        patch(
-            "sparseengine.layers.embed_head.get_parallel_context",
-            return_value=context,
-        ),
-        patch(
-            "sparseengine.layers.linear.QuantizationRegistry.resolve_linear_provider",
-            return_value=Mock(name="bound_fp8_linear"),
-        ),
+    with patch(
+        "sparseengine.layers.linear.QuantizationRegistry.resolve_linear_provider",
+        return_value=Mock(name="bound_fp8_linear"),
     ):
         model = model_type(
             config,

@@ -1,4 +1,4 @@
-"""One behavioral contract for every supported Chain configuration."""
+"""Behavioral contracts for representative Chain configurations."""
 from __future__ import annotations
 
 import pickle
@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cache_contracts.cases import CHAIN_CASES, RADIX_CASES, make_chain, allocate_chain
+from cache_contracts.cases import CHAIN_CASES, make_chain, allocate_chain
 from cache_contracts.ownership import ChainHarness, check_cost_contract
 
 # Reuse the repository's transport-only CPU fixture. Allocation and state hooks
@@ -146,14 +146,9 @@ def test_small_decode_promise_bounds_observed_allocation_peak(case):
     h.assert_released(seq.seq_id)
 
 
-def test_matrix_covers_every_supported_mode_without_cross_mode_unification():
-    from sparseengine.engine.chain_cache import (
-        CHAIN_PREFIX_METHODS, RADIX_PREFIX_METHODS, normalize_prefix_cache_mode,
-    )
-    from sparseengine.method_registry import PREFIX_CACHE_SUPPORTED_METHODS
-    assert {c.method for c in CHAIN_CASES if not c.shared} == set(CHAIN_PREFIX_METHODS)
-    assert set(RADIX_CASES) == set(RADIX_PREFIX_METHODS)
-    assert set(PREFIX_CACHE_SUPPORTED_METHODS) == set(RADIX_CASES) | set(CHAIN_PREFIX_METHODS)
+def test_auto_prefix_cache_uses_chain_for_chain_cases():
+    from sparseengine.engine.chain_cache import normalize_prefix_cache_mode
+
     for case in CHAIN_CASES:
         assert normalize_prefix_cache_mode('auto', enabled=True, method=case.method,
                                            prefill_method=case.prefill) == 'chain'

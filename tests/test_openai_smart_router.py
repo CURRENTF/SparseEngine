@@ -744,8 +744,8 @@ class OpenAISmartRouterTest(unittest.TestCase):
             )
         )
 
-        self.assertEqual(response.headers["x-sparseengine-worker"], "http://worker-a")
-        self.assertEqual(response.headers["x-sparseengine-route-reason"], "target_worker")
+        self.assertEqual(response.headers["x-sparsevllm-worker"], "http://worker-a")
+        self.assertEqual(response.headers["x-sparsevllm-route-reason"], "target_worker")
 
     def test_streaming_upstream_http_error_is_returned_before_sse_response(self):
         from sparseengine.entrypoints.openai import smart_router
@@ -785,8 +785,8 @@ class OpenAISmartRouterTest(unittest.TestCase):
 
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.body, b'{"error":"bad request"}')
-        self.assertEqual(response.headers["x-sparseengine-worker"], "http://worker-a")
-        self.assertEqual(response.headers["x-sparseengine-route-reason"], "target_worker")
+        self.assertEqual(response.headers["x-sparsevllm-worker"], "http://worker-a")
+        self.assertEqual(response.headers["x-sparsevllm-route-reason"], "target_worker")
         self.assertEqual(router.workers[0].local_inflight, 0)
 
     def test_responses_streaming_transparently_forwards_sse_bytes(self):
@@ -849,8 +849,8 @@ class OpenAISmartRouterTest(unittest.TestCase):
         response, chunks = asyncio.run(run_request())
 
         self.assertEqual(b"".join(chunks), b'event: response.created\ndata: {"type":"response.created"}\n\ndata: [DONE]\n\n')
-        self.assertEqual(response.headers["x-sparseengine-worker"], "http://worker-a")
-        self.assertEqual(response.headers["x-sparseengine-route-reason"], "target_worker")
+        self.assertEqual(response.headers["x-sparsevllm-worker"], "http://worker-a")
+        self.assertEqual(response.headers["x-sparsevllm-route-reason"], "target_worker")
         self.assertEqual(response.headers["content-type"], "text/event-stream")
         self.assertTrue(upstream_response.closed)
         self.assertEqual(router.workers[0].local_inflight, 0)

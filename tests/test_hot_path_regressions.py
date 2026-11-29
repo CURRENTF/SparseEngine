@@ -58,7 +58,7 @@ def test_prefill_skipped_requests_survive_admission_exception(monkeypatch):
     scheduler = make_scheduler('all_chunked')
     skipped, selected = request(), request()
     scheduler.waiting = deque([skipped, selected])
-    monkeypatch.setattr(scheduler, '_prefill_mode_order', lambda: [('chunked', None)])
+    monkeypatch.setattr(scheduler, '_prefill_mode_order', lambda: [(0, 'chunked', None)])
     monkeypatch.setattr(scheduler, '_prefill_batch_key', lambda seq: ('other' if seq is skipped else 'chunked', None))
     def fail(*args):
         raise RuntimeError('admission failed')
@@ -150,7 +150,7 @@ def test_prefill_incompatible_prefix_is_scanned_once_and_stays_ordered(monkeypat
         reads += 1
         return ('chunked', seq.num_prompt_tokens)
     # Exercise a later compatibility bucket after an earlier bucket was deferred.
-    monkeypatch.setattr(scheduler, '_prefill_mode_order', lambda: [('chunked', 1)])
+    monkeypatch.setattr(scheduler, '_prefill_mode_order', lambda: [(0, 'chunked', 1)])
     monkeypatch.setattr(scheduler, '_prefill_batch_key', key)
     batch, prefill, _ = scheduler.schedule()
     assert prefill and batch == eligible[:64]

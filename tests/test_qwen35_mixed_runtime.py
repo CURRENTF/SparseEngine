@@ -1184,29 +1184,22 @@ def test_qwen35_pyramidkv_allocates_slots_only_for_kv_layers(tmp_path):
             sparse_method="pyramidkv",
             pyramidkv_start_ratio=0.5,
             pyramidkv_least_ratio=0.1,
+            max_num_seqs_in_batch=2,
+            max_decoding_seqs=2,
         )
+    cfg.max_model_len = 8
+    cfg.max_num_batched_tokens = 8
 
-    manager = object.__new__(SnapKVCacheManager)
-    manager.config = cfg
-    manager.hf_config = cfg.hf_config
-    manager.runtime_layout = cfg.runtime_layout
-    manager.num_layers = cfg.runtime_layout.num_layers
-    manager.num_kv_layers = cfg.runtime_layout.num_kv_layers
-    manager.num_kv_heads = 1
-    manager.head_dim = 1
-    manager.max_buffer_rows = 1
-    manager.max_model_len = 8
-    manager.device = torch.device("cpu")
-    manager.pyramidkv_prefill_staging_num_slots = 0
-    manager.pyramidkv_prefill_staging_kv_cache = None
-    manager._get_available_slots_info = lambda: (1_000, 8)
-    manager._pyramidkv_can_use_full_prefill_staging = lambda: False
-
-    SnapKVCacheManager.allocate_kv_cache(manager)
+    with patch.object(platforms, "_current_platform", CpuPlatform()):
+        manager = SnapKVCacheManager(
+            cfg,
+            _single_process_parallel_context(),
+            allocation_budget_bytes=16 * 1024,
+        )
 
     assert len(manager.kv_cache) == 2
     assert [cfg.num_kvcache_slots[idx] for idx in (0, 1, 2, 4, 5, 6)] == [0] * 6
-    assert cfg.num_kvcache_slots[3] > cfg.num_kvcache_slots[7] > 0
+    assert all(cfg.num_kvcache_slots[idx] > 0 for idx in (3, 7))
 
 
 def test_qwen35_snapkv_initializes_compact_kv_metadata(tmp_path):

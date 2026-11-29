@@ -39,10 +39,10 @@ VALID_STATUSES = {
     "skipped_by_policy",
 }
 ROUTE_HEADERS = {
-    "worker": "x-sparseengine-worker",
-    "reason": "x-sparseengine-route-reason",
-    "method": "x-sparseengine-sparse-method",
-    "prefix_matched_tokens": "x-sparseengine-prefix-matched-tokens",
+    "worker": "x-sparsevllm-worker",
+    "reason": "x-sparsevllm-route-reason",
+    "method": "x-sparsevllm-sparse-method",
+    "prefix_matched_tokens": "x-sparsevllm-prefix-matched-tokens",
 }
 DEFAULT_ARTICLE_TOKEN_BUCKETS = (
     (60, 1_000, 8_000),

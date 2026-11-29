@@ -163,9 +163,9 @@ def call_completion(router_url: str, payload: dict[str, Any], *, timeout_s: floa
     lower_headers = {key.lower(): value for key, value in headers.items()}
     return {
         "headers": {
-            "worker": lower_headers.get("x-sparseengine-worker"),
-            "reason": lower_headers.get("x-sparseengine-route-reason"),
-            "method": lower_headers.get("x-sparseengine-sparse-method"),
+            "worker": lower_headers.get("x-sparsevllm-worker"),
+            "reason": lower_headers.get("x-sparsevllm-route-reason"),
+            "method": lower_headers.get("x-sparsevllm-sparse-method"),
         },
         "usage": body.get("usage"),
         "choice_count": len(body.get("choices", [])),

@@ -284,9 +284,15 @@ def test_mha_resolver_prefers_sgl_fa3_for_decode_graph_on_supported_sm90() -> No
     assert plan.block_n > 0
     from unittest.mock import patch
 
-    with patch(
-        "sparseengine.operators.decode_attention.sgl_fa3_device_support",
-        return_value=(True, "available"),
+    with (
+        patch(
+            "sparseengine.operators.decode_attention.sgl_fa3_device_support",
+            return_value=(True, "available"),
+        ),
+        patch(
+            "sparseengine.operators.decode_attention.flashinfer_paged_decode_support",
+            return_value=(True, "available"),
+        ),
     ):
         resolved = OpResolver(DECODE_ATTENTION_REGISTRY).resolve(spec, caps)
     assert resolved.provider.name == "sgl_fa3_paged_decode_sm90"

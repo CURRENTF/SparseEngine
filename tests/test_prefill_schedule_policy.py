@@ -3442,7 +3442,7 @@ class DeltaKVFullPrefillStagingTest(unittest.TestCase):
         manager._deltakv_long_prefill_offload_is_last_chunk = False
         return manager
 
-    def test_raw_full_layer_short_prefill_uses_persistent_slots(self):
+    def test_short_prefill_keeps_full_layers_persistent_and_stages_sparse_layers(self):
         manager = self._make_raw_deltakv_prefill_manager()
         seq = seq_with_len(2)
         seq.current_chunk_size = 2
@@ -3458,7 +3458,7 @@ class DeltaKVFullPrefillStagingTest(unittest.TestCase):
         )
         torch.testing.assert_close(
             manager.deltakv_layer_batch_states.slot_mapping,
-            manager.sparse_layer_raw_slots_map[row_idx, :2],
+            torch.arange(2, dtype=torch.int32),
         )
 
     def test_raw_full_layer_long_offload_staging_uses_persistent_slots(self):

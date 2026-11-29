@@ -59,8 +59,8 @@ def test_pool_layout_lifetime_and_pointer_binding(allow_packing):
 
 def test_indexed_transfer_rejects_unpinned_or_unsupported_components():
     # The generic binding no longer relies on OmniKV config to reject bad inputs.
-    with pytest.raises(ValueError, match="FP16/BF16"):
-        make_pointer_table([torch.empty(4, dtype=torch.float32)], device="cuda")
+    with pytest.raises(ValueError, match="Indexed host transfers require"):
+        make_pointer_table([torch.empty(4, dtype=torch.int64)], device="cuda")
     with pytest.raises(ValueError, match="pinned"):
         make_pointer_table([torch.empty(4, dtype=torch.float16)], device="cuda")
     with pytest.raises(ValueError, match="CUDA device"):

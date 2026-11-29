@@ -57,6 +57,9 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
 
+      - name: Check out the pinned LongBench v2 test oracle
+        run: git submodule update --init --depth 1 benchmark/long_bench_v2/upstream
+
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
