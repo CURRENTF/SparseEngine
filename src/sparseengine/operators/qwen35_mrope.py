@@ -3,10 +3,33 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+import sparseengine.platforms as platforms
 from sparseengine.layers.rotary_embedding import (
     apply_rotary_emb,
     get_rope,
 )
+from sparseengine.platforms.interface import PlatformEnum
+
+
+def resolve_qwen35_decode_attention_ops(dtype: torch.dtype, *, cuda_graph: bool):
+    if not platforms.current_platform.is_cuda_alike():
+        return None, None
+    caps = platforms.current_platform.get_device_caps(torch.cuda.current_device())
+    if (
+        caps.platform != PlatformEnum.CUDA
+        or not caps.supports_triton
+        or (cuda_graph and not caps.supports_graph_capture)
+        or dtype not in (torch.bfloat16, torch.float16)
+        or (dtype == torch.bfloat16 and not caps.supports_bfloat16)
+    ):
+        return None, None
+
+    from sparseengine.kernels.triton.qwen3_5.decode_attention_pointwise import (
+        fused_qk_norm_rope,
+        fused_sigmoid_gate,
+    )
+
+    return fused_qk_norm_rope, fused_sigmoid_gate
 
 
 class Qwen35MRotaryEmbedding(nn.Module):

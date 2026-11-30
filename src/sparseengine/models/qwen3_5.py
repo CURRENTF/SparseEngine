@@ -31,7 +31,10 @@ from sparseengine.operators.gate_up_swiglu import (
     resolve_gate_up_swiglu_provider,
 )
 from sparseengine.layers.rotary_embedding import apply_partial_rotary_emb, get_rope
-from sparseengine.operators.qwen35_mrope import Qwen35MRotaryEmbedding
+from sparseengine.operators.qwen35_mrope import (
+    Qwen35MRotaryEmbedding,
+    resolve_qwen35_decode_attention_ops,
+)
 from sparseengine.layers.embed_head import VocabParallelEmbedding, ParallelLMHead
 from sparseengine.utils.context import get_context
 from sparseengine.utils.log import logger
@@ -279,6 +282,9 @@ class Qwen35FullAttention(nn.Module):
         self.attn = Attention(self.num_heads, self.head_dim, self.scaling, self.num_kv_heads)
         self.q_norm = Qwen35RMSNorm(self.head_dim, eps=float(getattr(config, "rms_norm_eps", 1.0e-6)))
         self.k_norm = Qwen35RMSNorm(self.head_dim, eps=float(getattr(config, "rms_norm_eps", 1.0e-6)))
+        self.decode_qk_norm_rope, self.decode_attention_gate = resolve_qwen35_decode_attention_ops(
+            config.dtype, cuda_graph=bool(getattr(config, "decode_graph", False))
+        )
 
     def _o_proj_chunked(
         self, x: torch.Tensor, chunk_buffer: torch.Tensor
@@ -297,20 +303,33 @@ class Qwen35FullAttention(nn.Module):
         context = get_context()
         layer_idx = context.now_layer_idx
         cache_manager = context.cache_manager
-        pre_rope_k = k
-        cache_manager.save_raw_kv_if_needed(layer_idx, pre_rope_k, v)
-        q = self.q_norm(q)
-        k = self.k_norm(k)
-        q, k = (
-            self.rotary_emb(positions, q, k)
-            if isinstance(self.rotary_emb, Qwen35MRotaryEmbedding)
-            else apply_partial_rotary_emb(
-                self.rotary_emb, positions, q, k, self.rotary_dim
+        cache_manager.save_raw_kv_if_needed(layer_idx, k, v)
+        mrope = isinstance(self.rotary_emb, Qwen35MRotaryEmbedding)
+        if (
+            not context.is_prefill
+            and self.decode_qk_norm_rope is not None
+            and getattr(cache_manager, "position_remapper", None) is None
+        ):
+            rope = self.rotary_emb.text_rope if mrope else self.rotary_emb
+            q, k = self.decode_qk_norm_rope(
+                q, k, self.q_norm.weight, self.k_norm.weight, self.q_norm.eps, self.k_norm.eps,
+                rope.cos_sin_cache, positions, self.rotary_emb.sections if mrope else None,
             )
-        )
+        else:
+            q, k = self.q_norm(q), self.k_norm(k)
+            q, k = (
+                self.rotary_emb(positions, q, k)
+                if mrope
+                else apply_partial_rotary_emb(
+                    self.rotary_emb, positions, q, k, self.rotary_dim
+                )
+            )
         cache_manager.save_rope_kv_if_needed(layer_idx, k, v)
-        o = self.attn(q, k, v)
-        o = o.flatten(1, -1) * torch.sigmoid(gate)
+        o = self.attn(q, k, v).flatten(1, -1)
+        if not context.is_prefill and self.decode_attention_gate is not None:
+            o = self.decode_attention_gate(o, gate)
+        else:
+            o = o * torch.sigmoid(gate)
         return self._o_proj_chunked(o, hidden_states)
 
 

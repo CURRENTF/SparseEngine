@@ -62,9 +62,56 @@ GATE_UP_SWIGLU_REGISTRY: OpRegistry[
     GateUpSwiGLUOpSpec, GateUpSwiGLUProvider
 ] = OpRegistry(
     "gate/up SwiGLU",
-    portfolio=PortfolioPolicy(repo_portable=("native",)),
+    portfolio=PortfolioPolicy(repo_portable=("triton_silu_and_mul", "native")),
     profile_order=("h20_gate_up_dispatch_plan",),
 )
+
+
+@GATE_UP_SWIGLU_REGISTRY.register_atomic(ProviderRole.REPO_PORTABLE)
+class TritonGateUpSwiGLUProvider(GateUpSwiGLUProvider):
+    name = "triton_silu_and_mul"
+
+    def __init__(self) -> None:
+        from sparseengine.kernels.triton.silu_and_mul import silu_and_mul_fwd
+
+        self._silu_and_mul = silu_and_mul_fwd
+
+    @classmethod
+    def supports(cls, spec: GateUpSwiGLUOpSpec, caps: DeviceCaps) -> SupportResult:
+        if caps.platform != PlatformEnum.CUDA or not caps.supports_triton:
+            return SupportResult.unsupported("requires CUDA with Triton")
+        if spec.cuda_graph and not caps.supports_graph_capture:
+            return SupportResult.unsupported("device does not support CUDA Graph capture")
+        if spec.activation_dtype not in (torch.bfloat16, torch.float16):
+            return SupportResult.unsupported("requires BF16 or FP16 activations")
+        if spec.activation_dtype == torch.bfloat16 and not caps.supports_bfloat16:
+            return SupportResult.unsupported("device does not support BF16")
+        return SupportResult.yes()
+
+    def binding_metadata(self) -> dict[str, object]:
+        return {
+            **super().binding_metadata(),
+            "implementation_source": "repo_triton",
+            "kernel_path": "triton.silu_and_mul.silu_and_mul_fwd",
+        }
+
+    def run(
+        self,
+        spec: GateUpSwiGLUOpSpec,
+        inputs: torch.Tensor,
+        projection,
+    ) -> torch.Tensor:
+        del spec
+        packed = projection(inputs)
+        width = packed.shape[-1] // 2
+        # Preserve the activation-dtype rounding after SiLU while materializing
+        # the dense output the down projection requires in the same launch.
+        output = packed.new_empty((*packed.shape[:-1], width))
+        if output.numel():
+            self._silu_and_mul(
+                packed.reshape(-1, packed.shape[-1]), output=output.view(-1, width)
+            )
+        return output
 
 
 @GATE_UP_SWIGLU_REGISTRY.register_atomic(ProviderRole.REPO_PORTABLE)
