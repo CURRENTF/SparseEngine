@@ -78,7 +78,6 @@ include = ["sparseengine*"]
 sparseengine = [
     "configs/profiles/*.json",
     "kernels/triton/profiles/*.json",
-    "operators/profiles/*.json",
     "kernels/external/sgl/v4_compression/LICENSE",
     "kernels/external/sgl/v4_compression/NOTICE",
     "kernels/external/sgl/v4_compression/csrc/deepseek_v4/*.cuh",

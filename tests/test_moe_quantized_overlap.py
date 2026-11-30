@@ -7,7 +7,8 @@ from torch import nn
 import torch.nn.functional as F
 
 from sparseengine.operators.fp8_linear import (
-    Fp8LinearProvider, Fp8LinearDispatchRoute, Sm120Fp8LinearDispatchPlan,
+    FlashInferGroupwiseSm120Fp8LinearProvider,
+    Fp8LinearProvider,
     _sm120_activation_buffers,
 )
 from sparseengine.operators.moe_execution import prepare_model_moe_execution
@@ -27,29 +28,26 @@ def test_activation_scratch_reuses_within_lane_but_not_across_branches():
         assert torch.all(left.float() == 2)
 
 
-def test_shared_lane_reaches_linear_dispatch_routes_and_packed_projections():
+def test_shared_lane_reaches_fp8_linear_and_packed_projections():
     from sparseengine.layers.linear import LinearBase
     from sparseengine.layers.packed_moe import PackedMoeExperts
     from sparseengine.operators.moe import MoeProvider
 
-    # Exercise real ownership hooks without requiring GPU provider resolution.
-    plan = object.__new__(Sm120Fp8LinearDispatchPlan)
-    Fp8LinearProvider.__init__(plan)
-    plan.routes = (Fp8LinearDispatchRoute(0, None, Fp8LinearProvider()),)
+    provider = FlashInferGroupwiseSm120Fp8LinearProvider()
     linear = object.__new__(LinearBase)
     nn.Module.__init__(linear)
-    linear.quant_provider = plan
+    linear.quant_provider = provider
     packed = object.__new__(PackedMoeExperts)
     nn.Module.__init__(packed)
     packed.provider = MoeProvider()
     projection = Fp8LinearProvider()
     packed.provider._shared_projections = ((projection, None, None),)
     bind_module_workspace_lane(nn.ModuleList([linear, packed]), "shared")
-    assert plan.routes[0].provider.workspace_lane == "shared"
+    assert provider.workspace_lane == "shared"
     assert projection.workspace_lane == "shared"
-    plan.routes[0].provider._workspace_used = True
+    provider._workspace_used = True
     with pytest.raises(RuntimeError, match="before warmup"):
-        plan.bind_workspace_lane("late")
+        provider.bind_workspace_lane("late")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

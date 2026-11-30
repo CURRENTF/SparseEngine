@@ -13,7 +13,7 @@ from sparseengine.kernels.external.support import (
     RequiredExternalKernelFamilyError,
 )
 
-_VERSION_REQUIREMENT = ">=0.6.18.post1,<0.7"
+_VERSION_REQUIREMENT = ">=0.6.18.post1,<0.8"
 _SUPPORTED_VERSIONS = SpecifierSet(_VERSION_REQUIREMENT)
 _DISTRIBUTION = "flashinfer-python"
 
@@ -49,7 +49,7 @@ def flashinfer_kernel_metadata_health() -> KernelFamilyHealth:
         parsed = Version(version)
     except InvalidVersion:
         parsed = None
-    if parsed is None or parsed not in _SUPPORTED_VERSIONS:
+    if parsed is None or not _SUPPORTED_VERSIONS.contains(parsed, prereleases=False):
         return KernelFamilyHealth(
             _DISTRIBUTION,
             KernelFamilyState.BROKEN,

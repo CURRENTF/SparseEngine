@@ -11,32 +11,14 @@ from sparseengine.kernels.external.flashinfer.support import (
 )
 from sparseengine.kernels.external.support import ExternalKernelContractError
 
-_SM90_ARGUMENTS = (
-    "input",
-    "weight",
-    "input_scale",
-    "weight_scale",
-    "out",
-    "out_dtype",
-)
-_GROUPWISE_ARGUMENTS = (
-    "a",
-    "b",
-    "a_scale",
-    "b_scale",
-    "scale_major_mode",
-    "mma_sm",
-    "scale_granularity_mnk",
-    "out",
-    "out_dtype",
-    "backend",
-)
-
-
-def _require_callable(name: str, arguments: tuple[str, ...], feature: str):
+def _require_callable(
+    name: str,
+    positional: tuple[str, ...],
+    keywords: tuple[str, ...],
+    feature: str,
+):
     try:
         function = getattr(importlib.import_module("flashinfer.gemm"), name)
-        actual_arguments = tuple(inspect.signature(function).parameters)
     except Exception as error:
         raise ExternalKernelContractError(
             "flashinfer-python",
@@ -49,12 +31,19 @@ def _require_callable(name: str, arguments: tuple[str, ...], feature: str):
             feature,
             f"flashinfer.gemm.{name} is not callable",
         )
-    if actual_arguments != arguments:
+    try:
+        signature = inspect.signature(function)
+        bound = signature.bind(*positional, **dict.fromkeys(keywords))
+        if any(bound.arguments.get(name) != name for name in positional):
+            raise TypeError(f"expected positional operands {positional}")
+        if not bound.arguments.keys() >= set(keywords):
+            raise TypeError(f"expected keyword parameters {keywords}")
+    except (TypeError, ValueError) as error:
         raise ExternalKernelContractError(
             "flashinfer-python",
             feature,
-            f"unsupported schema: {actual_arguments}",
-        )
+            f"unsupported schema for flashinfer.gemm.{name}: {error}",
+        ) from error
     return function
 
 
@@ -63,7 +52,12 @@ def _sm90_fp8_linear_op():
     feature = "SM90 block-scale FP8 Linear"
     _, reason = flashinfer_kernel_support(feature)
     return (
-        _require_callable("fp8_blockscale_gemm_sm90", _SM90_ARGUMENTS, feature),
+        _require_callable(
+            "fp8_blockscale_gemm_sm90",
+            ("input", "weight"),
+            ("weight_scale", "out_dtype"),
+            feature,
+        ),
         reason,
     )
 
@@ -73,7 +67,12 @@ def _sm120_groupwise_fp8_linear_op():
     feature = "SM120 groupwise FP8 Linear"
     _, reason = flashinfer_kernel_support(feature)
     return (
-        _require_callable("gemm_fp8_nt_groupwise", _GROUPWISE_ARGUMENTS, feature),
+        _require_callable(
+            "gemm_fp8_nt_groupwise",
+            ("a", "b", "a_scale", "b_scale"),
+            ("scale_major_mode", "scale_granularity_mnk", "out_dtype", "backend"),
+            feature,
+        ),
         reason,
     )
 

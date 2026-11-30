@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
-from functools import lru_cache
-from importlib.resources import files
 from threading import Lock
 
 import torch
@@ -14,13 +11,11 @@ from sparseengine.operators.registry import (
     OpRegistry,
     OpResolver,
     PortfolioPolicy,
-    ProfileMatch,
     ProviderRole,
     SupportResult,
     runtime_version_at_least,
 )
 from sparseengine.platforms.interface import DeviceCaps, PlatformEnum
-from sparseengine.utils.device_name import device_name_contains
 
 
 @dataclass(frozen=True)
@@ -150,7 +145,6 @@ FP8_LINEAR_REGISTRY: OpRegistry[Fp8LinearSpec, Fp8LinearProvider] = OpRegistry(
         ),
         repo_portable=("triton",),
     ),
-    profile_order=("sm120_fp8_linear_dispatch_plan",),
 )
 
 
@@ -280,148 +274,6 @@ def _sm120_activation_buffers(
 def _sm120_activation_workspace(inputs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     _, quantized, scales = _sm120_activation_buffers(inputs)
     return quantized, scales
-
-_SM120_FP8_LINEAR_PROFILE_RESOURCE = "profiles/sm120_fp8_linear.json"
-
-
-@lru_cache(maxsize=1)
-def _load_sm120_fp8_linear_profile() -> tuple[
-    dict[str, object],
-    dict[tuple[int, int], int],
-]:
-    resource = files("sparseengine.operators").joinpath(
-        _SM120_FP8_LINEAR_PROFILE_RESOURCE
-    )
-    try:
-        payload = json.loads(resource.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise RuntimeError(
-            "Failed to load SM120 FP8 Linear profile "
-            f"{_SM120_FP8_LINEAR_PROFILE_RESOURCE}: {error}"
-        ) from error
-    if not isinstance(payload, dict) or payload.get("schema_version") != 1:
-        raise RuntimeError("Unsupported SM120 FP8 Linear profile schema.")
-    expected_device = {
-        "device_name_keyword": "RTX PRO 6000",
-        "compute_capability": [12, 0],
-    }
-    expected_contract = {
-        "activation_dtype": "bfloat16",
-        "weight_dtype": "float8_e4m3fn",
-        "scale_dtype": "float32",
-        "block_shape": [128, 128],
-        "weight_layout_id": "block_128x128_nt_k_major",
-        "cuda_graph": True,
-    }
-    for field, expected in (
-        ("device", expected_device),
-        ("contract", expected_contract),
-    ):
-        if payload.get(field) != expected:
-            raise RuntimeError(
-                f"SM120 FP8 Linear profile {field} mismatch: "
-                f"{payload.get(field)!r}."
-            )
-    toolchain = payload.get("toolchain")
-    required_toolchain_fields = {
-        "torch",
-        "cuda_runtime",
-        "triton",
-        "flashinfer_python",
-        "sglang_kernel",
-    }
-    if not isinstance(toolchain, dict) or set(toolchain) != required_toolchain_fields:
-        raise RuntimeError(
-            "SM120 FP8 Linear profile must record the complete profiled "
-            f"toolchain, got {toolchain!r}."
-        )
-    if not isinstance(payload.get("profile_id"), str) or not isinstance(
-        payload.get("provenance"), dict
-    ):
-        raise RuntimeError(
-            "SM120 FP8 Linear profile must identify its provenance."
-        )
-    if payload.get("profile_status") not in {"tuned", "provisional"}:
-        raise RuntimeError(
-            "SM120 FP8 Linear profile_status must be 'tuned' or 'provisional'."
-        )
-    raw_routes = payload.get("routes")
-    if not isinstance(raw_routes, list) or not raw_routes:
-        raise RuntimeError("SM120 FP8 Linear profile routes are empty.")
-    routes: dict[tuple[int, int], int] = {}
-    for row in raw_routes:
-        if not isinstance(row, dict):
-            raise RuntimeError(f"Invalid SM120 FP8 Linear route: {row!r}.")
-        key = (int(row["input_features"]), int(row["output_features"]))
-        threshold = int(row["flashinfer_min_tokens"])
-        if key in routes or any(value <= 0 for value in key) or threshold <= 0:
-            raise RuntimeError(f"Invalid SM120 FP8 Linear route: {row!r}.")
-        routes[key] = threshold
-    return payload, routes
-
-
-def _sm120_fp8_linear_profile_support(
-    spec: Fp8LinearSpec,
-    caps: DeviceCaps,
-) -> ProfileMatch:
-    payload, routes = _load_sm120_fp8_linear_profile()
-    device = payload["device"]
-    if (
-        not device_name_contains(caps.device_name, device["device_name_keyword"])
-        or list(caps.compute_capability or ()) != device["compute_capability"]
-    ):
-        return ProfileMatch.no(
-            "requires profiled NVIDIA RTX PRO 6000 SM120 hardware, got "
-            f"{caps.device_name} {caps.compute_capability}"
-        )
-    contract = payload["contract"]
-    actual_contract = {
-        "activation_dtype": str(spec.activation_dtype).removeprefix("torch."),
-        "weight_dtype": str(spec.weight_dtype).removeprefix("torch."),
-        "scale_dtype": str(spec.scale_dtype).removeprefix("torch."),
-        "block_shape": list(spec.block_shape),
-        "weight_layout_id": spec.weight_layout_id,
-        "cuda_graph": spec.cuda_graph,
-    }
-    if actual_contract != contract:
-        return ProfileMatch.no(
-            f"requires profiled FP8 Linear contract {contract}, got {actual_contract}"
-        )
-    shape = (spec.input_features, spec.output_features)
-    if shape not in routes:
-        return ProfileMatch.no(
-            f"requires a profiled SM120 FP8 Linear shape, got {shape}"
-        )
-    runtime_toolchain = _sm120_fp8_linear_runtime_toolchain(caps)
-    if runtime_toolchain != payload["toolchain"]:
-        return ProfileMatch.no(
-            "requires exact profiled toolchain "
-            f"{payload['toolchain']}, got {runtime_toolchain}"
-        )
-    return ProfileMatch.yes(
-        f"matched offline profile {payload['profile_id']}; "
-        "atomic route contracts are independently eligible"
-    )
-
-
-def _sm120_fp8_linear_runtime_toolchain(caps: DeviceCaps) -> dict[str, str | None]:
-    import triton
-
-    from sparseengine.kernels.external.flashinfer.support import (
-        flashinfer_kernel_health,
-    )
-    from sparseengine.kernels.external.sgl.support import sgl_kernel_health
-
-    flashinfer_health = flashinfer_kernel_health()
-    sgl_health = sgl_kernel_health()
-    return {
-        "torch": str(torch.__version__).split("+", 1)[0].rsplit(".", 1)[0],
-        "cuda_runtime": str(caps.runtime_version),
-        "triton": str(triton.__version__).rsplit(".", 1)[0],
-        "flashinfer_python": flashinfer_health.version,
-        "sglang_kernel": sgl_health.version,
-    }
-
 
 @FP8_LINEAR_REGISTRY.register_atomic(ProviderRole.UPSTREAM_STANDARD)
 class FlashInferSm90Fp8LinearProvider(Fp8LinearProvider):
@@ -593,6 +445,7 @@ class FlashInferGroupwiseSm120Fp8LinearProvider(Fp8LinearProvider):
         original_shape = x.shape[:-1]
         inputs = x.reshape(-1, x.shape[-1]).contiguous()
         rows = int(inputs.shape[0])
+        # The public CUTLASS API requires the token dimension to be four-aligned.
         kernel_rows = (rows + 3) & ~3
         self._workspace_used = True
         padded_inputs, quantized, scales = _sm120_activation_buffers(
@@ -679,121 +532,6 @@ class TritonFp8LinearProvider(Fp8LinearProvider):
         if bias is not None:
             output.add_(bias)
         return output.reshape(*original_shape, weight.shape[0])
-
-
-@dataclass(frozen=True, slots=True)
-class Fp8LinearDispatchRoute:
-    min_tokens: int
-    max_tokens: int | None
-    provider: Fp8LinearProvider
-
-    def matches(self, num_tokens: int) -> bool:
-        return num_tokens >= self.min_tokens and (
-            self.max_tokens is None or num_tokens <= self.max_tokens
-        )
-
-
-@FP8_LINEAR_REGISTRY.register_profile
-class Sm120Fp8LinearDispatchPlan(Fp8LinearProvider):
-    """Prepared model-independent token routes over atomic SM120 providers."""
-
-    name = "sm120_fp8_linear_dispatch_plan"
-
-    def __init__(self, spec: Fp8LinearSpec, caps: DeviceCaps) -> None:
-        super().__init__(spec, caps)
-        payload, profiles = _load_sm120_fp8_linear_profile()
-        threshold = profiles[(spec.input_features, spec.output_features)]
-        self.profile = payload
-        self.runtime_toolchain = _sm120_fp8_linear_runtime_toolchain(caps)
-        self.routes = (
-            Fp8LinearDispatchRoute(
-                0,
-                threshold - 1,
-                TritonFp8LinearProvider.bind(spec, caps),
-            ),
-            Fp8LinearDispatchRoute(
-                threshold,
-                None,
-                FlashInferGroupwiseSm120Fp8LinearProvider.bind(spec, caps),
-            ),
-        )
-        self._runtime_kernel_path_counts: dict[str, dict[str, int]] = {}
-
-    def bind_workspace_lane(self, lane: str) -> None:
-        super().bind_workspace_lane(lane)
-        for route in self.routes:
-            route.provider.bind_workspace_lane(lane)
-
-    @classmethod
-    def atomic_provider_names(cls, spec: Fp8LinearSpec) -> tuple[str, ...]:
-        del spec
-        return ("triton", "flashinfer_groupwise_sm120")
-
-    @classmethod
-    def matches(cls, spec: Fp8LinearSpec, caps: DeviceCaps) -> ProfileMatch:
-        return _sm120_fp8_linear_profile_support(spec, caps)
-
-    def _route(self, num_tokens: int) -> Fp8LinearDispatchRoute:
-        for route in self.routes:
-            if route.matches(num_tokens):
-                return route
-        raise RuntimeError(
-            f"{self.name} has no prepared route for M={num_tokens}."
-        )
-
-    def _record_runtime_kernel_path(self, path: str) -> None:
-        counts = self._runtime_kernel_path_counts.setdefault(
-            path,
-            {"eager_dispatches": 0, "cuda_graph_capture_dispatches": 0},
-        )
-        key = (
-            "cuda_graph_capture_dispatches"
-            if device_runtime.is_stream_capturing()
-            else "eager_dispatches"
-        )
-        counts[key] += 1
-
-    def runtime_kernel_stats(self) -> dict[str, object]:
-        return {
-            "kernel_paths": {
-                path: dict(sorted(counts.items()))
-                for path, counts in sorted(
-                    self._runtime_kernel_path_counts.items()
-                )
-            },
-            "fallback_reasons": {},
-        }
-
-    def binding_metadata(self) -> dict[str, object]:
-        provenance = self.profile["provenance"]
-        return {
-            "implementation_kind": "dispatch_plan",
-            "weight_layout_id": self.spec.weight_layout_id,
-            "profile_id": self.profile["profile_id"],
-            "profile_status": self.profile["profile_status"],
-            "profile_source": dict(provenance),
-            "profiled_toolchain": dict(self.profile["toolchain"]),
-            "runtime_toolchain": dict(self.runtime_toolchain),
-            "profile_toolchain_match": (
-                self.runtime_toolchain == self.profile["toolchain"]
-            ),
-            "routes": [
-                {
-                    "min_tokens": route.min_tokens,
-                    "max_tokens": route.max_tokens,
-                    "provider": route.provider.name,
-                    "provider_metadata": route.provider.binding_metadata(),
-                }
-                for route in self.routes
-            ],
-        }
-
-    def __call__(self, x, weight, weight_scale_inv, bias=None):
-        self._validate_call(x, weight, weight_scale_inv)
-        num_tokens = int(x.numel()) // int(x.shape[-1])
-        route = self._route(num_tokens)
-        self._record_runtime_kernel_path(route.provider.name)
-        return route.provider(x, weight, weight_scale_inv, bias)
 
 
 def resolve_fp8_linear_provider(
