@@ -1,5 +1,7 @@
 """Batch-capacity and prefill-scheduling normalization."""
 
+import math
+
 from sparseengine.configs.common import (
     _coerce_optional_positive_int,
     _resolve_long_prefill_offload_threshold,
@@ -36,6 +38,18 @@ def normalize_scheduling(config) -> None:
     favor = config.favor_min_decoding_seqs
     if isinstance(favor, bool) or not isinstance(favor, int) or not 0 <= favor <= config.max_decoding_seqs:
         raise ValueError("favor_min_decoding_seqs must be an integer between 0 and max_decoding_seqs.")
+    timeout = getattr(config, "prefill_wait_timeout_s", 0.25)
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ValueError(
+            "prefill_wait_timeout_s must be a positive finite number, "
+            f"got {timeout!r}."
+        )
+    config.prefill_wait_timeout_s = float(timeout)
     configured_max_num_seqs_in_gpu = _coerce_optional_positive_int(
         "max_num_seqs_in_gpu",
         config.max_num_seqs_in_gpu,

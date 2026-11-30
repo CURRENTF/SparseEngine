@@ -51,6 +51,7 @@ class Scheduler:
         logger.debug(f'set max_num_batched_tokens = {config.max_num_batched_tokens} in Scheduler')
         self.max_decoding_seqs = config.max_decoding_seqs
         self.favor_min_decoding_seqs = getattr(config, "favor_min_decoding_seqs", 0)
+        self.prefill_wait_timeout_s = float(getattr(config, "prefill_wait_timeout_s", 0.25))
         self.phase = "prefill"
         self._prefill_wait_since: dict[int, float] = {}
         self._phase_started_at = time.monotonic()
@@ -615,7 +616,8 @@ class Scheduler:
             return [], False
 
         overdue = any(
-            time.monotonic() - since >= 60.0 for since in self._prefill_wait_since.values()
+            time.monotonic() - since >= self.prefill_wait_timeout_s
+            for since in self._prefill_wait_since.values()
         )
         self._phase_reason = (
             "prefill_wait_timeout" if overdue else

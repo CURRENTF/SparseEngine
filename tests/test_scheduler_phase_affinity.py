@@ -10,12 +10,13 @@ def request(n=4):
     return Sequence([1] * n, SamplingParams(max_tokens=100, ignore_eos=True))
 
 
-def setup(monkeypatch, *, threshold=2, oracle=None):
+def setup(monkeypatch, *, threshold=2, timeout_s=0.25, oracle=None):
     clock = [0.]
     monkeypatch.setattr("sparseengine.engine.scheduler.time.monotonic", lambda: clock[0])
     scheduler = make_scheduler("all_chunked", oracle=oracle or FakeMemoryOracle(),
                                chunk=4, max_tokens=8)
     scheduler.favor_min_decoding_seqs = threshold
+    scheduler.prefill_wait_timeout_s = timeout_s
     return scheduler, clock
 
 
@@ -47,7 +48,7 @@ def test_decode_affinity_skips_prefill_queries_but_timeout_restores_them(monkeyp
     from unittest.mock import Mock
 
     oracle = FakeMemoryOracle()
-    s, clock = setup(monkeypatch, oracle=oracle)
+    s, clock = setup(monkeypatch, oracle=oracle, timeout_s=0.25)
     active = decode(s)
     fresh = request()
     s.add(fresh)
@@ -59,7 +60,7 @@ def test_decode_affinity_skips_prefill_queries_but_timeout_restores_them(monkeyp
     oracle.prompt_admission_free_slots.assert_not_called()
     oracle.prefill_step_free_slots.assert_not_called()
     oracle.prompt_admission_budgets.assert_not_called()
-    clock[0] = 60
+    clock[0] = 0.25
     assert s.schedule()[:2] == ([fresh], True)
     assert oracle.prompt_admission_free_slots.called
     assert oracle.prefill_step_free_slots.called
@@ -67,22 +68,72 @@ def test_decode_affinity_skips_prefill_queries_but_timeout_restores_them(monkeyp
 
 
 def test_timeout_survives_scans_and_partial_gets_new_wait(monkeypatch):
-    s, clock = setup(monkeypatch)
+    s, clock = setup(monkeypatch, timeout_s=0.5)
     decode(s)
     fresh = request(12)
     s.add(fresh)
-    for now in (20, 59.9):
+    for now in (0.1, 0.49):
         clock[0] = now
         assert not s.schedule()[1]
-    clock[0] = 60
+    clock[0] = 0.5
     batch, prefill, _ = s.schedule()
     assert batch == [fresh] and prefill
     assert s.last_phase_decision["reason"] == "prefill_wait_timeout"
-    assert s.last_phase_decision["prefill_waits"][0]["seconds"] == 60
-    clock[0] = 62
+    assert s.last_phase_decision["prefill_waits"][0]["seconds"] == 0.5
+    clock[0] = 2.0
     s.postprocess(batch, [7], prefill)
-    assert s._prefill_wait_since[fresh.seq_id] == 62
+    assert s._prefill_wait_since[fresh.seq_id] == 2.0
     assert s.schedule()[1]  # high decode count cannot interrupt remaining chunks
+
+
+def test_coalescing_window_batches_arrivals_without_interrupting_decode(monkeypatch):
+    # P1: decode affinity must coalesce prefills within the bounded wait window
+    # instead of interrupting decode on every arrival or starving for 60s.
+    s, clock = setup(monkeypatch, timeout_s=0.25)
+    active = decode(s)
+    first = request()
+    s.add(first)
+    clock[0] = 0.1
+    assert s.schedule()[:2] == (active, False)
+    second = request()
+    s.add(second)
+    clock[0] = 0.24
+    assert s.schedule()[:2] == (active, False)
+    clock[0] = 0.25
+    batch, prefill, _ = s.schedule()
+    assert prefill and batch == [first, second]
+
+
+@pytest.mark.parametrize("timeout", [0, -0.1, float("nan"), float("inf"), True, "0.25"])
+def test_prefill_wait_timeout_rejects_invalid_public_input(timeout):
+    from types import SimpleNamespace
+    from sparseengine.configs.scheduling import normalize_scheduling
+    config = SimpleNamespace(
+        decode_reservation_tokens=1,
+        max_num_seqs_in_batch=8,
+        max_decoding_seqs=8,
+        favor_min_decoding_seqs=6,
+        prefill_wait_timeout_s=timeout,
+    )
+    with pytest.raises(ValueError, match="prefill_wait_timeout_s"):
+        normalize_scheduling(config)
+
+
+def test_cli_prefill_wait_timeout_drives_phase_policy(monkeypatch):
+    from sparseengine.entrypoints.openai.api_server import _parse_engine_kwargs
+    kwargs = _parse_engine_kwargs(["--favor-min-decoding-seqs", "2", "--prefill-wait-timeout-s", "0.4"])
+    s, clock = setup(
+        monkeypatch,
+        threshold=kwargs["favor_min_decoding_seqs"],
+        timeout_s=kwargs["prefill_wait_timeout_s"],
+    )
+    active = decode(s)
+    fresh = request()
+    s.add(fresh)
+    clock[0] = 0.39
+    assert s.schedule()[:2] == (active, False)
+    clock[0] = 0.4
+    assert s.schedule()[:2] == ([fresh], True)
 
 
 def test_saturated_decode_skips_prefix_rpc_until_admission_is_possible(monkeypatch):

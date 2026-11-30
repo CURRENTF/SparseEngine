@@ -71,6 +71,7 @@ class Config(
     decode_reservation_tokens: int = 1024
     max_decoding_seqs: int | None = None
     favor_min_decoding_seqs: int | None = None
+    prefill_wait_timeout_s: float = 0.25
     max_num_seqs_in_gpu: int | None = None
 
     engine_prefill_chunk_size: int | str | None = "auto"
@@ -201,7 +202,7 @@ class Config(
             "Runtime config: model={} sparse_method={} prefill_sparse_method={} "
             "cache_method={} tp={} ep={} dp={} moe_backend={} "
             "max_model_len={} max_batched_tokens={} prefill_chunk={} "
-            "max_prefill_batch={} max_decode_batch={} favor_min_decoding_seqs={} gpu_utilization={:.3f} "
+            "max_prefill_batch={} max_decode_batch={} favor_min_decoding_seqs={} prefill_wait_timeout_s={:.3f} gpu_utilization={:.3f} "
             "decode_graph={} async_scheduling={}.",
             self.model,
             self.sparse_method or "vanilla",
@@ -217,6 +218,7 @@ class Config(
             self.max_num_seqs_in_batch,
             self.max_decoding_seqs,
             self.favor_min_decoding_seqs,
+            self.prefill_wait_timeout_s,
             self.gpu_memory_utilization,
             self.decode_graph,
             self.async_scheduling,
