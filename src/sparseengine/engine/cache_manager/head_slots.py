@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
+import triton
+import triton.language as tl
 
 from sparseengine.engine.decode_graph_contract import CacheDecodeGraphState
 from sparseengine.kernels.triton.head_slots import publish_head_slots, record_head_queries
@@ -52,7 +54,53 @@ def head_slot_auxiliary_bytes(config) -> int:
 class HeadSlotGraphState(CacheDecodeGraphState):
     writes: torch.Tensor
     lengths: torch.Tensor
-    query_keep: torch.Tensor
+    layer_lengths: torch.Tensor
+    layer_states: list[LayerBatchStates]
+    staging: torch.Tensor
+    host_staging: torch.Tensor
+    host_ids: np.ndarray
+    host_positions: np.ndarray
+    host_rows: np.ndarray
+    host_writes: np.ndarray
+    upload_done: torch.cuda.Event | None
+
+
+@triton.jit
+def _publish_head_slot_decode(
+    Packed, Writes, Table, PositionTable, ValidLengths, Lengths, LayerLengths,
+    InputIds, Positions, Rows, ContextLengths, Active, WriteSlotMapping,
+    BATCH: tl.constexpr, LAYERS: tl.constexpr, HEADS: tl.constexpr,
+    ROWS: tl.constexpr, WIDTH: tl.constexpr,
+    BLOCK_LAYERS: tl.constexpr, BLOCK_HEADS: tl.constexpr,
+):
+    batch = tl.program_id(0)
+    coordinates = Packed.to(tl.pointer_type(tl.int64))
+    token = tl.load(coordinates + batch)
+    position = tl.load(coordinates + BATCH + batch)
+    row = tl.load(Packed + 4 * BATCH + batch)
+    active = row >= 0
+    layer = tl.arange(0, BLOCK_LAYERS)
+    head = tl.arange(0, BLOCK_HEADS)
+    valid = (layer[:, None] < LAYERS) & (head[None, :] < HEADS)
+    live = valid & active
+    resident = (layer[:, None] * ROWS + row) * HEADS + head[None, :]
+    column = tl.load(ValidLengths + resident, live, other=0)
+    index = (layer[:, None] * BATCH + batch) * HEADS + head[None, :]
+    slot = tl.load(Writes + index, live, other=-1)
+    table_index = resident.to(tl.int64) * WIDTH + column
+    tl.store(Table + table_index, slot, live)
+    tl.store(PositionTable + table_index, position.to(tl.int32), live)
+    length = tl.where(live, column + 1, 0)
+    tl.store(ValidLengths + resident, length, live)
+    tl.store(Lengths + index, length, valid)
+    layer_lengths = tl.max(length, axis=1)
+    tl.store(LayerLengths + layer * BATCH + batch, layer_lengths, layer < LAYERS)
+    tl.store(ContextLengths + batch, tl.max(layer_lengths, axis=0))
+    tl.store(InputIds + batch, token)
+    tl.store(Positions + batch, position)
+    tl.store(Rows + batch, row)
+    tl.store(Active + batch, active)
+    tl.store(WriteSlotMapping + batch, -1)
 
 
 class HeadSlotCacheManager(CacheManager):
@@ -76,7 +124,8 @@ class HeadSlotCacheManager(CacheManager):
                            if self.compression_enabled else None)
         self.query_counts: dict[int, int] = {}
         self.last_positions: dict[int, int] = {}
-        self.layer_batch_states = [LayerBatchStates() for _ in range(l)]
+        self._eager_layer_states = [LayerBatchStates() for _ in range(l)]
+        self.layer_batch_states = self._eager_layer_states
         self._head_lengths = None
         self._token_rows = self._positions = self._query_keep = None
         self._chain_coordinator = None
@@ -119,9 +168,10 @@ class HeadSlotCacheManager(CacheManager):
     @property
     def num_free_slots(self):
         # The scheduler unit is common logical append tokens, never head slots.
-        return max(0, min((int(f) - r) // self.num_kv_heads
-                          for f, r in zip(self.allocator.free_counts, self._outstanding()))
-                      - self.scratch_slot_reserve)
+        free = self.allocator.free_counts
+        if self._chain_coordinator is not None:
+            free = free - self._outstanding()
+        return max(0, int(free.min()) // self.num_kv_heads - self.scratch_slot_reserve)
 
     def prefill_step_free_slots(self):
         # Executing a step may realize already admitted chain reservations.
@@ -133,8 +183,13 @@ class HeadSlotCacheManager(CacheManager):
     def prefill_step_free_slots_for(self, seq):
         # Replay scratch belongs to the shared pools, not every resident row.
         # Subtract it before append_capacity applies the independent row limit.
-        reserved = tuple(r + self.scratch_slot_reserve * self.num_kv_heads
-                         for r in self._outstanding((seq.seq_id,)))
+        scratch = self.scratch_slot_reserve * self.num_kv_heads
+        if self._chain_coordinator is None:
+            reserved = (scratch,) * self.num_kv_layers if scratch else ()
+        else:
+            reserved = self._outstanding((seq.seq_id,))
+            if scratch:
+                reserved = tuple(r + scratch for r in reserved)
         return self.allocator.append_capacity(seq.seq_id, reserved)
 
     decode_step_free_slots_for = prefill_step_free_slots_for
@@ -287,6 +342,7 @@ class HeadSlotCacheManager(CacheManager):
                 to_device(keep, torch.bool))
 
     def _bind(self, writes, lengths, reqs, token_rows, positions, query_keep):
+        self.layer_batch_states = self._eager_layer_states
         self._head_lengths = lengths
         self._token_rows, self._positions, self._query_keep = token_rows, positions, query_keep
         logical_lengths = lengths.max(dim=2).values
@@ -399,38 +455,94 @@ class HeadSlotCacheManager(CacheManager):
 
     def init_decode_graph_state(self, contract, inputs):
         inputs.validate(contract)
-        shape = (self.num_kv_layers, contract.batch_capacity, self.num_kv_heads)
-        return HeadSlotGraphState(contract, inputs,
-                                   torch.full(shape, -1, dtype=torch.int32, device=self.device),
-                                   torch.zeros(shape, dtype=torch.int32, device=self.device),
-                                   torch.zeros(contract.batch_capacity, dtype=torch.bool, device=self.device))
+        layers, batch, heads = self.num_kv_layers, contract.batch_capacity, self.num_kv_heads
+        shape = (layers, batch, heads)
+        # Two int64 vectors (IDs and positions), one int32 row vector, then
+        # layer-major int32 write slots. The captured stores read slots in place.
+        pin = inputs.host.storage.is_pinned()
+        host = torch.empty(batch * (5 + layers * heads), dtype=torch.int32,
+                           device="cpu", pin_memory=pin)
+        staging = torch.empty_like(host, device=self.device)
+        writes = staging[5 * batch:].view(shape)
+        lengths = torch.empty_like(writes)
+        layer_lengths = torch.empty((layers, batch), dtype=torch.int32, device=self.device)
+        layer_states = [
+            LayerBatchStates(write, length, self.max_model_len, inputs.request_indices)
+            for write, length in zip(writes.unbind(), layer_lengths.unbind())
+        ]
+        coordinates = host[:4 * batch].view(torch.int64).numpy()
+        return HeadSlotGraphState(
+            contract, inputs, writes=writes, lengths=lengths, layer_lengths=layer_lengths,
+            layer_states=layer_states, staging=staging, host_staging=host,
+            host_ids=coordinates[:batch], host_positions=coordinates[batch:],
+            host_rows=host[4 * batch:5 * batch].numpy(),
+            host_writes=host[5 * batch:].view(shape).numpy(),
+            upload_done=torch.cuda.Event() if pin else None,
+        )
 
     def prepare_decode_graph_step(self, seqs, state):
-        ids, pos, _, writes, lens, req, _, _ = self._append(seqs, False)
         inputs, n = state.inputs, len(seqs)
-        inputs.input_ids.zero_()
-        inputs.positions.zero_()
-        inputs.request_indices.fill_(-1)
-        inputs.context_lens.zero_()
-        inputs.write_slot_mapping.fill_(-1)
-        inputs.active_mask.zero_()
-        inputs.input_ids[:n].copy_(ids)
-        inputs.positions[:n].copy_(pos)
-        inputs.request_indices[:n].copy_(req)
-        inputs.context_lens[:n].copy_(lens.max(dim=2).values.max(dim=0).values)
-        inputs.active_mask[:n] = True
-        state.writes.fill_(-1)
-        state.lengths.zero_()
-        state.query_keep.zero_()
-        state.writes[:, :n].copy_(writes)
-        state.lengths[:, :n].copy_(lens)
-        state.query_keep[:n] = True
-        self._bind(state.writes, state.lengths, inputs.request_indices,
-                   inputs.request_indices, inputs.positions, state.query_keep)
+        batch = state.contract.batch_capacity
+        if not 0 < n <= min(batch, self.config.max_num_batched_tokens):
+            raise ValueError("Head-slot decode exceeds its batch or append workspace capacity.")
+        seq_ids = [seq.seq_id for seq in seqs]
+        heads, scratch = self.num_kv_heads, self.scratch_slot_reserve
+        free = self.allocator.free_counts
+        if self._chain_coordinator is not None:
+            free = free - self._outstanding()
+        available = int(free.min()) // heads - scratch
+        if available < 1 and any(self.decode_step_free_slots_for(seq) < 1 for seq in seqs):
+            raise RuntimeError("Head-slot batch would consume another chain's reservation.")
+        if available < n:
+            other_reserved = self._outstanding(seq_ids)
+            if np.any((n + scratch) * heads + np.asarray(other_reserved) > self.allocator.free_counts):
+                raise RuntimeError("Whole batch exceeds unreserved plus its own reserved head slots.")
+
+        # The host packet can be rewritten once DMA has read it, independently
+        # of how much of the previous graph has finished executing.
+        upload = state.upload_done
+        if upload is not None and not upload.query():
+            upload.synchronize()
+        for i, seq in enumerate(seqs):
+            state.host_ids[i] = seq.decode_input_token
+            state.host_positions[i] = seq.decode_input_position
+        self.allocator.append_decode(seq_ids, state.host_positions[:n],
+                                     state.host_rows[:n], state.host_writes[:, :n])
+        if n < batch:
+            state.host_ids[n:] = 0
+            state.host_positions[n:] = 0
+            state.host_rows[n:] = -1
+            state.host_writes[:, n:] = -1
+        if self.compression_enabled:
+            window = self.config.observation_window_size
+            for seq_id in seq_ids:
+                self.query_counts[seq_id] = min(window, self.query_counts.get(seq_id, 0) + 1)
+        self.last_positions.update(zip(seq_ids, map(int, state.host_positions[:n])))
+
+        with profiler.record("head_slot_metadata"):
+            state.staging.copy_(state.host_staging, non_blocking=upload is not None)
+            if upload is not None:
+                upload.record()
+            # The resident ledger is updated once per scheduled append, before
+            # any graph warmup, capture or replay can consume the batch.
+            _publish_head_slot_decode[(batch,)](
+                state.staging, state.writes, self.slot_table, self.original_positions,
+                self.valid_lengths, state.lengths, state.layer_lengths,
+                inputs.input_ids, inputs.positions, inputs.request_indices, inputs.context_lens,
+                inputs.active_mask, inputs.write_slot_mapping, batch, self.num_kv_layers,
+                heads, self.slot_table.shape[1], self.max_model_len,
+                triton.next_power_of_2(self.num_kv_layers), triton.next_power_of_2(heads),
+            )
+        self.layer_batch_states = state.layer_states
+        self._head_lengths = state.lengths
+        self._token_rows, self._positions, self._query_keep = (
+            inputs.request_indices, inputs.positions, inputs.active_mask,
+        )
         return inputs.input_ids, inputs.positions, None
 
     def decode_graph_state_keepalive_tensors(self, state):
-        return [state.writes, state.lengths, state.query_keep, *self.decode_graph_keepalive_tensors()]
+        return [state.staging, state.lengths, state.layer_lengths,
+                *self.decode_graph_keepalive_tensors()]
 
     def decode_graph_keepalive_tensors(self):
         tensors = [self.slot_table, self.original_positions, self.valid_lengths, self.kv_cache]

@@ -447,7 +447,13 @@ class SglFa3PagedDecodeAttentionProvider(DecodeAttentionProvider):
         if spec.kv_cache_layout == "head_slots":
             from .head_slot_attention import run_head_slot_decode
 
-            return run_head_slot_decode(self, spec, q, view, **kwargs)
+            # A layer's virtual MQA lengths live at a separate address and
+            # can diverge on any replay after compaction. Let FA3 prepare its
+            # schedule within fwd. Caching it here launches a second prepare
+            # kernel, and no other layer can reuse that plan.
+            return run_head_slot_decode(
+                self, spec, q, view, reuse_scheduler_metadata=False, **kwargs,
+            )
         return_softmax_lse = spec.kernel_request.requires_softmax_lse
         if view.meta.attn_score is not None and not return_softmax_lse:
             raise RuntimeError("SGL FA3 decode does not produce attention scores.")
@@ -471,6 +477,7 @@ class SglFa3PagedDecodeAttentionProvider(DecodeAttentionProvider):
         q: torch.Tensor,
         view: Any,
         return_softmax_lse: bool = False,
+        reuse_scheduler_metadata: bool = True,
         **kwargs,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         kwargs.pop("decode_launch_op", None)
@@ -522,7 +529,9 @@ class SglFa3PagedDecodeAttentionProvider(DecodeAttentionProvider):
             meta.req_indices,
             meta.context_lens,
             output,
-            validation_scope=get_context().attention_validation_scope,
+            validation_scope=(
+                get_context().attention_validation_scope if reuse_scheduler_metadata else None
+            ),
             return_softmax_lse=return_softmax_lse,
         )
 

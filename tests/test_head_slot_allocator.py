@@ -41,6 +41,32 @@ def test_multilayer_bottleneck_reservation_and_failed_batch_are_atomic():
     a.assert_invariants((12, 6))
 
 
+def test_decode_append_with_invalid_second_owner_preserves_all_slots():
+    """P0: A rejected decode batch cannot advance the first owner's ledger."""
+    allocator = HeadSlotAllocator((20, 24), heads=2, width=6, rows=3)
+    requests = [(5, [0, 1, 2]), (7, [0, 1])]
+    allocator.apply_append(allocator.plan_append(requests))
+    allocator.compact(7, [[np.array([0]), np.array([1])],
+                          [np.array([0, 1]), np.array([0])]])
+    old_slots = allocator.slots.copy()
+    old_positions = allocator.positions.copy()
+    old_lengths = allocator.lengths.copy()
+    old_free = allocator.free_counts.copy()
+    old_generation = allocator.generation
+
+    rows = np.empty(2, dtype=np.int32)
+    writes = np.empty((2, 2, 2), dtype=np.int32)
+    with pytest.raises(ValueError, match="retained original logical positions"):
+        allocator.append_decode([5, 7], np.array([3, 1]), rows, writes)
+
+    np.testing.assert_array_equal(allocator.slots, old_slots)
+    np.testing.assert_array_equal(allocator.positions, old_positions)
+    np.testing.assert_array_equal(allocator.lengths, old_lengths)
+    np.testing.assert_array_equal(allocator.free_counts, old_free)
+    assert allocator.generation == old_generation
+    allocator.assert_invariants()
+
+
 def test_stale_plan_and_invalid_selection_cannot_mutate_live_owners():
     a = HeadSlotAllocator((32, 40), heads=2, width=8, rows=2)
     p = a.plan_append([(1, [0, 1, 2])])

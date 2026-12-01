@@ -28,14 +28,16 @@ class HeadSlotAllocator:
         self.seq_rows: dict[int, int] = {}
         self.free_rows = list(reversed(range(rows)))
         self.generation = 0
+        self._decode_layers = np.arange(len(capacities))[:, None, None]
+        self._decode_heads = np.arange(heads)[None, None, :]
 
     def append_capacity(self, seq_id: int, reserved: tuple[int, ...] = ()) -> int:
-        available = min((int(f) - (reserved[i] if reserved else 0)) // self.heads
-                        for i, f in enumerate(self.free_counts))
+        free = self.free_counts - reserved if reserved else self.free_counts
+        available = int(free.min()) // self.heads
         row = self.seq_rows.get(seq_id)
         if row is None:
             return max(0, min(available, self.width)) if self.free_rows else 0
-        return max(0, min(available, int((self.width - self.lengths[:, row]).min())))
+        return max(0, min(available, self.width - int(self.lengths[:, row].max())))
 
     def plan_append(self, requests: list[tuple[int, list[int]]]) -> HeadAppendPlan:
         ids = tuple(int(sid) for sid, _ in requests)
@@ -94,6 +96,48 @@ class HeadSlotAllocator:
             offset += count
         self.generation += 1
         return writes, columns
+
+    def append_decode(self, seq_ids, positions, rows, writes) -> None:
+        """Append one token per owner in the same free-stack order as apply_append."""
+        if not seq_ids or len(set(seq_ids)) != len(seq_ids):
+            raise ValueError("A batch must contain distinct sequence owners.")
+        if np.any((positions < 0) | (positions > np.iinfo(np.int32).max)):
+            raise ValueError("Decode positions must fit the original position table.")
+        need = len(seq_ids) * self.heads
+        if np.any(self.free_counts < need):
+            raise RuntimeError("Insufficient head slots for the whole decode batch.")
+
+        new_rows = iter(reversed(self.free_rows))
+        new_owners = []
+        for i, seq_id in enumerate(seq_ids):
+            row = self.seq_rows.get(seq_id)
+            if row is None:
+                row = next(new_rows, None)
+                if row is None:
+                    raise RuntimeError("Insufficient resident rows for the whole decode batch.")
+                new_owners.append((seq_id, row))
+            rows[i] = row
+
+        l, r, h = self._decode_layers, rows[None, :, None], self._decode_heads
+        columns = self.lengths[:, rows]
+        if np.any(columns >= self.width):
+            raise RuntimeError("Head-slot index capacity exhausted before batch append.")
+        previous = self.positions[l, r, h, np.maximum(columns - 1, 0)]
+        logical = positions[None, :, None]
+        if np.any((columns > 0) & (logical <= previous)):
+            raise ValueError("Append must follow retained original logical positions.")
+
+        for seq_id, row in new_owners:
+            self.free_rows.pop()
+            self.seq_rows[seq_id] = row
+        for layer, pool in enumerate(self.free):
+            end = int(self.free_counts[layer])
+            writes[layer] = pool[end - need:end].reshape(-1, self.heads)[::-1]
+        self.slots[l, r, h, columns] = writes
+        self.positions[l, r, h, columns] = logical
+        self.lengths[:, rows] = columns + 1
+        self.free_counts -= need
+        self.generation += 1
 
     def validate_selection(self, seq_id: int, selections: list[list[np.ndarray]]) -> None:
         row = self.seq_rows[seq_id]
