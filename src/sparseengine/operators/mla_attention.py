@@ -414,6 +414,8 @@ class MlaTritonProvider(MlaAttentionProvider):
         q_rope: torch.Tensor,
         view: DecodeComputeView,
         output: torch.Tensor,
+        *,
+        verify_width: int = 1,
     ) -> MlaLatentPayload:
         if not isinstance(view, DecodeComputeView):
             raise TypeError(
@@ -455,10 +457,21 @@ class MlaTritonProvider(MlaAttentionProvider):
                 f"output must have shape {tuple(q_nope_absorbed.shape)}, got "
                 f"{tuple(output.shape)}."
             )
-        if expected_query_shape[0] > self.max_batch_size:
+        logical_batch = (
+            int(view.meta.req_indices.numel())
+            if verify_width > 1
+            else expected_query_shape[0]
+        )
+        if verify_width > 1 and expected_query_shape[0] != logical_batch * verify_width:
+            raise ValueError(
+                "MLA verify query count does not match batch * verify_width: "
+                f"q_tokens={expected_query_shape[0]} batch={logical_batch} "
+                f"verify_width={verify_width}."
+            )
+        if logical_batch > self.max_batch_size:
             raise ValueError(
                 "MLA decode batch exceeds the bound workspace: "
-                f"batch={expected_query_shape[0]} max_batch_size="
+                f"batch={logical_batch} max_batch_size="
                 f"{self.max_batch_size}."
             )
         tensors = {
@@ -599,6 +612,7 @@ class MlaSglFa3Provider(MlaTritonProvider):
 
     name = "sgl_fa3_sm90"
     supports_decode_graph = True
+    supports_speculative_verify = True
 
     def __init__(
         self,
@@ -669,6 +683,10 @@ class MlaSglFa3Provider(MlaTritonProvider):
         validation_scope: object | None = None,
         valid_batch_size: int | None = None,
     ) -> torch.Tensor:
+        from sparseengine.utils.context import get_context
+
+        context = get_context()
+        verify_width = int(getattr(context, "verify_width", 1))
         if view.meta.attn_score is not None:
             raise RuntimeError(
                 "SGL FA3 MLA was bound for a score-free operation, but the "
@@ -679,6 +697,7 @@ class MlaSglFa3Provider(MlaTritonProvider):
             q_rope,
             view,
             output,
+            verify_width=verify_width,
         )
         self._validate_metadata(
             view,
@@ -687,6 +706,26 @@ class MlaSglFa3Provider(MlaTritonProvider):
             valid_batch_size=valid_batch_size,
         )
         self._record_runtime_kernel_path("sgl_fa3")
+        if verify_width > 1:
+            cu_seqlens_q = context.cu_seqlens_q
+            if cu_seqlens_q is None:
+                raise RuntimeError(
+                    "SGL FA3 MLA speculative verify requires cu_seqlens_q in Context."
+                )
+            return self.fa3.run_varlen(
+                q_rope,
+                q_nope_absorbed,
+                payload.rope_cache,
+                payload.latent_cache,
+                view.meta.active_slots,
+                view.meta.req_indices,
+                view.meta.context_lens,
+                output,
+                cu_seqlens_q=cu_seqlens_q,
+                max_seqlen_q=verify_width,
+                num_splits=0,
+                validation_scope=validation_scope,
+            )
         return self.fa3(
             q_rope,
             q_nope_absorbed,

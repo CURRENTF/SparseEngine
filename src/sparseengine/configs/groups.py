@@ -196,6 +196,19 @@ class DeltaKVConfig:
 
 
 @dataclass(kw_only=True)
+class SpeculativeConfig:
+    """Lossless speculative decoding settings (Suffix/N-gram and native MTP)."""
+
+    speculative_method: str | None = None
+    resolved_speculative_method: str = field(default="", init=False)
+    num_speculative_tokens: int | None = None
+    resolved_num_speculative_tokens: int = field(default=0, init=False)
+    speculative_ngram_min_n: int = 2
+    speculative_ngram_max_n: int = 8
+    speculative_max_batch_size: int = 16
+
+
+@dataclass(kw_only=True)
 class ObservabilityConfig:
     """Diagnostics and config-loading behavior."""
 

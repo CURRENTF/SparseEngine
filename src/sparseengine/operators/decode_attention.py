@@ -364,6 +364,7 @@ DECODE_ATTENTION_REGISTRY: OpRegistry[
 class SglFa3PagedDecodeAttentionProvider(DecodeAttentionProvider):
     name = "sgl_fa3_paged_decode_sm90"
     supports_decode_graph = True
+    supports_speculative_verify = True
     capabilities = AttentionKernelCapabilities(
         platforms=frozenset({PlatformEnum.CUDA}),
         compute_capabilities=frozenset({(9, 0)}),
@@ -521,6 +522,30 @@ class SglFa3PagedDecodeAttentionProvider(DecodeAttentionProvider):
         )
         v_cache = payload.v_cache.view_as(k_cache)
         output = torch.empty_like(q)
+        context = get_context()
+        verify_width = int(getattr(context, "verify_width", 1))
+        validation_scope = (
+            context.attention_validation_scope if reuse_scheduler_metadata else None
+        )
+        if verify_width > 1:
+            cu_seqlens_q = context.cu_seqlens_q
+            if cu_seqlens_q is None:
+                raise RuntimeError(
+                    "SGL FA3 paged decode speculative verify requires cu_seqlens_q in Context."
+                )
+            return self._kernel.run_explicit_varlen(
+                q,
+                k_cache,
+                v_cache,
+                meta.active_slots,
+                meta.req_indices,
+                meta.context_lens,
+                output,
+                cu_seqlens_q=cu_seqlens_q,
+                max_seqlen_q=verify_width,
+                validation_scope=validation_scope,
+                return_softmax_lse=return_softmax_lse,
+            )
         return self._kernel.run_explicit(
             q,
             k_cache,
@@ -529,9 +554,7 @@ class SglFa3PagedDecodeAttentionProvider(DecodeAttentionProvider):
             meta.req_indices,
             meta.context_lens,
             output,
-            validation_scope=(
-                get_context().attention_validation_scope if reuse_scheduler_metadata else None
-            ),
+            validation_scope=validation_scope,
             return_softmax_lse=return_softmax_lse,
         )
 
@@ -1790,6 +1813,12 @@ class PreparedDecodeAttentionOp:
             getattr(self.provider, "supports_decode_graph", False)
         )
 
+    @property
+    def supports_speculative_verify(self) -> bool:
+        return bool(
+            getattr(self.provider, "supports_speculative_verify", False)
+        )
+
     def run(self, q: torch.Tensor, view: Any, **kwargs) -> torch.Tensor:
         if self._closed:
             raise RuntimeError("Decode attention operator is closed.")
@@ -1952,6 +1981,40 @@ def validate_decode_graph_model(model: torch.nn.Module) -> int:
     if validated == 0:
         raise RuntimeError(
             "decode CUDA Graph found no validated decode operator."
+        )
+    return validated
+
+
+def validate_speculative_verify_model(model: torch.nn.Module) -> int:
+    """Ensure every attention layer supports multi-token speculative verification."""
+    from sparseengine.layers.attention import Attention
+
+    validated = 0
+    for module in model.modules():
+        if isinstance(module, Attention) or getattr(module, "is_attention_layer", False):
+            decode_op = getattr(module, "decode_op", None)
+            if not bool(getattr(decode_op, "supports_speculative_verify", False)):
+                raise RuntimeError(
+                    "Speculative decoding requires a multi-token verify-capable "
+                    f"decode attention provider (e.g. sgl_fa3_paged_decode_sm90), "
+                    f"got {getattr(decode_op, 'name', type(decode_op).__name__)!r}."
+                )
+            validated += 1
+
+    model_body = getattr(model, "model", None)
+    mla_attention = getattr(model_body, "mla_attention", None)
+    if mla_attention is not None:
+        provider = getattr(mla_attention, "provider", None)
+        if not bool(getattr(provider, "supports_speculative_verify", False)):
+            raise RuntimeError(
+                "Speculative decoding requires a multi-token verify-capable "
+                f"MLA provider (e.g. sgl_fa3_sm90), "
+                f"got {getattr(provider, 'name', type(provider).__name__)!r}."
+            )
+        validated += 1
+    if validated == 0:
+        raise RuntimeError(
+            "Speculative decoding found no validated attention operator."
         )
     return validated
 

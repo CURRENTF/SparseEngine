@@ -1399,3 +1399,249 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
             self.validate_decode_cuda_graph_slot_mappings()
 
             return input_ids, positions, None
+
+    def can_verify_speculative_batch(
+        self,
+        seqs: list[Sequence],
+        verify_width: int,
+    ) -> bool:
+        """Check whether all sequences can safely allocate ``verify_width`` slots."""
+        if not seqs or verify_width <= 1:
+            return False
+        needed_slots = len(seqs) * int(verify_width)
+        if self._num_free_slots < needed_slots:
+            return False
+        max_cols = int(self.buffer_req_to_token_slots.shape[1])
+        for seq in seqs:
+            row = self.seq_id_to_row.get(seq.seq_id)
+            if row is None:
+                return False
+            if int(self.row_seq_lens[row]) + int(verify_width) > max_cols:
+                return False
+        return True
+
+    @torch.no_grad()
+    def prepare_verify_graph_step(
+        self,
+        seqs: list[Sequence],
+        draft_tokens_batch: list[list[int]],
+        *,
+        verify_width: int,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        context_lens: torch.Tensor,
+        req_indices: torch.Tensor,
+        active_mask: torch.Tensor,
+        host_input_ids: torch.Tensor,
+        host_positions: torch.Tensor,
+        host_context_lens: torch.Tensor,
+        host_req_indices: torch.Tensor,
+        host_active_mask: torch.Tensor,
+        context_capacity: int | None = None,
+        publish_slots_outside_graph: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Stage ``verify_width`` speculative slots per sequence into static verify buffers."""
+        if getattr(self, "_pending_verify_allocation", None) is not None:
+            raise RuntimeError(
+                "Previous speculative verify step was neither committed nor rolled back."
+            )
+        self._poll_prefix_offload()
+        self._prefix_offload_step_h2d_operations = {}
+        real_batch_size = len(seqs)
+        verify_width = int(verify_width)
+        graph_batch_size = int(req_indices.numel())
+        if real_batch_size <= 0 or real_batch_size > graph_batch_size:
+            raise ValueError(
+                "Invalid verify batch size: "
+                f"real={real_batch_size} graph={graph_batch_size}."
+            )
+        if len(draft_tokens_batch) != real_batch_size:
+            raise ValueError("draft_tokens_batch length must match seqs length.")
+        if int(input_ids.numel()) != graph_batch_size * verify_width:
+            raise ValueError(
+                "Verify input_ids length must equal graph_batch_size * verify_width."
+            )
+
+        seq_ids = [seq.seq_id for seq in seqs]
+        prospective_rows, pending_rows = self._plan_decode_rows(seq_ids)
+        old_seq_lens = self.row_seq_lens[prospective_rows].copy()
+        old_logical_lens = self.row_logical_lens[prospective_rows].copy()
+        new_context_lens = old_seq_lens + verify_width
+        max_cols = int(self.buffer_req_to_token_slots.shape[1])
+        if np.any(new_context_lens > max_cols):
+            raise ValueError("Speculative verify allocation exceeds cache row capacity.")
+        if context_capacity is not None and int(new_context_lens.max()) > int(context_capacity):
+            raise ValueError(
+                "Speculative verify exceeded captured graph context capacity: "
+                f"requested={int(new_context_lens.max())} captured={int(context_capacity)}."
+            )
+
+        new_slots = self._take_device_slots(real_batch_size * verify_width).clone()
+        try:
+            self._commit_decode_rows(pending_rows)
+        except BaseException:
+            self._return_prefix_device_slots(new_slots)
+            raise
+
+        self.row_seq_lens[prospective_rows] = new_context_lens
+        self.row_logical_lens[prospective_rows] = old_logical_lens + verify_width
+        allocated_2d = new_slots.view(real_batch_size, verify_width)
+        self._pending_verify_allocation = (
+            prospective_rows,
+            old_seq_lens,
+            old_logical_lens,
+            allocated_2d,
+            verify_width,
+        )
+
+        # Pack [real_B * W] input_ids and positions on CPU pinned buffers.
+        in_np = host_input_ids.numpy()
+        pos_np = host_positions.numpy()
+        for b, (seq, drafts) in enumerate(zip(seqs, draft_tokens_batch)):
+            offset = b * verify_width
+            base_tok = int(seq.decode_input_token)
+            base_pos = int(seq.decode_input_position)
+            in_np[offset] = base_tok
+            pos_np[offset] = base_pos
+            num_drafts = min(len(drafts), verify_width - 1)
+            for w in range(num_drafts):
+                in_np[offset + 1 + w] = int(drafts[w])
+                pos_np[offset + 1 + w] = base_pos + 1 + w
+            for w in range(num_drafts + 1, verify_width):
+                in_np[offset + w] = base_tok
+                pos_np[offset + w] = base_pos + w
+
+        ctx_np = host_context_lens.numpy()
+        req_np = host_req_indices.numpy()
+        mask_np = host_active_mask.numpy()
+        ctx_np[:real_batch_size] = new_context_lens.astype(np.int32, copy=False)
+        req_np[:real_batch_size] = prospective_rows.astype(np.int32, copy=False)
+        mask_np[:real_batch_size] = True
+
+        if graph_batch_size > real_batch_size:
+            first_ctx = int(ctx_np[0])
+            first_row = int(req_np[0])
+            first_in = in_np[:verify_width].copy()
+            first_pos = pos_np[:verify_width].copy()
+            for b in range(real_batch_size, graph_batch_size):
+                offset = b * verify_width
+                in_np[offset : offset + verify_width] = first_in
+                pos_np[offset : offset + verify_width] = first_pos
+            ctx_np[real_batch_size:] = first_ctx
+            req_np[real_batch_size:] = first_row
+            mask_np[real_batch_size:] = False
+
+        non_blocking = bool(host_input_ids.is_pinned())
+        total_real_tokens = real_batch_size * verify_width
+        slot_mapping[:total_real_tokens].copy_(new_slots)
+        if graph_batch_size > real_batch_size:
+            slot_mapping[total_real_tokens:].fill_(-1)
+        input_ids.copy_(host_input_ids, non_blocking=non_blocking)
+        positions.copy_(host_positions, non_blocking=non_blocking)
+        context_lens.copy_(host_context_lens, non_blocking=non_blocking)
+        req_indices.copy_(host_req_indices, non_blocking=non_blocking)
+        active_mask.copy_(host_active_mask, non_blocking=non_blocking)
+
+        if publish_slots_outside_graph:
+            from sparseengine.kernels.triton.decode_graph_metadata import (
+                publish_verify_graph_slots,
+            )
+
+            publish_verify_graph_slots(
+                self.buffer_req_to_token_slots,
+                req_indices,
+                context_lens,
+                slot_mapping,
+                active_mask,
+                verify_width=verify_width,
+            )
+
+        self.layer_batch_state.slot_mapping = slot_mapping
+        self.layer_batch_state.context_lens = context_lens
+        self.layer_batch_state.max_context_len = int(new_context_lens.max())
+        self.layer_batch_state.req_indices = req_indices
+        return input_ids, positions
+
+    def prepare_verify_graph_in(
+        self,
+        *,
+        req_indices: torch.Tensor,
+        context_lens: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        active_mask: torch.Tensor,
+        verify_width: int,
+    ) -> None:
+        from sparseengine.kernels.triton.decode_graph_metadata import (
+            publish_verify_graph_slots,
+        )
+
+        publish_verify_graph_slots(
+            self.buffer_req_to_token_slots,
+            req_indices,
+            context_lens,
+            slot_mapping,
+            active_mask,
+            verify_width=verify_width,
+        )
+
+    @torch.no_grad()
+    def commit_verify_step(
+        self,
+        seqs: list[Sequence],
+        retained_counts: list[int],
+        accepted_input_tokens: list[list[int]],
+    ) -> None:
+        """Retain accepted KV slots, recycle rejected slots, and update prefix cache."""
+        pending = getattr(self, "_pending_verify_allocation", None)
+        if pending is None:
+            raise RuntimeError("commit_verify_step called with no pending verify allocation.")
+        self._pending_verify_allocation = None
+        row_indices, old_seq_lens, old_logical_lens, allocated_2d, verify_width = pending
+        if len(seqs) != len(row_indices) or len(retained_counts) != len(seqs):
+            raise ValueError("commit_verify_step batch length mismatch.")
+
+        rejected_chunks: list[torch.Tensor] = []
+        for i, (seq, keep, tok_ids) in enumerate(
+            zip(seqs, retained_counts, accepted_input_tokens)
+        ):
+            keep = int(keep)
+            if not (1 <= keep <= verify_width):
+                raise ValueError(
+                    f"Invalid retained_kv_slots={keep} for verify_width={verify_width}."
+                )
+            row = int(row_indices[i])
+            old_len = int(old_seq_lens[i])
+            old_logical = int(old_logical_lens[i])
+            self.row_seq_lens[row] = old_len + keep
+            self.row_logical_lens[row] = old_logical + keep
+            if keep < verify_width:
+                self.buffer_req_to_token_slots[
+                    row, old_len + keep : old_len + verify_width
+                ] = 0
+                rejected_chunks.append(allocated_2d[i, keep:verify_width])
+            self._record_prefix_materialization(seq, tok_ids, allocated_2d[i, :keep])
+
+        if rejected_chunks:
+            to_free = (
+                rejected_chunks[0]
+                if len(rejected_chunks) == 1
+                else torch.cat(rejected_chunks, dim=0)
+            )
+            self._return_prefix_device_slots(to_free)
+
+    @torch.no_grad()
+    def rollback_verify_step(self) -> None:
+        """Fully roll back a pending speculative verify allocation (warmup or error)."""
+        pending = getattr(self, "_pending_verify_allocation", None)
+        if pending is None:
+            return
+        self._pending_verify_allocation = None
+        row_indices, old_seq_lens, old_logical_lens, allocated_2d, verify_width = pending
+        for i in range(len(row_indices)):
+            row = int(row_indices[i])
+            old_len = int(old_seq_lens[i])
+            self.row_seq_lens[row] = old_len
+            self.row_logical_lens[row] = int(old_logical_lens[i])
+            self.buffer_req_to_token_slots[row, old_len : old_len + verify_width] = 0
+        self._return_prefix_device_slots(allocated_2d.reshape(-1))

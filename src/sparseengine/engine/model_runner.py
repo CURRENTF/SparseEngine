@@ -47,6 +47,7 @@ from sparseengine.operators import registry as operator_registry
 from sparseengine.operators.decode_attention import (
     collect_decode_graph_participants,
     validate_decode_graph_model,
+    validate_speculative_verify_model,
 )
 from sparseengine.operators.workspace import (
     close_workspace_manager,
@@ -204,6 +205,7 @@ PREFIX_CACHE_CONTROL_RPC_METHODS = {
 DECODE_GRAPH_HOST_STATUS_SYNC_METHODS = {
     "begin_decode_cuda_graph_capture",
     "capture_decode_cuda_graph_warmup",
+    "capture_speculative_verify_warmup",
     "collect_decode_cuda_graph_metadata",
     "exchange_decode_cuda_graph_metadata",
     "register_decode_cuda_graph_buffers",
@@ -247,6 +249,7 @@ TP_RPC_STATUS_SYNC_METHODS = PREFIX_CACHE_CONTROL_RPC_METHODS | {
     "refresh_prefix_cache_hits",
     "reset_after_warmup",
     "run",
+    "run_speculative_verify",
     "submit_async",
     "collect_async",
     "retire_async",
@@ -609,6 +612,36 @@ class ModelRunner:
             graph_pool=self.cuda_graph_pool,
             collective_runtime=self.collective_runtime,
         )
+        self.verify_graph_runner = None
+        if getattr(runtime_config, "resolved_speculative_method", ""):
+            from sparseengine.engine.speculative.verify_runner import (
+                SpeculativeVerifyGraphRunner,
+            )
+
+            validate_speculative_verify_model(self.model)
+            verify_capture_sizes = [
+                size
+                for size in decode_static_capture_sizes
+                if size <= int(runtime_config.speculative_max_batch_size)
+            ]
+            if not verify_capture_sizes:
+                verify_capture_sizes = [
+                    min(
+                        int(runtime_config.max_decoding_seqs),
+                        int(runtime_config.speculative_max_batch_size),
+                    )
+                ]
+            verify_width = int(runtime_config.resolved_num_speculative_tokens) + 1
+            self.verify_graph_runner = SpeculativeVerifyGraphRunner(
+                cache_manager=self.cache_manager,
+                recurrent_state_manager=self.recurrent_state_manager,
+                sparse_controller=self.sparse_controller,
+                run_verify_model=self.run_verify_model,
+                capture_sizes=verify_capture_sizes,
+                verify_width=verify_width,
+                context_capacity=int(runtime_config.max_model_len),
+                graph_pool=None,
+            )
         release_unused_device_memory(self.platform)
         after_runtime = DeviceMemorySnapshot.capture(self.platform, self.device)
         self.cache_runtime_build_measurement = (
@@ -667,6 +700,8 @@ class ModelRunner:
             self.device,
         )
         self.decode_graph_runner.clear_captured_graphs()
+        if getattr(self, "verify_graph_runner", None) is not None:
+            self.verify_graph_runner.clear()
         self.dp_idle_graphs.clear()
         if self.config.decode_graph:
             self.collective_runtime.reset_for_cuda_graph_recapture()
@@ -686,6 +721,7 @@ class ModelRunner:
         if model is not None and getattr(model, "sparse_controller", None) is self.sparse_controller:
             model.sparse_controller = None
         self.decode_graph_runner = None
+        self.verify_graph_runner = None
         self.sparse_controller = None
         self.runtime_state = None
         self.prefix_cache_coordinator = None
@@ -792,6 +828,8 @@ class ModelRunner:
         self.dp_idle_graphs.clear()
         if self.config.decode_graph and self.decode_graph_runner is not None:
             self.decode_graph_runner.clear_captured_graphs()
+            if getattr(self, "verify_graph_runner", None) is not None:
+                self.verify_graph_runner.clear()
             self.platform.synchronize()
         close_runtime_operators = getattr(self.model, "close_runtime_operators", None)
         if callable(close_runtime_operators):
@@ -1792,6 +1830,107 @@ class ModelRunner:
                 self.capture_dp_idle_graph(capacity)
         finally:
             reset_context()
+
+    def capture_speculative_verify_warmup(self, seqs: list[Sequence]) -> None:
+        """Capture one speculative verify CUDA Graph and roll back its dummy slots."""
+        if getattr(self, "verify_graph_runner", None) is None:
+            return
+        from sparseengine.engine.speculative.protocol import SpeculativeProposal
+
+        k = int(self.config.resolved_num_speculative_tokens)
+        return_hidden = str(self.config.resolved_speculative_method) == "mtp"
+        dummy_proposal = SpeculativeProposal(
+            draft_tokens=[[0] * k for _ in seqs],
+            max_draft_tokens=k,
+        )
+        try:
+            self.verify_graph_runner.run(
+                seqs,
+                dummy_proposal,
+                use_cuda_graph=bool(self.config.decode_graph),
+                return_hidden_states=return_hidden,
+                replay_after_capture=False,
+            )
+        finally:
+            self.cache_manager.rollback_verify_step()
+            reset_context()
+
+    @torch.inference_mode()
+    @cpu_timing.timed
+    def run_verify_model(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        return_hidden_states: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        with profiler.record("model_run_verify"):
+            hidden_states = self.model(input_ids, positions)
+            logits = self.model.compute_logits(hidden_states)
+        return logits, (hidden_states if return_hidden_states else None)
+
+    @cpu_timing.timed
+    def run_speculative_verify(
+        self,
+        seqs: list[Sequence],
+        proposal,
+        *,
+        return_hidden_states: bool = False,
+    ):
+        """Execute multi-token speculative verification, rejection sampling, and KV commit."""
+        if getattr(self, "verify_graph_runner", None) is None:
+            raise RuntimeError("Speculative verify runner is not initialized.")
+        from sparseengine.engine.speculative.rejection_sampler import (
+            verify_speculative_batch,
+        )
+
+        with profiler.record("model_run_speculative_verify"):
+            committed = False
+            try:
+                verify_logits, verify_hidden = self.verify_graph_runner.run(
+                    seqs,
+                    proposal,
+                    use_cuda_graph=bool(self.config.decode_graph),
+                    return_hidden_states=return_hidden_states,
+                )
+                outcomes = None
+                if self.parallel_context.attn_tp_rank == 0:
+                    outcomes = verify_speculative_batch(
+                        seqs,
+                        verify_logits,
+                        proposal,
+                        default_eos_token_ids=self.config.eos_token_ids,
+                    )
+                    retained_counts = [int(o.retained_kv_slots) for o in outcomes]
+                    accepted_inputs = [
+                        [int(seq.decode_input_token)]
+                        + [int(t) for t in o.emitted_tokens[: int(o.retained_kv_slots) - 1]]
+                        for seq, o in zip(seqs, outcomes)
+                    ]
+                    commit_payload = [retained_counts, accepted_inputs]
+                else:
+                    commit_payload = [None, None]
+
+                if self.parallel_context.attn_tp_size > 1:
+                    dist.broadcast_object_list(
+                        commit_payload,
+                        src=0,
+                        group=self.parallel_context.attn_tp.process_group,
+                    )
+                retained_counts, accepted_inputs = commit_payload
+                self.cache_manager.commit_verify_step(
+                    seqs,
+                    retained_counts,
+                    accepted_inputs,
+                )
+                committed = True
+                self._post_sparse_forward(seqs, is_prefill=False)
+                if return_hidden_states and verify_hidden is not None:
+                    self._last_verify_hidden_states = (verify_hidden, retained_counts)
+                return outcomes if self.parallel_context.attn_tp_rank == 0 else None
+            finally:
+                if not committed:
+                    self.cache_manager.rollback_verify_step()
+                reset_context()
 
     def _forward_dp_idle(self) -> None:
         # No fabricated request or KV row: idle replicas execute only the
