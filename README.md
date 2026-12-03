@@ -18,7 +18,8 @@ A sparse-first inference engine for long-context LLM serving.
 </div>
 
 Selected results from the [SparseEngine paper](https://arxiv.org/abs/2609.39068),
-with 128K input / 2K output on H100 80GB. Top: decode throughput at each method's
+with 128K input / 2K output. Qwen3-30B-A3B uses one H100 80GB GPU, and
+GLM-4.7-Flash uses two. Top: decode throughput at each system–method pair's
 largest measured batch. Bottom: throughput improvement relative to vLLM Vanilla
 at matched concurrency, with vLLM at 0%. Ours denotes SparseEngine.
 

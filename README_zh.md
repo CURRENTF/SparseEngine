@@ -17,8 +17,8 @@ SparseEngine 是一个面向长上下文大语言模型服务、以稀疏机制�
   <img src="docs/assets/sparse_decode_efficiency_relative_vllm.png" alt="相同并发数下相对 vLLM Vanilla 的解码吞吐量提升" style="width:100%; height:auto;">
 </div>
 
-精选结果来自 [SparseEngine 论文](https://arxiv.org/abs/2609.39068)，使用 H100 80GB、128K 输入 / 2K 输出。
-上图为各方法最大已测批量下的解码吞吐量；下图为相同并发数下相对 vLLM Vanilla 的吞吐量提升（vLLM 为 0% 基线）。图中的 Ours 指 SparseEngine。
+精选结果来自 [SparseEngine 论文](https://arxiv.org/abs/2609.39068)，输入为 128K，输出为 2K。Qwen3-30B-A3B 使用一张 H100 80GB，GLM-4.7-Flash 使用两张。
+上图展示各系统与方法组合在最大已测批量下的解码吞吐量。下图展示相同并发数下相对 vLLM Vanilla 的吞吐量提升（vLLM 为 0% 基线）。图中的 Ours 指 SparseEngine。
 
 ## 项目概览
 
