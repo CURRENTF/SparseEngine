@@ -515,10 +515,13 @@ class ModelRunner:
         self._last_final_hidden: torch.Tensor | None = None
         self.verify_width_buckets: tuple[int, ...] = ()
         spec_method = str(getattr(config, "resolved_speculative_method", "") or "")
+        if spec_method:
+            from sparseengine.engine.speculative.confidence_scheduler import build_verify_width_buckets
+
+            self.verify_width_buckets = build_verify_width_buckets(config.resolved_num_speculative_tokens)
         if spec_method in {"dflash", "dflash2", "dspark"}:
             from sparseengine.engine.speculative.confidence_scheduler import (
                 ConfidenceScheduler,
-                build_verify_width_buckets,
             )
             from sparseengine.engine.speculative.dflash import (
                 DFlashDraftModel,
@@ -537,11 +540,6 @@ class ModelRunner:
                     or layer_ids[0] < 0 or layer_ids[-1] >= len(backbone.layers)):
                 raise ValueError(f"Target backbone cannot supply requested draft feature layers {layer_ids}.")
             max_k = int(config.resolved_num_speculative_tokens)
-            self.verify_width_buckets = (
-                build_verify_width_buckets(max_k)
-                if bool(getattr(config, "speculative_confidence_scheduling", True))
-                else (max_k + 1,)
-            )
             conf_sched = ConfidenceScheduler(
                 available_widths=self.verify_width_buckets,
                 enabled=bool(getattr(config, "speculative_confidence_scheduling", True)),
@@ -570,12 +568,6 @@ class ModelRunner:
 
             max_k = int(config.resolved_num_speculative_tokens)
             use_conf = bool(getattr(config, "speculative_confidence_scheduling", True))
-            if use_conf and max_k >= 2:
-                self.verify_width_buckets = tuple(
-                    sorted(set([2, min(4, max_k + 1), max_k + 1]))
-                )
-            else:
-                self.verify_width_buckets = (max_k + 1,)
             conf_sched = ConfidenceScheduler(
                 available_widths=self.verify_width_buckets,
                 enabled=use_conf,
@@ -944,6 +936,7 @@ class ModelRunner:
             proposer=proposer,
             max_batch_size=int(self.config.speculative_max_batch_size),
             runtime_state=self.runtime_state,
+            available_widths=self.verify_width_buckets,
         )
         self.speculative_tp_sync = SpeculativeTpSync(self.parallel_context.attn_tp)
         if self.parallel_context.attn_tp_rank == 0:
@@ -1960,20 +1953,13 @@ class ModelRunner:
         )
         forced_indices = []
         forced_values = []
+        from sparseengine.sampling_params import resolve_forced_completion_token
+
         for idx, seq in enumerate(publish_seqs):
-            forced = getattr(seq, "benchmark_forced_token_ids", None)
-            if forced is None:
-                continue
-            offset = int(seq.num_completion_tokens)
-            if not 0 <= offset < len(forced):
-                raise RuntimeError(
-                    f"Forced-token cursor is outside the recorded completion: seq_id={seq.seq_id} offset={offset}"
-                )
-            value = int(forced[offset])
-            if value >= int(logits.shape[-1]):
-                raise ValueError(f"Forced token {value} is outside the model vocabulary")
-            forced_indices.append(idx)
-            forced_values.append(value)
+            value = resolve_forced_completion_token(seq, logits.size(-1))
+            if value is not None:
+                forced_indices.append(idx)
+                forced_values.append(value)
         if forced_indices:
             sampled[forced_indices] = torch.tensor(
                 forced_values, dtype=sampled.dtype, device=sampled.device
@@ -2090,14 +2076,23 @@ class ModelRunner:
 
     @cpu_timing.timed
     def run_speculative_step(self, seqs):
-        from sparseengine.engine.speculative.protocol import GpuSpeculativeProposal
+        from sparseengine.engine.speculative.protocol import GpuSpeculativeProposal, VerificationOutcome
 
         controller = self.speculative_controller
         if controller is None:
             return None
+        verify_seqs = seqs
+        excluded = []
+        if len(seqs) <= controller.max_batch_size:
+            row_capacities = [self.runtime_state.verify_row_capacity(seq) for seq in seqs]
+            if 1 in row_capacities:
+                # A row with one remaining slot can consume its anchor through
+                # ordinary decode while the other rows verify in parallel.
+                excluded = [seq for seq, capacity in zip(seqs, row_capacities) if capacity == 1]
+                verify_seqs = [seq for seq, capacity in zip(seqs, row_capacities) if capacity != 1]
         tp_sync = self.speculative_tp_sync
         if self.parallel_context.attn_tp_size == 1:
-            proposal = controller.propose_for_batch(seqs)
+            proposal = controller.propose_for_batch(verify_seqs, reserved_decode_slots=len(excluded))
         else:
             # Neural draft TP is rejected at configuration. Suffix proposes
             # only on rank zero and publishes a small host proposal.
@@ -2105,7 +2100,7 @@ class ModelRunner:
             local_error = None
             if self.parallel_context.attn_tp_rank == 0:
                 try:
-                    proposal = controller.propose_for_batch(seqs)
+                    proposal = controller.propose_for_batch(verify_seqs, reserved_decode_slots=len(excluded))
                 except BaseException as exc:
                     local_error = exc
             self._sync_tp_rpc_status("speculative_proposal", local_error)
@@ -2116,9 +2111,20 @@ class ModelRunner:
             return None
         if isinstance(proposal, GpuSpeculativeProposal):
             tp_sync.broadcast_proposal(proposal.draft_tokens_gpu, proposal.draft_counts_gpu)
-        outcomes = self.run_speculative_verify(seqs, proposal)
+        outcomes = self.run_speculative_verify(verify_seqs, proposal)
+        if excluded:
+            tokens, logprobs = self.run(excluded, False)
         if outcomes is not None:
-            controller.record_outcomes(seqs, outcomes)
+            controller.record_outcomes(verify_seqs, outcomes)
+            if excluded:
+                by_id = {seq.seq_id: outcome for seq, outcome in zip(verify_seqs, outcomes, strict=True)}
+                lps, tops = logprobs if logprobs is not None else (None, None)
+                for row, seq in enumerate(excluded):
+                    by_id[seq.seq_id] = VerificationOutcome(
+                        [tokens[row]] if seq.should_publish_sample else [], 0, 0, 1,
+                        [] if lps is None else [lps[row]], [] if tops is None else [tops[row]],
+                    )
+                outcomes = [by_id[seq.seq_id] for seq in seqs]
         return outcomes
 
     @cpu_timing.timed

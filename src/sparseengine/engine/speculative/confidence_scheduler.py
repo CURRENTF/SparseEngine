@@ -69,11 +69,25 @@ class ConfidenceScheduler:
         self,
         proposal: SpeculativeProposal,
         confidences: list[list[float]] | None,
+        *,
+        max_allowed_width: int | None = None,
     ) -> tuple[SpeculativeProposal, ConfidenceScheduleDecision]:
         """Select optimal verify width and trim draft tokens accordingly."""
-        max_w = self.available_widths[-1]
+        widths = self.available_widths
+        if max_allowed_width is not None:
+            widths = tuple(width for width in widths if width <= max_allowed_width)
+        if not widths:
+            raise ValueError("The verify capacity does not cover a captured width.")
         batch_size = len(proposal.draft_tokens)
         if not self.enabled or batch_size == 0 or len(self.available_widths) == 1:
+            if max_allowed_width is not None and proposal.verify_width > widths[-1]:
+                keep = widths[-1] - 1
+                proposal = SpeculativeProposal(
+                    [drafts[:keep] for drafts in proposal.draft_tokens], keep,
+                    None if proposal.draft_probs is None else [
+                        q[:keep] if q is not None else None for q in proposal.draft_probs
+                    ],
+                )
             return (
                 proposal,
                 ConfidenceScheduleDecision(
@@ -114,7 +128,7 @@ class ConfidenceScheduler:
             return (
                 SpeculativeProposal(
                     draft_tokens=[[] for _ in proposal.draft_tokens],
-                    max_draft_tokens=self.available_widths[0] - 1,
+                    max_draft_tokens=widths[0] - 1,
                     draft_probs=(
                         None
                         if proposal.draft_probs is None
@@ -122,17 +136,17 @@ class ConfidenceScheduler:
                     ),
                 ),
                 ConfidenceScheduleDecision(
-                    selected_width=self.available_widths[0],
+                    selected_width=widths[0],
                     expected_tokens_per_seq=1.0,
                     pruned_draft_tokens=pruned,
                 ),
             )
 
-        best_w = self.available_widths[-1]
+        best_w = widths[-1]
         best_score = -1.0
         best_exp_per_seq = 1.0
 
-        for w in self.available_widths:
+        for w in widths:
             k = w - 1
             if k <= 0:
                 continue
@@ -154,7 +168,7 @@ class ConfidenceScheduler:
             return (
                 SpeculativeProposal(
                     draft_tokens=[[] for _ in proposal.draft_tokens],
-                    max_draft_tokens=self.available_widths[0] - 1,
+                    max_draft_tokens=widths[0] - 1,
                     draft_probs=(
                         None
                         if proposal.draft_probs is None
@@ -162,7 +176,7 @@ class ConfidenceScheduler:
                     ),
                 ),
                 ConfidenceScheduleDecision(
-                    selected_width=self.available_widths[0],
+                    selected_width=widths[0],
                     expected_tokens_per_seq=1.0,
                     pruned_draft_tokens=pruned,
                 ),
@@ -201,10 +215,16 @@ class ConfidenceScheduler:
             ),
         )
 
-    def schedule_gpu(self, counts, confidences, max_draft_tokens):
+    def schedule_gpu(self, counts, confidences, max_draft_tokens, *, max_allowed_width=None):
         """Select the same width from survival curves without reading draft tokens."""
+        widths_cpu = self.available_widths
+        if max_allowed_width is not None:
+            widths_cpu = tuple(width for width in widths_cpu if width <= max_allowed_width)
+        if not widths_cpu:
+            raise ValueError("The verify capacity does not cover a captured width.")
         if not self.enabled or len(self.available_widths) == 1:
-            return counts, max_draft_tokens + 1
+            width = max_draft_tokens + 1 if max_allowed_width is None else widths_cpu[-1]
+            return counts.clamp_max(width - 1), width
         device = counts.device
         batch_size = counts.numel()
         if confidences is None:
@@ -218,9 +238,9 @@ class ConfidenceScheduler:
             eligible &= survival >= self.min_survival_threshold
             counts = eligible.sum(-1, dtype=torch.int32)
         survival = torch.where(eligible, survival, 0.0).sum(0)
-        widths = torch.tensor(self.available_widths, dtype=torch.int32, device=device)
+        widths = torch.tensor(widths_cpu, dtype=torch.int32, device=device)
         costs = torch.tensor(
-            [self._step_cost(batch_size, width) for width in self.available_widths],
+            [self._step_cost(batch_size, width) for width in widths_cpu],
             dtype=torch.float64, device=device,
         )
         expected = batch_size + (survival * (positions < widths[:, None] - 1)).sum(-1)
@@ -239,8 +259,6 @@ class ConfidenceScheduler:
 def build_verify_width_buckets(max_draft_tokens: int) -> tuple[int, ...]:
     """Return compact sorted verify widths covering [2 .. max_draft_tokens + 1]."""
     max_w = int(max_draft_tokens) + 1
-    if max_w <= 4:
-        return (max_w,)
-    candidates = [w for w in (4, 8, 12, 16, 24, 32) if w < max_w]
+    candidates = [w for w in (2, 4, 8, 12, 16, 24, 32) if w < max_w]
     candidates.append(max_w)
     return tuple(sorted(set(candidates)))

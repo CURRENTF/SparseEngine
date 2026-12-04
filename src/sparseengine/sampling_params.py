@@ -15,6 +15,19 @@ def _as_eos_token_id_set(
     return frozenset(int(token_id) for token_id in value)
 
 
+def resolve_forced_completion_token(seq, vocab_size: int) -> int | None:
+    forced = getattr(seq, "benchmark_forced_token_ids", None)
+    if forced is None:
+        return None
+    offset = int(seq.num_completion_tokens)
+    if not 0 <= offset < len(forced):
+        raise RuntimeError(f"Forced-token cursor is outside the recorded completion: seq_id={seq.seq_id} offset={offset}")
+    value = int(forced[offset])
+    if not 0 <= value < vocab_size:
+        raise ValueError(f"Forced token {value} is outside the model vocabulary")
+    return value
+
+
 def resolve_eos_token_ids(
     request_eos_token_ids: int | Iterable[int] | None = (),
     configured_eos_token_ids: int | Iterable[int] | None = (),

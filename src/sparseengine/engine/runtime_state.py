@@ -242,26 +242,43 @@ class RuntimeState:
         if free < needed:
             self.prefix_cache_coordinator.evict_for_slots(needed - free)
 
-    def can_verify_speculative_batch(self, seqs, verify_width):
+    def can_verify_speculative_batch(self, seqs, verify_width, *, reserved_decode_slots=0):
         if self.recurrent_state_manager is not None:
             if not self.recurrent_state_manager.can_verify_batch(seqs, verify_width):
                 return False
         mixed_reclaimable = 0
         if self.prefix_cache_coordinator is not None:
             block = self.prefix_cache_coordinator.prefix_cache_block_size
-            # A mixed prefix snapshots live GDN state exactly at a completed block.
-            if any(seq.decode_input_position % block + verify_width > block for seq in seqs):
+            if verify_width > block:
                 return False
             mixed_reclaimable = self._mixed_prefix_step_reclaimable_slots()
-        if self.draft_kv_store is not None and not self.draft_kv_store.can_verify_batch(seqs, verify_width):
-            return False
+        budget = {}
         if mixed_reclaimable > 0:
-            return self.cache_manager.can_verify_speculative_batch(
-                seqs,
-                verify_width,
-                extra_reclaimable_slots=mixed_reclaimable,
-            )
-        return self.cache_manager.can_verify_speculative_batch(seqs, verify_width)
+            budget["extra_reclaimable_slots"] = mixed_reclaimable
+        if reserved_decode_slots:
+            budget["reserved_decode_slots"] = reserved_decode_slots
+        return self.cache_manager.can_verify_speculative_batch(seqs, verify_width, **budget)
+
+    def verify_row_capacity(self, seq):
+        logical = int(self.config.max_model_len) - seq.decode_input_position
+        physical = self.cache_manager.verify_row_capacity(seq)
+        return min(logical, physical)
+
+    def max_verifiable_width(self, seqs, max_width: int, *, reserved_decode_slots=0) -> int:
+        if not seqs:
+            return 0
+        upper = min(max_width, *(self.verify_row_capacity(seq) for seq in seqs))
+        if self.prefix_cache_coordinator is not None:
+            upper = min(upper, self.prefix_cache_coordinator.prefix_cache_block_size)
+        lower, best = 2, 0
+        while lower <= upper:
+            width = (lower + upper) // 2
+            if self.can_verify_speculative_batch(seqs, width, reserved_decode_slots=reserved_decode_slots):
+                best = width
+                lower = width + 1
+            else:
+                upper = width - 1
+        return best
 
     def begin_verify_step(self, seqs, draft_tokens_batch, *, verify_width, **inputs):
         if self._verify_batch is not None:
@@ -295,21 +312,56 @@ class RuntimeState:
             if not 1 <= count <= width or len(tokens) != count:
                 raise ValueError("Accepted inputs must match the retained verify span.")
         slots = self.cache_manager.commit_verify_step(seqs, retained_counts, accepted_input_tokens)
-        if self.recurrent_state_manager is not None:
-            self.recurrent_state_manager.commit_verify(seqs, retained_counts)
+        recurrent = self.recurrent_state_manager
+        coordinator = self.prefix_cache_coordinator
+        if recurrent is not None and coordinator is None:
+            recurrent.commit_verify(seqs, retained_counts)
         # Request cleanup discards pending blocks on failure. Publish only once
         # both the target and its slot-aligned draft payload are usable.
         if write_draft is not None:
             write_draft(slots)
-        if self.prefix_cache_coordinator is not None:
+        if coordinator is not None:
             try:
-                self.prefix_cache_coordinator.record_verify_tokens(seqs, accepted_input_tokens)
-                self.prefix_cache_coordinator.commit_pending_blocks(seqs)
+                if recurrent is None:
+                    coordinator.record_verify_tokens(seqs, accepted_input_tokens)
+                else:
+                    self._commit_mixed_verify(seqs, retained_counts, accepted_input_tokens, recurrent, coordinator)
+                coordinator.commit_pending_blocks(seqs)
             finally:
-                self.prefix_cache_coordinator.finish_step()
+                coordinator.finish_step()
         self.cache_manager.on_forward_end(seqs, False)
         self._verify_batch = None
         return slots
+
+    @staticmethod
+    def _commit_mixed_verify(seqs, retained_counts, accepted_inputs, recurrent, coordinator):
+        snapshots = {}
+
+        def allocate_snapshot(seq, block_end):
+            if seq.seq_id in snapshots:
+                raise RuntimeError("Mixed verify crossed more than one recurrent snapshot boundary.")
+            payload = recurrent.allocate_verify_snapshot(block_end)
+            snapshots[seq.seq_id] = payload
+            return payload
+
+        coordinator.record_verify_tokens(seqs, accepted_inputs, snapshot_factory=allocate_snapshot)
+        if snapshots:
+            destinations = [snapshots.get(seq.seq_id) for seq in seqs]
+            steps = []
+            block_size = coordinator.prefix_cache_block_size
+            for seq, keep, destination in zip(seqs, retained_counts, destinations, strict=True):
+                if destination is None:
+                    steps.append(-1)
+                    continue
+                pre = seq.decode_input_position
+                boundary = ((pre + keep) // block_size) * block_size
+                step = boundary - pre - 1
+                if not 0 <= step < keep or destination.token_count != boundary:
+                    raise RuntimeError("Mixed verify prefix snapshot boundary differs from the retained span.")
+                steps.append(step)
+            recurrent.commit_verify(seqs, retained_counts, boundary_steps=steps, snapshot_rows=destinations)
+        else:
+            recurrent.commit_verify(seqs, retained_counts)
 
     def rollback_verify_step(self):
         if self._verify_batch is None:

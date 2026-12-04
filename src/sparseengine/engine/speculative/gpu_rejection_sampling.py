@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import torch
 
 from sparseengine.engine.speculative.protocol import VerificationOutcome
-from sparseengine.sampling_params import resolve_eos_token_ids
+from sparseengine.sampling_params import resolve_eos_token_ids, resolve_forced_completion_token
 
 
 @dataclass(frozen=True)
@@ -274,6 +274,12 @@ def verify_gpu_batch(
             tokens, accepted = _sample_explicit(target, safe_drafts, lengths, draft_probs, generator)
         else:
             tokens, accepted = _sample_point_mass(target, anchors, safe_drafts, lengths, generator)
+    forced = [(row, resolve_forced_completion_token(seq, vocab)) for row, seq in enumerate(seqs)
+              if getattr(seq, "benchmark_forced_token_ids", None) is not None]
+    if forced:
+        rows, values = torch.tensor(forced, dtype=torch.long, device=device).unbind(1)
+        tokens[rows, 0] = values.to(tokens.dtype)
+        accepted[rows] = 0
     kept = _clip_eos(seqs, tokens, accepted + 1, default_eos_token_ids)
     if tp_sync is not None:
         tp_sync.broadcast_accept(tokens, kept)

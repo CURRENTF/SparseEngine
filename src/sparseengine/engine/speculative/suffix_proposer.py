@@ -199,20 +199,23 @@ class SuffixProposer:
         # the shared cross-turn pool once.
         self._tracked_completions: dict[int, list[int]] = {}
 
-    def propose(self, seqs: list[Sequence]) -> SpeculativeProposal | None:
+    def propose(self, seqs: list[Sequence], *, draft_budgets=None, max_allowed_width=None) -> SpeculativeProposal | None:
         if not seqs:
             return None
         drafts_batch: list[list[int]] = []
         any_draft = False
         max_n = self.max_n
         min_n = self.min_n
-        k = self.num_speculative_tokens
+        k = self.num_speculative_tokens if max_allowed_width is None else max_allowed_width - 1
         shared_min_n = max(3, min_n)
 
-        for seq in seqs:
+        for row, seq in enumerate(seqs):
             remaining = int(seq.max_tokens) - int(seq.num_completion_tokens)
+            cap = min(k, remaining - 1)
+            if draft_budgets is not None:
+                cap = min(cap, draft_budgets[row])
             # Need at least 2 remaining tokens for speculation to beat 1-token decode.
-            if remaining <= 1 or seq.is_recompute_decode or len(seq.token_ids) < min_n + 1:
+            if cap <= 0 or seq.is_recompute_decode or len(seq.token_ids) < min_n + 1:
                 drafts_batch.append([])
                 continue
 
@@ -225,7 +228,6 @@ class SuffixProposer:
             index.sync(tokens)
 
             tail = tokens[-max_n:]
-            cap = min(k, remaining - 1)
             key = (tail[-2], tail[-1])
             bucket = index.anchors.get(key)
             draft: list[int] = []

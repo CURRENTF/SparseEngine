@@ -117,7 +117,10 @@ class DraftProposer(Protocol):
     name: str
     num_speculative_tokens: int
 
-    def propose(self, seqs: list[Sequence]) -> SpeculativeProposal | None: ...
+    def propose(
+        self, seqs: list[Sequence], *, draft_budgets: list[int] | None = None,
+        max_allowed_width: int | None = None,
+    ) -> SpeculativeProposal | None: ...
 
     def on_verify_commit(
         self,

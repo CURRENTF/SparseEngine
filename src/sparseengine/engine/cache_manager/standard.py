@@ -1409,11 +1409,12 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
         verify_width: int,
         *,
         extra_reclaimable_slots: int = 0,
+        reserved_decode_slots: int = 0,
     ) -> bool:
         """Check whether all sequences can safely allocate ``verify_width`` slots."""
         if not seqs or verify_width <= 1:
             return False
-        needed_slots = len(seqs) * int(verify_width)
+        needed_slots = len(seqs) * int(verify_width) + int(reserved_decode_slots)
         base_free = int(self._num_free_slots) + max(0, int(extra_reclaimable_slots))
         available_slots = base_free
         if available_slots < needed_slots:
@@ -1422,14 +1423,13 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
             available_slots = base_free + self._prefix_step_reclaimable_slots()
         if available_slots < needed_slots:
             return False
-        max_cols = int(self.buffer_req_to_token_slots.shape[1])
-        for seq in seqs:
-            row = self.seq_id_to_row.get(seq.seq_id)
-            if row is None:
-                return False
-            if int(self.row_seq_lens[row]) + int(verify_width) > max_cols:
-                return False
-        return True
+        return all(self.verify_row_capacity(seq) >= verify_width for seq in seqs)
+
+    def verify_row_capacity(self, seq: Sequence) -> int:
+        row = self.seq_id_to_row.get(seq.seq_id)
+        if row is None:
+            return 0
+        return int(self.buffer_req_to_token_slots.shape[1]) - int(self.row_seq_lens[row])
 
     @torch.no_grad()
     def prepare_verify_graph_step(

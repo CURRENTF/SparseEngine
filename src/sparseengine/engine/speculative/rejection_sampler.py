@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import torch
 
-from sparseengine.sampling_params import resolve_eos_token_ids
+from sparseengine.sampling_params import resolve_eos_token_ids, resolve_forced_completion_token
 from sparseengine.engine.sequence import Sequence
 from sparseengine.engine.speculative.protocol import (
     GpuSpeculativeProposal,
@@ -414,6 +414,32 @@ def verify_speculative_batch(
             f"verify_logits must be 2D or 3D, got shape {tuple(verify_logits.shape)}."
         )
 
+    publishing = [i for i, seq in enumerate(seqs) if getattr(seq, "should_publish_sample", True)]
+    if len(publishing) != batch_size:
+        outcomes = [VerificationOutcome([], 0, 0, 1) for _ in seqs]
+        if not publishing:
+            return outcomes
+        active_rows = torch.tensor(publishing, dtype=torch.long, device=logits_3d.device)
+        if isinstance(proposal, GpuSpeculativeProposal):
+            active = GpuSpeculativeProposal(
+                proposal.draft_tokens_gpu.index_select(0, active_rows),
+                proposal.draft_counts_gpu.index_select(0, active_rows),
+                proposal.anchors_gpu.index_select(0, active_rows),
+                proposal.positions_gpu.index_select(0, active_rows), width,
+            )
+        else:
+            active = SpeculativeProposal(
+                [proposal.draft_tokens[i] for i in publishing], width - 1,
+                None if proposal.draft_probs is None else [proposal.draft_probs[i] for i in publishing],
+            )
+        sampled = verify_speculative_batch(
+            [seqs[i] for i in publishing], logits_3d.index_select(0, active_rows), active,
+            default_eos_token_ids=default_eos_token_ids, generator=generator, tp_sync=tp_sync,
+        )
+        for i, outcome in zip(publishing, sampled, strict=True):
+            outcomes[i] = outcome
+        return outcomes
+
     if logits_3d.is_cuda and seqs:
         from sparseengine.engine.speculative.gpu_rejection_sampling import verify_gpu_batch
 
@@ -444,7 +470,7 @@ def verify_speculative_batch(
     if all_fast_greedy:
         # Single vectorized GPU argmax + single tiny [B, W] D2H transfer.
         argmax_batch = torch.argmax(logits_3d, dim=-1).tolist()
-        return [
+        outcomes = [
             _verify_sequence_greedy_no_penalty(
                 seq,
                 argmax_batch[i],
@@ -455,18 +481,27 @@ def verify_speculative_batch(
             for i, seq in enumerate(seqs)
         ]
 
-    draft_probs_list = proposal.draft_probs
-    outcomes: list[VerificationOutcome] = []
-    for i, seq in enumerate(seqs):
-        seq_draft_probs = None if draft_probs_list is None else draft_probs_list[i]
-        outcomes.append(
-            _verify_sequence_general(
-                seq,
-                logits_3d[i],
-                proposal.draft_tokens[i],
-                seq_draft_probs,
-                default_eos_token_ids=default_eos_token_ids,
-                generator=generator,
+    else:
+        draft_probs_list = proposal.draft_probs
+        outcomes = []
+        for i, seq in enumerate(seqs):
+            seq_draft_probs = None if draft_probs_list is None else draft_probs_list[i]
+            outcomes.append(
+                _verify_sequence_general(
+                    seq, logits_3d[i], proposal.draft_tokens[i], seq_draft_probs,
+                    default_eos_token_ids=default_eos_token_ids, generator=generator,
+                )
             )
+    for row, seq in enumerate(seqs):
+        forced = resolve_forced_completion_token(seq, logits_3d.size(-1))
+        if forced is None:
+            continue
+        presence = getattr(seq, "_presence_penalty_tokens", None)
+        repetition = getattr(seq, "_repetition_penalty_tokens", None)
+        logits = _apply_penalties_1d(
+            logits_3d[row, 0], presence_penalty=seq.presence_penalty, repetition_penalty=seq.repetition_penalty,
+            presence_seen=presence.seen if presence else set(), repetition_seen=repetition.seen if repetition else set(),
         )
+        lp, top = _extract_step_logprobs(logits, forced, seq.logprobs)
+        outcomes[row] = VerificationOutcome([forced], 0, 0, 1, [lp], [top])
     return outcomes

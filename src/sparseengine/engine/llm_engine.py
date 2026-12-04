@@ -1877,6 +1877,8 @@ class LLMEngine:
                 logprob_step_outputs = []
                 for seq, outcome in zip(seqs, outcomes):
                     emitted = [int(tok) for tok in outcome.emitted_tokens]
+                    if not emitted:
+                        continue
                     token_outputs.append((seq.seq_id, emitted))
                     logprob_step_outputs.append(
                         (

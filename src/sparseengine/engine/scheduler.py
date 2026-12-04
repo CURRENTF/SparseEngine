@@ -1227,6 +1227,9 @@ class Scheduler:
     ) -> None:
         """Advance decode sequences after a lossless multi-token speculative verify step."""
         for seq, outcome in zip(seqs, outcomes):
+            if seq.is_recompute_decode:
+                self.postprocess([seq], [0], False, retain_finished=retain_finished)
+                continue
             emitted = outcome.emitted_tokens
             token_lps = outcome.token_logprobs or [None] * len(emitted)
             top_lps = outcome.top_logprobs or [None] * len(emitted)

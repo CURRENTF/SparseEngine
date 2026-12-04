@@ -871,18 +871,20 @@ class DFlashProposer:
         keys, values = self.draft_model.project_context_features(hidden[indices], positions)
         self.store.write_verify_committed_kv(seqs, keys, values, retained_counts, positions, committed_slots)
 
-    def _eligible_drafts(self, seqs):
+    def _eligible_drafts(self, seqs, draft_budgets):
         k_max = self.num_speculative_tokens
         eligible = []
         for idx, seq in enumerate(seqs):
             count = min(k_max, seq.max_tokens - seq.num_completion_tokens - 1)
+            if draft_budgets is not None:
+                count = min(count, draft_budgets[idx])
             if count > 0 and not seq.is_recompute_decode and self.store.has_context(seq.seq_id):
                 eligible.append((idx, seq, count))
         return eligible
 
     @torch.inference_mode()
-    def propose_gpu(self, seqs: list[Sequence]) -> GpuSpeculativeProposal | None:
-        eligible = self._eligible_drafts(seqs)
+    def propose_gpu(self, seqs: list[Sequence], *, draft_budgets=None, max_allowed_width=None) -> GpuSpeculativeProposal | None:
+        eligible = self._eligible_drafts(seqs, draft_budgets)
         if not eligible:
             return None
         result = self.graph_runner.run([seq for _, seq, _ in eligible])
@@ -899,17 +901,19 @@ class DFlashProposer:
             anchors = torch.tensor([seq.decode_input_token for seq in seqs], device=self.device)
             positions = torch.tensor([seq.decode_input_position for seq in seqs], device=self.device)
         counts_gpu = torch.tensor(counts, dtype=torch.int32, device=self.device)
-        width = self.num_speculative_tokens + 1
+        width = self.num_speculative_tokens + 1 if max_allowed_width is None else max_allowed_width
         if self.confidence_scheduler is not None:
-            counts_gpu, width = self.confidence_scheduler.schedule_gpu(counts_gpu, confidences, width - 1)
+            counts_gpu, width = self.confidence_scheduler.schedule_gpu(
+                counts_gpu, confidences, self.num_speculative_tokens, max_allowed_width=max_allowed_width,
+            )
             if width == 0:
                 return None
         return GpuSpeculativeProposal(tokens, counts_gpu, anchors, positions, width)
 
     @torch.inference_mode()
-    def propose(self, seqs: list[Sequence]) -> SpeculativeProposal | None:
-        k_max = self.num_speculative_tokens
-        eligible = self._eligible_drafts(seqs)
+    def propose(self, seqs: list[Sequence], *, draft_budgets=None, max_allowed_width=None) -> SpeculativeProposal | None:
+        k_max = self.num_speculative_tokens if max_allowed_width is None else max_allowed_width - 1
+        eligible = self._eligible_drafts(seqs, draft_budgets)
         if not eligible:
             return None
         batch = [seq for _, seq, _ in eligible]
@@ -937,7 +941,9 @@ class DFlashProposer:
             draft_probs=None,
         )
         if self.confidence_scheduler is not None:
-            proposal, _ = self.confidence_scheduler.schedule(proposal, confidences_batch)
+            proposal, _ = self.confidence_scheduler.schedule(
+                proposal, confidences_batch, max_allowed_width=max_allowed_width,
+            )
             if not proposal.has_any_draft:
                 return None
         return proposal

@@ -181,6 +181,39 @@ def test_runtime_state_verify_capacity_counts_mixed_prefix_reclaimable_slots():
         prefix_cache_block_size=16,
         step_reclaimable_slots=lambda: 8,
     )
-    state = RuntimeState(SimpleNamespace(), manager, prefix_cache_coordinator=coordinator)
+    state = RuntimeState(SimpleNamespace(max_model_len=16), manager, prefix_cache_coordinator=coordinator)
     assert state.can_verify_speculative_batch([seq], verify_width=4)
     assert not state.can_verify_speculative_batch([seq], verify_width=9)
+    assert state.max_verifiable_width([seq], max_width=9) == 8
+
+
+def test_draft_capacity_clips_width_and_keeps_forced_row_in_verify_batch():
+    import numpy as np
+    from sparseengine.engine.runtime_state import RuntimeState
+    from sparseengine.engine.speculative.controller import SpeculativeController
+    from sparseengine.engine.speculative.suffix_proposer import SuffixProposer
+    from sparseengine.sampling_params import SamplingParams
+
+    manager = _make_standard_manager_for_prefix(block_size=4)
+    manager.enable_prefix_caching = False
+    manager.prefix_cache = None
+    manager.row_logical_lens = np.zeros((2,), dtype=np.int32)
+    manager._num_free_slots = 24
+    active = Sequence([1, 2, 3, 1, 2, 3, 1, 2])
+    forced = Sequence([5, 6, 5, 6], SamplingParams(
+        max_tokens=4, ignore_eos=True, benchmark_forced_token_ids=(7, 8, 9, 10),
+    ))
+    manager._allocate(active.seq_id, len(active))
+    manager._allocate(forced.seq_id, len(forced))
+    state = RuntimeState(SimpleNamespace(max_model_len=16), manager)
+    controller = SpeculativeController(
+        proposer=SuffixProposer(num_speculative_tokens=7),
+        max_batch_size=2, runtime_state=state, available_widths=(2, 4, 8),
+    )
+    assert state.max_verifiable_width([active, forced], max_width=8) == 6
+    assert state.max_verifiable_width([active, forced], max_width=8, reserved_decode_slots=1) == 5
+    result = controller.propose_for_batch([active, forced])
+    assert result.verify_width == 4
+    assert result.draft_tokens[0]
+    assert result.draft_tokens[1] == []
+    assert controller.stats.bypass_steps == 0

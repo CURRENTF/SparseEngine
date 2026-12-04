@@ -3847,25 +3847,27 @@ class SnapKVCacheManager(CacheManager):
         self,
         seqs: list[Sequence],
         verify_width: int,
+        *,
+        reserved_decode_slots: int = 0,
     ) -> bool:
         """Check per-layer free KV slots and row capacities for speculative verify."""
         if not seqs or verify_width <= 1:
             return False
-        needed = len(seqs) * int(verify_width)
+        needed = len(seqs) * int(verify_width) + int(reserved_decode_slots)
         for layer_id in self.kv_transformer_layer_indices():
             if self._num_free_slots[layer_id] < needed:
                 return False
+        return all(self.verify_row_capacity(seq) >= verify_width for seq in seqs)
+
+    def verify_row_capacity(self, seq: Sequence) -> int:
+        capacity = self.max_model_len
+        for layer_id in self.kv_transformer_layer_indices():
             buf = self.buffer_req_to_token_slots[layer_id]
-            if buf is None:
-                return False
-            max_cols = int(buf.shape[1])
-            row_map = self.seq_id_to_row[layer_id]
-            row_lens = self.row_seq_lens[layer_id]
-            for seq in seqs:
-                row = row_map.get(seq.seq_id)
-                if row is None or int(row_lens[row]) + int(verify_width) > max_cols:
-                    return False
-        return True
+            row = self.seq_id_to_row[layer_id].get(seq.seq_id)
+            if buf is None or row is None:
+                return 0
+            capacity = min(capacity, int(buf.shape[1]) - int(self.row_seq_lens[layer_id][row]))
+        return capacity
 
     @torch.no_grad()
     def prepare_verify_graph_step(

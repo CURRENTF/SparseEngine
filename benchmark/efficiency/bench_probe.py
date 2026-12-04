@@ -796,7 +796,8 @@ def run_sparseengine_probe(
                         for request in warmup_trace[offset:offset + width]:
                             waiting_for_first.add(int(llm.add_request(
                                 request.prompt_token_ids,
-                                SamplingParams(temperature=0.0, top_p=1.0, top_k=1,
+                                SamplingParams(temperature=args.temperature, top_p=args.top_p,
+                                               top_k=1 if args.temperature <= 1e-10 else 0,
                                                ignore_eos=True, max_tokens=request.output_len,
                                                presence_penalty=args.presence_penalty,
                                                repetition_penalty=args.repetition_penalty),
@@ -862,7 +863,8 @@ def run_sparseengine_probe(
                                 arrival = t_start if wave_size else time.perf_counter()
                                 seq_id = int(llm.add_request(
                                     request.prompt_token_ids,
-                                    SamplingParams(temperature=0.0, top_p=1.0, top_k=1,
+                                    SamplingParams(temperature=args.temperature, top_p=args.top_p,
+                                                   top_k=1 if args.temperature <= 1e-10 else 0,
                                                    ignore_eos=True, max_tokens=request.output_len,
                                                    presence_penalty=args.presence_penalty,
                                                    repetition_penalty=args.repetition_penalty),
@@ -919,7 +921,8 @@ def run_sparseengine_probe(
                         spec_counts = {
                             key: spec_after[key] - spec_before[key]
                             for key in ("verified_sequences", "total_emitted_tokens",
-                                        "total_proposed_tokens", "total_accepted_draft_tokens")
+                                        "total_proposed_tokens", "total_accepted_draft_tokens",
+                                        "bypass_steps")
                         } if spec_after is not None else {}
                         state_after = llm.debug_sparse_state_summaries()[0]
                         graph_after = state_after["decode_graph"]
@@ -1163,9 +1166,9 @@ def run_sparseengine_churn(
                             llm.add_request(
                                 request.prompt_token_ids,
                                 SamplingParams(
-                                    temperature=0.0,
-                                    top_p=1.0,
-                                    top_k=1,
+                                    temperature=args.temperature,
+                                    top_p=args.top_p,
+                                    top_k=1 if args.temperature <= 1e-10 else 0,
                                     ignore_eos=True,
                                     max_tokens=request.output_len,
                                     presence_penalty=args.presence_penalty,
@@ -1208,9 +1211,9 @@ def run_sparseengine_churn(
                                     llm.add_request(
                                         request.prompt_token_ids,
                                         SamplingParams(
-                                            temperature=0.0,
-                                            top_p=1.0,
-                                            top_k=1,
+                                            temperature=args.temperature,
+                                            top_p=args.top_p,
+                                            top_k=1 if args.temperature <= 1e-10 else 0,
                                             ignore_eos=True,
                                             max_tokens=request.output_len,
                                             presence_penalty=args.presence_penalty,
@@ -1985,6 +1988,10 @@ def parse_args():
         help="fixed measures one variable-length batch; churn oversubscribes the scheduler.",
     )
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--temperature", type=float, default=0.0,
+                        help="Native request sampling temperature, also used during warmup.")
+    parser.add_argument("--top-p", type=float, default=1.0,
+                        help="Native request nucleus cutoff, also used during warmup.")
     parser.add_argument("--presence-penalty", type=float, default=0.,
                         help="Native SparseEngine request presence penalty; also applied during warmup.")
     parser.add_argument("--repetition-penalty", type=float, default=1.,
@@ -2075,12 +2082,18 @@ def parse_args():
         help="nvidia-smi activity sampling interval for each measured case.",
     )
     args = parser.parse_args()
+    if not math.isfinite(args.temperature) or args.temperature < 0:
+        parser.error("--temperature must be finite and nonnegative")
+    if not math.isfinite(args.top_p) or not 0 < args.top_p <= 1:
+        parser.error("--top-p must be in (0, 1]")
     if not math.isfinite(args.presence_penalty) or not -2 <= args.presence_penalty <= 2:
         parser.error("--presence-penalty must be finite and in [-2, 2]")
     if not math.isfinite(args.repetition_penalty) or args.repetition_penalty <= 0:
         parser.error("--repetition-penalty must be finite and positive")
     if args.engine != "sparseengine" and (args.presence_penalty != 0 or args.repetition_penalty != 1):
         parser.error("Sampling penalty probes currently require --engine sparseengine")
+    if (args.engine != "sparseengine" or args.decode_only_steps) and (args.temperature != 0 or args.top_p != 1):
+        parser.error("Stochastic sampling requires a native request-mode probe")
     return args
 
 

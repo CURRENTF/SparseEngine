@@ -176,12 +176,17 @@ class MTPProposer:
             self.ingest(seq, seq.decode_input_position, tokens[i], hidden[i * width:i * width + keep], slots)
 
     @torch.inference_mode()
-    def propose(self, seqs):
+    def propose(self, seqs, *, draft_budgets=None, max_allowed_width=None):
+        k_max = self.num_speculative_tokens if max_allowed_width is None else max_allowed_width - 1
         entries = []
         for i, seq in enumerate(seqs):
-            count = min(self.num_speculative_tokens, seq.max_tokens - seq.num_completion_tokens - 1)
+            count = min(k_max, seq.max_tokens - seq.num_completion_tokens - 1)
+            if draft_budgets is not None:
+                count = min(count, draft_budgets[i])
+            if count <= 0 or seq.is_recompute_decode:
+                continue
             prev = self.store.previous_hidden(seq.seq_id, seq.decode_input_position)
-            if count > 0 and prev is not None and not seq.is_recompute_decode and self.store.has_context(seq.seq_id):
+            if prev is not None and self.store.has_context(seq.seq_id):
                 entries.append((i, seq, prev, count))
         if not entries:
             return None
@@ -255,9 +260,11 @@ class MTPProposer:
                         break
                 confidences[idx] = conf[i][:count]
             drafts[idx] = paths[i][:count]
-        proposal = SpeculativeProposal(drafts, self.num_speculative_tokens)
+        proposal = SpeculativeProposal(drafts, k_max)
         if use_conf:
-            proposal, _ = self.confidence_scheduler.schedule(proposal, confidences)
+            proposal, _ = self.confidence_scheduler.schedule(
+                proposal, confidences, max_allowed_width=max_allowed_width,
+            )
         return proposal if proposal.has_any_draft else None
 
     def on_verify_commit(

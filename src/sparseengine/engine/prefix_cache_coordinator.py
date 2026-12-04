@@ -330,16 +330,16 @@ class PrefixCacheCoordinator(RadixPrefixRuntime):
             else:
                 self._record_tokens(seq, [seq.decode_input_token])
 
-    def record_verify_tokens(self, seqs, accepted_inputs):
+    def record_verify_tokens(self, seqs, accepted_inputs, *, snapshot_factory=None):
         if self.prefix_cache is not None:
             for seq, tokens in zip(seqs, accepted_inputs, strict=True):
                 if seq.seq_id not in self.capacity_limited_seq_ids:
-                    self._record_tokens(seq, tokens)
+                    self._record_tokens(seq, tokens, snapshot_factory=snapshot_factory)
 
     def finish_step(self) -> None:
         self._prefix_offload_step_h2d_operations.clear()
 
-    def _record_tokens(self, seq: Sequence, token_ids: list[int]) -> None:
+    def _record_tokens(self, seq: Sequence, token_ids: list[int], *, snapshot_factory=None) -> None:
         if getattr(seq, "multimodal_digest", None) is not None:
             return
         if not token_ids:
@@ -380,10 +380,8 @@ class PrefixCacheCoordinator(RadixPrefixRuntime):
                     block_start,
                     block_end,
                 )
-                recurrent_payload = self.recurrent_state_manager.build_prefix_recurrent_payload(
-                    seq,
-                    block_end,
-                )
+                build_snapshot = snapshot_factory or self.recurrent_state_manager.build_prefix_recurrent_payload
+                recurrent_payload = build_snapshot(seq, block_end)
                 actual_recurrent_bytes = int(
                     self.recurrent_state_manager.prefix_recurrent_payload_nbytes(
                         recurrent_payload

@@ -225,7 +225,7 @@ class RecurrentStateManager(VerifyParticipant):
             (self.verify_u[local], self.verify_k[local], self.verify_g[local]),
         )
 
-    def commit_verify(self, seqs, retained_counts):
+    def commit_verify(self, seqs, retained_counts, *, boundary_steps=None, snapshot_rows=None):
         if self.verify_batch is None:
             raise RuntimeError("No pending recurrent verify transaction.")
         ids, width = self.verify_batch
@@ -242,6 +242,8 @@ class RecurrentStateManager(VerifyParticipant):
             counts = torch.as_tensor(retained_counts, dtype=torch.int32, device="cpu")
             counts = counts.to(self.device, non_blocking=True)
         rows = self.verify_rows[:len(ids)]
+        if boundary_steps is not None:
+            self._snapshot_verify_boundary(rows, boundary_steps, snapshot_rows, width)
         commit_gdn_conv_window(
             self.all_layer_buffers["conv_state"], self.verify_raw_conv, rows, rows, counts, width=width,
         )
@@ -250,6 +252,47 @@ class RecurrentStateManager(VerifyParticipant):
             self.verify_u, self.verify_k, self.verify_g, width=width, steps_are_counts=True,
         )
         self.verify_batch = None
+
+    def allocate_verify_snapshot(self, token_count):
+        # Each Radix block owns its storage so eviction releases exactly its accounted bytes.
+        slabs = {name: pool.new_empty((pool.size(0), *pool.shape[2:]))
+                 for name, pool in self.all_layer_buffers.items()}
+        states = {
+            idx: {name: slab[local] for name, slab in slabs.items()}
+            for idx, local in self.layer_idx_to_local.items()
+        }
+        return RecurrentPrefixPayload(token_count, states)
+
+    def _snapshot_verify_boundary(self, rows, boundary_steps, snapshot_rows, width):
+        if len(boundary_steps) != rows.numel():
+            raise ValueError("Recurrent boundary steps must match the verify batch.")
+        first_layer = next(iter(self.layer_idx_to_local))
+        conv_ptrs = []
+        state_ptrs = []
+        for step, payload in zip(boundary_steps, snapshot_rows, strict=True):
+            if payload is None:
+                if step >= 0:
+                    raise ValueError("A recurrent boundary step requires a snapshot destination.")
+                conv_ptrs.append(0)
+                state_ptrs.append(0)
+            else:
+                if not 0 <= step < width:
+                    raise ValueError("Recurrent boundary step exceeds the verify window.")
+                states = payload.layer_states[first_layer]
+                conv_ptrs.append(states["conv_state"].data_ptr())
+                state_ptrs.append(states["recurrent_state"].data_ptr())
+        steps = torch.tensor(boundary_steps, dtype=torch.int32, device="cpu").to(self.device, non_blocking=True)
+        conv = torch.tensor(conv_ptrs, dtype=torch.long, device="cpu").to(self.device, non_blocking=True)
+        state = torch.tensor(state_ptrs, dtype=torch.long, device="cpu").to(self.device, non_blocking=True)
+        dst = self.verify_conv_indices[:rows.numel()]
+        commit_gdn_conv_window(
+            self.all_layer_buffers["conv_state"], self.verify_raw_conv, rows, dst, steps,
+            width=width, dst_bases=conv, steps_are_counts=False,
+        )
+        reconstruct_gdn_ssm_from_tuples(
+            self.all_layer_buffers["recurrent_state"], rows, dst, steps, self.verify_u, self.verify_k,
+            self.verify_g, width=width, dst_bases=state,
+        )
 
     def rollback_verify(self):
         self.verify_batch = None

@@ -794,3 +794,39 @@ class GpuSpeculativeProposalTest(unittest.TestCase):
         kept, width = scheduler.schedule_gpu(torch.tensor(counts, device="cuda", dtype=torch.int32), conf.cuda(), 7)
         assert width == host.verify_width
         assert kept.tolist() == [len(row) for row in host.draft_tokens]
+
+
+def test_unpublished_verify_row_advances_replay_and_forced_row_publishes_recorded_token():
+    from sparseengine.engine.scheduler import Scheduler
+
+    replay = Sequence([1, 2, 3])
+    replay.append_token(4)
+    replay.append_token(5)
+    replay.start_recompute_replay()
+    replay.num_prefilled_tokens = replay.num_prompt_tokens
+    forced = Sequence([1, 2], SamplingParams(
+        max_tokens=3, ignore_eos=True, benchmark_forced_token_ids=(7, 8, 9), logprobs=1,
+    ))
+    forced.append_token(7)
+    active = Sequence([1, 2], SamplingParams(temperature=0))
+    seqs = [replay, forced, active]
+    logits = torch.zeros(3, 3, 16)
+    logits[:, 0, 2] = 12
+    logits[2, 1, 3] = 12
+    proposal = SpeculativeProposal([[], [], [2]], 2)
+    outcomes = verify_speculative_batch(seqs, logits, proposal)
+
+    assert outcomes[0].emitted_tokens == []
+    assert outcomes[0].retained_kv_slots == 1
+    assert outcomes[1].emitted_tokens == [8]
+    torch.testing.assert_close(torch.tensor(outcomes[1].token_logprobs[0]), logits[1, 0].log_softmax(0)[8])
+    assert outcomes[2].emitted_tokens == [2, 3]
+
+    scheduler = object.__new__(Scheduler)
+    scheduler.eos_token_ids = ()
+    scheduler.decoding = seqs.copy()
+    Scheduler.postprocess_multi_token(scheduler, seqs, outcomes, retain_finished=True)
+    assert replay.completion_token_ids == [4, 5]
+    assert not replay.is_recompute_replay
+    assert forced.completion_token_ids == [7, 8]
+    assert active.completion_token_ids == [2, 3]
