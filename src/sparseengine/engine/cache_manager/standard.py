@@ -1478,7 +1478,7 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
                 f"requested={int(new_context_lens.max())} captured={int(context_capacity)}."
             )
 
-        new_slots = self._take_device_slots(real_batch_size * verify_width).clone()
+        new_slots = self._take_device_slots(real_batch_size * verify_width, copy=True)
         try:
             self._commit_decode_rows(pending_rows)
         except BaseException:
@@ -1597,40 +1597,29 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
         pending = getattr(self, "_pending_verify_allocation", None)
         if pending is None:
             raise RuntimeError("commit_verify_step called with no pending verify allocation.")
-        self._pending_verify_allocation = None
-        row_indices, old_seq_lens, old_logical_lens, allocated_2d, verify_width = pending
-        if len(seqs) != len(row_indices) or len(retained_counts) != len(seqs):
+        rows, old_lens, old_logical, allocated, width = pending
+        if not len(rows) == len(seqs) == len(retained_counts) == len(accepted_input_tokens):
             raise ValueError("commit_verify_step batch length mismatch.")
+        if any(not 1 <= k <= width or len(tokens) != k
+               for k, tokens in zip(retained_counts, accepted_input_tokens)):
+            raise ValueError("Accepted inputs must match the retained verify span.")
 
-        rejected_chunks: list[torch.Tensor] = []
-        for i, (seq, keep, tok_ids) in enumerate(
-            zip(seqs, retained_counts, accepted_input_tokens)
-        ):
-            keep = int(keep)
-            if not (1 <= keep <= verify_width):
-                raise ValueError(
-                    f"Invalid retained_kv_slots={keep} for verify_width={verify_width}."
-                )
-            row = int(row_indices[i])
-            old_len = int(old_seq_lens[i])
-            old_logical = int(old_logical_lens[i])
-            self.row_seq_lens[row] = old_len + keep
-            self.row_logical_lens[row] = old_logical + keep
-            if keep < verify_width:
-                self.buffer_req_to_token_slots[
-                    row, old_len + keep : old_len + verify_width
-                ] = 0
-                rejected_chunks.append(allocated_2d[i, keep:verify_width])
-            self._record_prefix_materialization(seq, tok_ids, allocated_2d[i, :keep])
-
-        if rejected_chunks:
-            to_free = (
-                rejected_chunks[0]
-                if len(rejected_chunks) == 1
-                else torch.cat(rejected_chunks, dim=0)
-            )
-            self._return_prefix_device_slots(to_free)
-        return [allocated_2d[i, :keep] for i, keep in enumerate(retained_counts)]
+        kept = [allocated[i, :k] for i, k in enumerate(retained_counts)]
+        rejected = [allocated[i, k:] for i, k in enumerate(retained_counts) if k < width]
+        # Complete allocation-dependent work while all slots are still owned by
+        # the rollback record. Prefix blocks become visible at on_forward_end.
+        recycle = torch.cat(rejected) if len(rejected) > 1 else next(iter(rejected), None)
+        for seq, tokens, slots in zip(seqs, accepted_input_tokens, kept):
+            self._record_prefix_materialization(seq, tokens, slots)
+        for row, start, keep in zip(rows, old_lens, retained_counts):
+            if keep < width:
+                self.buffer_req_to_token_slots[row, start + keep:start + width] = 0
+        self.row_seq_lens[rows] = old_lens + retained_counts
+        self.row_logical_lens[rows] = old_logical + retained_counts
+        if recycle is not None:
+            self._return_prefix_device_slots(recycle)
+        self._pending_verify_allocation = None
+        return kept
 
     @torch.no_grad()
     def rollback_verify_step(self) -> None:

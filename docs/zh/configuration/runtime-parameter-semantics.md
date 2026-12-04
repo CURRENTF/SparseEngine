@@ -216,3 +216,15 @@ query 数量，不包含 prompt queries。
 
 R-KV 要求 `rkv_similarity_threshold=0.5` 和 `rkv_recent_similar_keep=1`。
 选择语义已变化，旧 RKV 结果需要重新运行后才能比较。
+
+## 投机解码的目标模型验证
+
+默认的 `speculative_verify_math_mode="decode"` 按普通解码的 batch 大小执行未量化
+BF16 目标模型的线性投影。对于带循环状态的混合模型，全注意力层也按普通解码的查询
+形状执行。量化投影沿用其算子。`"packed"` 将验证 token 合并计算，可提高吞吐。
+GEMM 或注意力归约顺序的变化可能改变接近决策边界时贪心选出的 token。
+
+设置 `speculative_method="auto"` 和 `speculative_draft_model`，可根据检查点选择
+DFlash、DFlash2 或 DSpark。全注意力草稿可以与目标 KV 共享槽位；滑动窗口草稿和
+逐层压缩 KV 的目标模型使用有界的请求级环形缓存。`speculative_draft_window_size`
+可显式限制草稿上下文。滑动窗口检查点自身的窗口大小是上限。

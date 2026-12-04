@@ -73,6 +73,9 @@ def normalize_speculative(config) -> None:
         config.resolved_num_speculative_tokens = 0
         return
 
+    if getattr(config, "speculative_verify_math_mode", "decode") not in {"decode", "packed"}:
+        raise ValueError("speculative_verify_math_mode must be 'decode' or 'packed'.")
+
     if method == "mtp" and not _model_supports_native_mtp(config):
         model_type = getattr(getattr(config, "hf_config", None), "model_type", None)
         num_mtp = getattr(
@@ -84,11 +87,14 @@ def normalize_speculative(config) -> None:
         )
 
     raw_k = getattr(config, "num_speculative_tokens", None)
+    checkpoint_k = None
+    if raw:
+        draft_config = raw.get("dspark_config") or raw.get("dflash_config") or {}
+        width = draft_config.get("block_size", raw.get("block_size", 16))
+        checkpoint_k = width if method == "dspark" else width - 1
     if raw_k is None:
-        if raw:
-            draft_config = raw.get("dspark_config") or raw.get("dflash_config") or {}
-            width = draft_config.get("block_size", raw.get("block_size", 16))
-            k = width if method == "dspark" else width - 1
+        if checkpoint_k is not None:
+            k = checkpoint_k
         elif method == "mtp":
             k = _DEFAULT_MTP_DRAFT_TOKENS
         else:
@@ -101,6 +107,8 @@ def normalize_speculative(config) -> None:
         k = int(raw_k)
     if not 1 <= k <= 31:
         raise ValueError(f"Draft width requires num_speculative_tokens in [1, 31], got {k}.")
+    if checkpoint_k is not None and k > checkpoint_k:
+        raise ValueError(f"Requested {k} draft tokens exceeds checkpoint capacity {checkpoint_k}.")
     config.resolved_num_speculative_tokens = k
 
     min_n = int(getattr(config, "speculative_ngram_min_n", 2))
@@ -138,6 +146,8 @@ def normalize_speculative(config) -> None:
         raise ValueError(
             "Speculative decoding does not support kv_cache_layout='head_slots'."
         )
+    if method != "suffix" and getattr(config, "tensor_parallel_size", 1) > 1:
+        raise ValueError("Neural draft models currently require tensor_parallel_size=1.")
     if getattr(config, "attn_dp_size", 1) > 1:
         raise ValueError(
             "Speculative decoding currently requires data_parallel_size=1."

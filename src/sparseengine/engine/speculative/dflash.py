@@ -253,7 +253,7 @@ class _DFlashAttention(nn.Module):
         sin_noise: torch.Tensor,
         paged_attention,
     ) -> torch.Tensor:
-        """Batched QKV/O projections with per-seq zero-copy non-causal attention."""
+        """Project all rows and attend to their paged context and noise slots in one batch."""
         bsz = view.kv_seqlens.shape[0]
         total_q = bsz * block_size
         if self._qkv_weight is not None:

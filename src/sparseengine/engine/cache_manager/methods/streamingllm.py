@@ -34,6 +34,18 @@ class StreamingLLMCacheManager(SnapKVCacheManager):
     def prefill_batched_tokens_margin(self) -> int:
         return int(self.config.recent_keep_tokens)
 
+    def can_verify_speculative_batch(self, seqs, verify_width):
+        if not super().can_verify_speculative_batch(seqs, verify_width):
+            return False
+        # A multi-token target pass must not read history that an intervening
+        # single-token decode would have evicted. All layers share this window.
+        budget = self.config.sink_keep_tokens + self.config.recent_keep_tokens
+        if budget <= 0:
+            return True
+        layer = self.kv_transformer_layer_indices()[0]
+        lengths = self.decode_kv_lens_for_layer(layer, seqs)
+        return all(length + verify_width <= 2 * budget for length in lengths)
+
     def decode_window_costs(self, seq: Sequence, tokens: int) -> dict[str, int]:
         tokens = max(0, int(tokens))
         budget = int(self.config.sink_keep_tokens) + int(self.config.recent_keep_tokens)

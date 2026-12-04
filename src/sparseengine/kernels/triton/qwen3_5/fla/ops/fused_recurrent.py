@@ -293,7 +293,8 @@ def fused_recurrent_gated_delta_rule_fwd(
     a_raw, stride_a_tok = _ensure_gate_token_strided(a_raw, HV)
     b_raw, stride_b_tok = _ensure_gate_token_strided(b_raw, HV)
     BK = triton.next_power_of_2(K)
-    if T == 1:
+    if T == 1 or not store_final_state or store_only_last_state:
+        # Verify and replay use the same reduction tree as decode.
         # Decode path: use larger BV to reduce kernel instances (4 blocks instead of 16)
         # and more warps for better SM utilization at T=1 where there's no pipelining benefit
         BV = min(triton.next_power_of_2(V), 32)

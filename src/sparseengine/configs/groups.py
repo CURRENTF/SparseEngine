@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass, field
 
+from sparseengine.method_registry import SpeculativeVerifyContract
+
 
 @dataclass(kw_only=True)
 class PrefixCacheConfig:
@@ -201,8 +203,9 @@ class SpeculativeConfig:
 
     speculative_method: str | None = None
     resolved_speculative_method: str = field(default="", init=False)
+    speculative_verify_math_mode: str = "decode"
     speculative_draft_window_size: int | None = None
-    resolved_speculative_verify_contract: object | None = field(default=None, init=False)
+    resolved_speculative_verify_contract: SpeculativeVerifyContract | None = field(default=None, init=False)
     draft_kv_bytes_per_shared_slot: int = field(default=0, init=False)
     speculative_draft_model: str | None = None
     num_speculative_tokens: int | None = None

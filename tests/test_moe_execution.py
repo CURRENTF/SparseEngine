@@ -45,6 +45,19 @@ def test_fusion_limit_uses_separate_branches_above_limit():
     torch.testing.assert_close(plan(x, is_prefill=False), x * 3)
 
 
+def test_verify_uses_logical_decode_batch_for_shared_expert_reduction():
+    plan = MoeExecutionPlan(
+        routed=lambda x: x, shared=lambda x: x, fused=lambda x: x * 3,
+        fuse_decode=True, fusion_token_limit=2,
+        communication=AllReduceMoeCommunication(lambda x: x), chunk_size=None,
+    )
+    for batch in (1, 2, 3):
+        rows = torch.ones(batch, 4)
+        expected = plan(rows, is_prefill=False).repeat_interleave(4, dim=0)
+        actual = plan(rows.repeat_interleave(4, dim=0), is_prefill=False, decode_query_width=4)
+        torch.testing.assert_close(actual, expected)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 def test_parallel_eager_and_shared_pool_graphs_against_reference(dtype):

@@ -4,6 +4,7 @@ import torch.nn.functional as F
 
 from sparseengine.distributed import get_parallel_context
 from sparseengine.quantization import QuantizationRegistry
+from sparseengine.utils.context import get_context
 from sparseengine.utils.profiler import profiler
 
 
@@ -231,6 +232,13 @@ class LinearBase(nn.Module):
         self, x: torch.Tensor, bias: torch.Tensor | None,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        rows = get_context().verify_projection_rows
+        if rows and not self.quantized and x.shape[0] > rows:
+            # cuBLAS may change split-K reduction order with M. Linear rows are
+            # independent, so contiguous groups can use the decode GEMM shape.
+            groups = [F.linear(part, self.weight, bias) for part in x.split(rows)]
+            result = torch.cat(groups)
+            return result if out is None else out.copy_(result)
         if out is not None and not self.quantized:
             differentiable = torch.is_grad_enabled() and (
                 x.requires_grad or self.weight.requires_grad

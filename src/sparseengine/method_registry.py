@@ -135,7 +135,7 @@ def resolve_speculative_verify_contract(
     return replace(
         base, default_draft_kv_binding=binding,
         supports_radix_prefix_reuse=base.supports_radix_prefix_reuse
-        and binding is not DraftKVBindingMode.BOUNDED_RING and not has_linear_attention,
+        and binding is not DraftKVBindingMode.BOUNDED_RING,
     )
 
 

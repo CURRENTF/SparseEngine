@@ -146,7 +146,7 @@ def publish_uniform_sparse_decode_graph_slots(
     )
 
 
-__all__ = ["publish_uniform_sparse_decode_graph_slots"]
+__all__ = ["publish_uniform_sparse_decode_graph_slots", "publish_uniform_sparse_verify_graph_slots"]
 
 
 @triton.jit

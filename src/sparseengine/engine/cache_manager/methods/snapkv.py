@@ -3928,7 +3928,7 @@ class SnapKVCacheManager(CacheManager):
                     f"need={needed} free={self._num_free_slots[layer_id]}."
                 )
             rows = np.asarray(
-                [self._get_free_row(layer_id, sid) for sid in seq_ids], dtype=np.int32
+                [self.seq_id_to_row[layer_id][sid] for sid in seq_ids], dtype=np.int32
             )
             old_lens = self.row_seq_lens[layer_id][rows].copy()
             new_lens = old_lens + verify_width
@@ -3948,6 +3948,14 @@ class SnapKVCacheManager(CacheManager):
 
         # Allocate per-layer verify slots and populate static per-layer buffers.
         per_layer_alloc_2d: dict[int, torch.Tensor] = {}
+        self._pending_verify_allocation = (
+            per_layer_alloc_2d.keys(),
+            per_layer_rows,
+            per_layer_old_lens,
+            per_layer_alloc_2d,
+            verify_width,
+        )
+
         host_ctx_np = host_layer_context_lens.numpy()
         host_req_np = host_layer_req_indices.numpy()
         for layer_id in layer_ids:
@@ -3967,14 +3975,6 @@ class SnapKVCacheManager(CacheManager):
             if graph_batch_size > real_batch_size:
                 host_ctx_np[layer_id, real_batch_size:] = int(new_lens[0])
                 host_req_np[layer_id, real_batch_size:] = int(rows[0])
-
-        self._pending_verify_allocation = (
-            layer_ids,
-            per_layer_rows,
-            per_layer_old_lens,
-            per_layer_alloc_2d,
-            verify_width,
-        )
 
         # Pack [real_B * W] input_ids and positions.
         in_np = host_input_ids.numpy()
@@ -4071,40 +4071,26 @@ class SnapKVCacheManager(CacheManager):
         pending = getattr(self, "_pending_verify_allocation", None)
         if pending is None:
             raise RuntimeError("commit_verify_step called with no pending sparse verify allocation.")
+        layer_ids, layer_rows, layer_old_lens, allocated, width = pending
+        if len(retained_counts) != len(seqs) or not all(1 <= k <= width for k in retained_counts):
+            raise ValueError("Invalid retained counts for the sparse verify allocation.")
+        rejected = [i * width + j for i, keep in enumerate(retained_counts) for j in range(keep, width)]
+        indices = torch.tensor(rejected, device=self.device, dtype=torch.long) if rejected else None
+        for layer in layer_ids:
+            rows, old_lens = layer_rows[layer], layer_old_lens[layer]
+            if indices is not None:
+                ptr = self._num_free_slots[layer]
+                # These entries only become free once every layer is ready.
+                torch.index_select(allocated[layer].flatten(), 0, indices,
+                                   out=self.free_slots_stack[layer][ptr:ptr + len(rejected)])
+                table = self.buffer_req_to_token_slots[layer]
+                for row, start, keep in zip(rows, old_lens, retained_counts):
+                    if keep < width:
+                        table[row, start + keep:start + width] = 0
+            self.row_seq_lens[layer][rows] = old_lens + retained_counts
+        for layer in layer_ids:
+            self._num_free_slots[layer] += len(rejected)
         self._pending_verify_allocation = None
-        layer_ids, per_layer_rows, per_layer_old_lens, per_layer_alloc_2d, verify_width = pending
-        if len(retained_counts) != len(seqs):
-            raise ValueError("commit_verify_step batch length mismatch.")
-
-        for layer_id in layer_ids:
-            rows = per_layer_rows[layer_id]
-            old_lens = per_layer_old_lens[layer_id]
-            alloc_2d = per_layer_alloc_2d[layer_id]
-            row_lens = self.row_seq_lens[layer_id]
-            slot_table = self.buffer_req_to_token_slots[layer_id]
-            rejected_chunks: list[torch.Tensor] = []
-            for i, keep in enumerate(retained_counts):
-                keep = int(keep)
-                if not (1 <= keep <= verify_width):
-                    raise ValueError(
-                        f"Invalid retained_kv_slots={keep} for verify_width={verify_width}."
-                    )
-                row = int(rows[i])
-                old_len = int(old_lens[i])
-                row_lens[row] = old_len + keep
-                if keep < verify_width:
-                    slot_table[row, old_len + keep : old_len + verify_width] = 0
-                    rejected_chunks.append(alloc_2d[i, keep:verify_width])
-            if rejected_chunks:
-                to_free = (
-                    rejected_chunks[0]
-                    if len(rejected_chunks) == 1
-                    else torch.cat(rejected_chunks, dim=0)
-                )
-                n_free = int(to_free.numel())
-                ptr = self._num_free_slots[layer_id]
-                self.free_slots_stack[layer_id][ptr : ptr + n_free].copy_(to_free)
-                self._num_free_slots[layer_id] = ptr + n_free
 
     @torch.no_grad()
     def rollback_verify_step(self) -> None:

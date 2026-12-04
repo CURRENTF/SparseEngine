@@ -15,7 +15,7 @@ from sparseengine.operators.gated_delta_rule import GatedDeltaRuleProvider, Prep
 def test_verify_and_mixed_retention_match_token_by_token_decode(dtype):
     device = torch.device("cuda")
     torch.manual_seed(137)
-    batch, width, hv, hk, dim = 3, 5, 4, 2, 32
+    batch, width, hv, hk, dim = 3, 5, 4, 2, 128
     conv_dim = (2 * hk + hv) * dim
     def rand(*shape):
         return torch.randn(shape, device=device, dtype=dtype) * .25
