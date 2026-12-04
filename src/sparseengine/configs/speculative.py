@@ -8,7 +8,19 @@ _VALID_SPECULATIVE_METHODS = frozenset(
     {"", "auto", "dflash", "dflash2", "mtp", "suffix", "ngram"}
 )
 _MTP_SUPPORTED_MODEL_TYPES = frozenset({"glm4_moe_lite"})
-_SPARSE_METHODS_COMPATIBLE_WITH_SPECULATIVE = frozenset({"", "omnikv"})
+_SPARSE_METHODS_COMPATIBLE_WITH_SPECULATIVE = frozenset(
+    {
+        "",
+        "omnikv",
+        "snapkv",
+        "streamingllm",
+        "pyramidkv",
+        "h2o",
+        "kvzip",
+        "rkv",
+        "skipkv",
+    }
+)
 _DEFAULT_MTP_DRAFT_TOKENS = 3
 _DEFAULT_SUFFIX_DRAFT_TOKENS = 5
 _DEFAULT_DFLASH_DRAFT_TOKENS = 15

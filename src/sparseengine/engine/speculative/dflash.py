@@ -344,6 +344,110 @@ class _DFlashAttention(nn.Module):
         return self.o_proj(attn_out.reshape(total_q, -1))
 
 
+def _grouped_dynamic_convolve(
+    hidden: torch.Tensor,
+    dynamic: torch.Tensor,
+    base: torch.Tensor,
+    group_size: int,
+) -> torch.Tensor:
+    """Two-tap causal grouped dynamic convolution matching DFlash2DraftModel."""
+    batch, length, hidden_size = hidden.shape
+    groups = hidden_size // group_size
+    blocks = hidden.view(batch, length, groups, group_size)
+    dyn = dynamic.view(batch, length, base.shape[0], groups, 1)
+    output = torch.zeros_like(blocks)
+    for offset in range(min(int(base.shape[0]), length)):
+        values = (
+            blocks
+            if offset == 0
+            else F.pad(blocks[:, :-offset], (0, 0, 0, 0, offset, 0))
+        )
+        kernel = base[offset].view(1, 1, groups, group_size).to(hidden.dtype)
+        output = output + kernel * values
+        output = torch.addcmul(output, dyn[:, :, offset], values)
+    return output.view_as(hidden)
+
+
+class GroupedDynamicCausalConv(nn.Module):
+    """DFlash2 pre/post grouped dynamic causal convolution over a draft block."""
+
+    def __init__(self, hidden_size: int, kernel_size: int, group_size: int) -> None:
+        super().__init__()
+        self.kernel_size = int(kernel_size)
+        self.group_size = int(group_size)
+        groups = int(hidden_size) // self.group_size
+        self.base_kernel = nn.Parameter(
+            torch.zeros(2, self.kernel_size, int(hidden_size))
+        )
+        self.kernel_projection = nn.Linear(
+            int(hidden_size), 2 * self.kernel_size * groups, bias=False
+        )
+
+    def prepare(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        groups = int(hidden.shape[-1]) // self.group_size
+        dynamic = self.kernel_projection(hidden).view(
+            *hidden.shape[:-1], 2, self.kernel_size, groups
+        )
+        out = _grouped_dynamic_convolve(
+            hidden, dynamic[..., 0, :, :], self.base_kernel[0], self.group_size
+        )
+        return out, dynamic[..., 1, :, :]
+
+    def finish(self, hidden: torch.Tensor, dynamic: torch.Tensor) -> torch.Tensor:
+        return _grouped_dynamic_convolve(
+            hidden, dynamic, self.base_kernel[1], self.group_size
+        )
+
+
+class CandidateSelector(nn.Module):
+    """DFlash2 low-rank bilinear candidate path selector for coherent block drafting."""
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int,
+        vocab_size: int,
+        rank: int,
+        top_k: int,
+    ) -> None:
+        super().__init__()
+        self.rank = int(rank)
+        self.top_k = int(top_k)
+        self.predecessor_codebook = nn.Embedding(int(vocab_size), self.rank)
+        self.successor_codebook = nn.Embedding(int(vocab_size), self.rank)
+        self.hidden_projection = nn.Linear(int(hidden_size), self.rank, bias=False)
+
+    @torch.inference_mode()
+    def select_greedy(
+        self,
+        hidden: torch.Tensor,
+        logits: torch.Tensor,
+        anchor_ids: torch.Tensor,
+        *,
+        return_confidences: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Trace coherent greedy path across [B, K, V] logits conditioned on anchor_ids [B]."""
+        k_top = min(self.top_k, int(logits.shape[-1]))
+        unary, candidates = torch.topk(logits, k_top, dim=-1, sorted=False)
+        h_proj = self.hidden_projection(hidden)  # [B, K, R]
+        predecessor = anchor_ids
+        path_cols: list[torch.Tensor] = []
+        conf_cols: list[torch.Tensor] = []
+        for pos in range(int(hidden.shape[1])):
+            pred_vec = self.predecessor_codebook(predecessor) * h_proj[:, pos]  # [B, R]
+            succ_mat = self.successor_codebook(candidates[:, pos])  # [B, top_k, R]
+            scores = unary[:, pos] + torch.einsum("br,bkr->bk", pred_vec, succ_mat)
+            best_idx = torch.argmax(scores, dim=-1)
+            if return_confidences:
+                probs = torch.softmax(scores.float(), dim=-1)
+                conf_cols.append(probs.gather(-1, best_idx.unsqueeze(-1)).squeeze(-1))
+            predecessor = candidates[:, pos].gather(-1, best_idx.unsqueeze(-1)).squeeze(-1)
+            path_cols.append(predecessor)
+        path = torch.stack(path_cols, dim=1)  # [B, K]
+        confs = torch.stack(conf_cols, dim=1) if return_confidences else None
+        return path, confs
+
+
 class _DFlashDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -356,6 +460,8 @@ class _DFlashDecoderLayer(nn.Module):
         rms_norm_eps: float,
         attention_bias: bool = False,
         sliding_window: int | None = None,
+        conv_kernel_size: int = 0,
+        conv_group_size: int = 0,
     ) -> None:
         super().__init__()
         self.self_attn = _DFlashAttention(
@@ -370,6 +476,16 @@ class _DFlashDecoderLayer(nn.Module):
         self.mlp = _DFlashMLP(hidden_size, intermediate_size)
         self.input_layernorm = _DFlashRMSNorm(hidden_size, eps=rms_norm_eps)
         self.post_attention_layernorm = _DFlashRMSNorm(hidden_size, eps=rms_norm_eps)
+        if conv_kernel_size > 0 and conv_group_size > 0:
+            self.attention_conv: GroupedDynamicCausalConv | None = GroupedDynamicCausalConv(
+                hidden_size, conv_kernel_size, conv_group_size
+            )
+            self.mlp_conv: GroupedDynamicCausalConv | None = GroupedDynamicCausalConv(
+                hidden_size, conv_kernel_size, conv_group_size
+            )
+        else:
+            self.attention_conv = None
+            self.mlp_conv = None
 
     def forward(
         self,
@@ -385,6 +501,10 @@ class _DFlashDecoderLayer(nn.Module):
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
+        attn_dyn = None
+        if self.attention_conv is not None:
+            h3d, attn_dyn = self.attention_conv.prepare(hidden_states.unsqueeze(0))
+            hidden_states = h3d.squeeze(0)
         hidden_states = self.self_attn(
             hidden_states,
             k_buf,
@@ -396,10 +516,22 @@ class _DFlashDecoderLayer(nn.Module):
             cu_q=cu_q,
             cu_k=cu_k,
         )
+        if attn_dyn is not None and self.attention_conv is not None:
+            hidden_states = self.attention_conv.finish(
+                hidden_states.unsqueeze(0), attn_dyn
+            ).squeeze(0)
         hidden_states = residual + hidden_states
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
+        mlp_dyn = None
+        if self.mlp_conv is not None:
+            h3d, mlp_dyn = self.mlp_conv.prepare(hidden_states.unsqueeze(0))
+            hidden_states = h3d.squeeze(0)
         hidden_states = self.mlp(hidden_states)
+        if mlp_dyn is not None and self.mlp_conv is not None:
+            hidden_states = self.mlp_conv.finish(
+                hidden_states.unsqueeze(0), mlp_dyn
+            ).squeeze(0)
         return residual + hidden_states
 
     def forward_batch(
@@ -415,8 +547,15 @@ class _DFlashDecoderLayer(nn.Module):
         cu_q_single: torch.Tensor | None = None,
         cu_k_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        bsz = len(cached_lens)
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
+        attn_dyn = None
+        if self.attention_conv is not None:
+            h3d, attn_dyn = self.attention_conv.prepare(
+                hidden_states.view(bsz, block_size, -1)
+            )
+            hidden_states = h3d.view(bsz * block_size, -1)
         hidden_states = self.self_attn.forward_batch(
             hidden_states,
             k_bufs_per_seq,
@@ -429,10 +568,24 @@ class _DFlashDecoderLayer(nn.Module):
             cu_q_single=cu_q_single,
             cu_k_rows=cu_k_rows,
         )
+        if attn_dyn is not None and self.attention_conv is not None:
+            hidden_states = self.attention_conv.finish(
+                hidden_states.view(bsz, block_size, -1), attn_dyn
+            ).view(bsz * block_size, -1)
         hidden_states = residual + hidden_states
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
+        mlp_dyn = None
+        if self.mlp_conv is not None:
+            h3d, mlp_dyn = self.mlp_conv.prepare(
+                hidden_states.view(bsz, block_size, -1)
+            )
+            hidden_states = h3d.view(bsz * block_size, -1)
         hidden_states = self.mlp(hidden_states)
+        if mlp_dyn is not None and self.mlp_conv is not None:
+            hidden_states = self.mlp_conv.finish(
+                hidden_states.view(bsz, block_size, -1), mlp_dyn
+            ).view(bsz * block_size, -1)
         return residual + hidden_states
 
 
@@ -459,6 +612,15 @@ class DFlashDraftModel(nn.Module):
         rope_theta = float(rope_params.get("rope_theta", cfg.get("rope_theta", 1_000_000.0)))
         layer_types = cfg.get("layer_types") or ["full_attention"] * self.num_hidden_layers
         raw_sw = cfg.get("sliding_window")
+        self.conv_kernel_size = int(dflash_cfg.get("conv_kernel_size", 0) or 0)
+        self.conv_group_size = int(dflash_cfg.get("conv_group_size", 0) or 0)
+        self.selector_rank = int(dflash_cfg.get("selector_rank", 0) or 0)
+        self.selector_top_k = int(dflash_cfg.get("selector_top_k", 0) or 0)
+        self.vocab_size = int(cfg.get("vocab_size", 0) or 0)
+        self.is_dflash2 = bool(
+            (self.conv_kernel_size > 0 and self.conv_group_size > 0)
+            or (self.selector_rank > 0 and self.selector_top_k > 0)
+        )
 
         self.fc = nn.Linear(
             len(self.target_layer_ids) * self.hidden_size,
@@ -481,11 +643,23 @@ class DFlashDraftModel(nn.Module):
                         if raw_sw is not None and layer_types[idx] == "sliding_attention"
                         else None
                     ),
+                    conv_kernel_size=self.conv_kernel_size,
+                    conv_group_size=self.conv_group_size,
                 )
                 for idx in range(self.num_hidden_layers)
             ]
         )
         self.norm = _DFlashRMSNorm(self.hidden_size, eps=self.rms_norm_eps)
+        self.candidate_selector: CandidateSelector | None = (
+            CandidateSelector(
+                hidden_size=self.hidden_size,
+                vocab_size=self.vocab_size,
+                rank=self.selector_rank,
+                top_k=self.selector_top_k,
+            )
+            if self.selector_rank > 0 and self.selector_top_k > 0 and self.vocab_size > 0
+            else None
+        )
         self.rotary_emb = _DFlashRotaryEmbedding(
             self.head_dim,
             self.max_position_embeddings,
@@ -542,6 +716,14 @@ class DFlashDraftModel(nn.Module):
         state_dict: dict[str, torch.Tensor] = {}
         for sf in safetensors_files:
             state_dict.update(load_file(str(sf), device=str(device)))
+
+        # Official DFlash2 checkpoints store candidate_selector.*_codebook directly
+        # without the nn.Embedding '.weight' suffix.
+        for cb_name in ("predecessor_codebook", "successor_codebook"):
+            src_key = f"candidate_selector.{cb_name}"
+            dst_key = f"candidate_selector.{cb_name}.weight"
+            if src_key in state_dict and dst_key not in state_dict:
+                state_dict[dst_key] = state_dict.pop(src_key)
 
         missing, unexpected = model.load_state_dict(state_dict, strict=False)
         if missing:
@@ -1022,6 +1204,7 @@ class DFlashProposer:
         use_conf = (
             self.confidence_scheduler is not None and self.confidence_scheduler.enabled
         )
+        selector = self.draft_model.candidate_selector
         if len(eligible) == 1:
             idx, state, cur_tok, cur_pos, k_cap = eligible[0]
             self._block_ids_buf[0] = cur_tok
@@ -1036,7 +1219,18 @@ class DFlashProposer:
             )
             draft_hidden = hidden[1 : 1 + k_cap, :]
             draft_logits = F.linear(draft_hidden, self.lm_head.weight)
-            if use_conf:
+            if selector is not None:
+                anchor = self._block_ids_buf[:1]
+                path, confs = selector.select_greedy(
+                    draft_hidden.unsqueeze(0),
+                    draft_logits.unsqueeze(0),
+                    anchor,
+                    return_confidences=use_conf,
+                )
+                drafts_batch[idx] = [int(t) for t in path[0].tolist()]
+                if use_conf and confs is not None:
+                    confidences_batch[idx] = [float(c) for c in confs[0].tolist()]
+            elif use_conf:
                 top_k = min(8, int(draft_logits.shape[-1]))
                 top_vals, top_idx = torch.topk(draft_logits, top_k, dim=-1)
                 top_probs = torch.softmax(top_vals.float(), dim=-1)[..., 0]
@@ -1063,13 +1257,25 @@ class DFlashProposer:
             ).view(bsz, block_size, -1)
             max_k_cap = max(item[4] for item in eligible)
             # Single batched LM-head projection for all active sequences.
-            draft_hidden_batch = hidden_all[:, 1 : 1 + max_k_cap, :].reshape(
-                bsz * max_k_cap, -1
-            )
+            draft_hidden_3d = hidden_all[:, 1 : 1 + max_k_cap, :]
             draft_logits_batch = F.linear(
-                draft_hidden_batch, self.lm_head.weight
+                draft_hidden_3d.reshape(bsz * max_k_cap, -1), self.lm_head.weight
             ).view(bsz, max_k_cap, -1)
-            if use_conf:
+            if selector is not None:
+                anchors = block_ids[:, 0]
+                path, confs = selector.select_greedy(
+                    draft_hidden_3d,
+                    draft_logits_batch,
+                    anchors,
+                    return_confidences=use_conf,
+                )
+                preds_all = path.tolist()
+                confs_all = confs.tolist() if (use_conf and confs is not None) else None
+                for i, (idx, _, _, _, k_cap) in enumerate(eligible):
+                    drafts_batch[idx] = [int(t) for t in preds_all[i][:k_cap]]
+                    if confs_all is not None:
+                        confidences_batch[idx] = [float(c) for c in confs_all[i][:k_cap]]
+            elif use_conf:
                 top_k = min(8, int(draft_logits_batch.shape[-1]))
                 top_vals, top_idx = torch.topk(draft_logits_batch, top_k, dim=-1)
                 top_probs = torch.softmax(top_vals.float(), dim=-1)[..., 0]

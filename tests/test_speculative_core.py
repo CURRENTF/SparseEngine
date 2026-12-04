@@ -387,6 +387,131 @@ class DFlashDraftModelTest(unittest.TestCase):
         )
         self.assertEqual(model.rotary_emb.inv_freq.dtype, torch.float32)
 
+    def test_dflash2_conv_and_candidate_selector_batch_matches_single(self):
+        from sparseengine.engine.speculative.dflash import DFlashDraftModel, _DFlashSeqKV
+
+        torch.manual_seed(11)
+        cfg = self._tiny_cfg()
+        cfg["vocab_size"] = 128
+        cfg["dflash_config"].update(
+            {
+                "conv_kernel_size": 2,
+                "conv_group_size": 16,
+                "selector_rank": 16,
+                "selector_top_k": 8,
+            }
+        )
+        model = DFlashDraftModel(cfg, device=torch.device("cpu"), dtype=torch.float32)
+        self.assertTrue(model.is_dflash2)
+        self.assertIsNotNone(model.candidate_selector)
+        self.assertIsNotNone(model.layers[0].attention_conv)
+        self.assertIsNotNone(model.layers[0].mlp_conv)
+        # Non-zero base_kernel so two-tap causal conv actively mixes neighboring positions.
+        with torch.no_grad():
+            for layer in model.layers:
+                layer.attention_conv.base_kernel.normal_(0.0, 0.2)
+                layer.mlp_conv.base_kernel.normal_(0.0, 0.2)
+
+        block_size = 8
+        cached_lens = [5, 11]
+        states, noise_embs, noise_poss = [], [], []
+        for c_len in cached_lens:
+            k_list, v_list = model.project_context_features(
+                torch.randn(c_len, 2 * 64), torch.arange(c_len, dtype=torch.long)
+            )
+            st = _DFlashSeqKV(k_layers=[], v_layers=[], token_ids=[], cached_len=0, capacity=0)
+            st.ensure_capacity(
+                c_len + block_size,
+                num_layers=2,
+                num_kv_heads=2,
+                head_dim=16,
+                dtype=torch.float32,
+                device=torch.device("cpu"),
+            )
+            for l in range(2):
+                st.k_layers[l][:c_len].copy_(k_list[l])
+                st.v_layers[l][:c_len].copy_(v_list[l])
+            st.cached_len = c_len
+            states.append(st)
+            noise_embs.append(torch.randn(block_size, 64))
+            noise_poss.append(torch.arange(c_len, c_len + block_size, dtype=torch.long))
+
+        singles = [
+            model.draft_block(
+                noise_embs[i], noise_poss[i], states[i].k_layers, states[i].v_layers, states[i].cached_len
+            )
+            for i in range(2)
+        ]
+        batched = model.draft_block_batch(
+            torch.cat(noise_embs, dim=0),
+            torch.cat(noise_poss, dim=0),
+            states,
+        ).view(2, block_size, 64)
+        for i in range(2):
+            self.assertTrue(
+                torch.allclose(batched[i], singles[i], atol=1e-5, rtol=1e-5),
+                f"DFlash2 batched mismatch for seq {i}",
+            )
+
+        # CandidateSelector produces valid top-k coherent paths and valid probabilities.
+        logits = torch.randn(2, 7, 128)
+        anchors = torch.tensor([3, 19], dtype=torch.long)
+        path, confs = model.candidate_selector.select_greedy(
+            batched[:, 1:8, :], logits, anchors, return_confidences=True
+        )
+        self.assertEqual(tuple(path.shape), (2, 7))
+        self.assertEqual(tuple(confs.shape), (2, 7))
+        self.assertTrue(bool(((confs > 0.0) & (confs <= 1.0)).all().item()))
+
+    def test_sparse_methods_accepted_and_incompatible_decode_eviction_rejected(self):
+        from sparseengine.configs.speculative import normalize_speculative
+
+        for sparse_method in ("snapkv", "streamingllm", "pyramidkv", "h2o", "kvzip", "rkv", "skipkv"):
+            cfg = SimpleNamespace(
+                speculative_method="suffix",
+                speculative_draft_model=None,
+                num_speculative_tokens=None,
+                speculative_ngram_min_n=2,
+                speculative_ngram_max_n=8,
+                speculative_max_batch_size=16,
+                speculative_confidence_scheduling=True,
+                speculative_confidence_threshold=0.0,
+                hf_config=SimpleNamespace(model_type="qwen3", num_nextn_predict_layers=0),
+                resolved_cache_sparse_method=sparse_method,
+                snapkv_decode_eviction=False,
+                h2o_decode_eviction=False,
+                kv_cache_layout="auto",
+                attn_dp_size=1,
+                resolved_prefix_cache_mode="disabled",
+                enable_multimodal=False,
+                runtime_layout=SimpleNamespace(linear_attention_layer_indices=()),
+            )
+            normalize_speculative(cfg)
+            self.assertEqual(cfg.resolved_speculative_method, "suffix")
+
+        # Decode-eviction SnapKV must still fail fast.
+        bad_cfg = SimpleNamespace(
+            speculative_method="suffix",
+            speculative_draft_model=None,
+            num_speculative_tokens=None,
+            speculative_ngram_min_n=2,
+            speculative_ngram_max_n=8,
+            speculative_max_batch_size=16,
+            speculative_confidence_scheduling=True,
+            speculative_confidence_threshold=0.0,
+            hf_config=SimpleNamespace(model_type="qwen3", num_nextn_predict_layers=0),
+            resolved_cache_sparse_method="snapkv",
+            snapkv_decode_eviction=True,
+            h2o_decode_eviction=False,
+            kv_cache_layout="auto",
+            attn_dp_size=1,
+            resolved_prefix_cache_mode="disabled",
+            enable_multimodal=False,
+            runtime_layout=SimpleNamespace(linear_attention_layer_indices=()),
+        )
+        with self.assertRaises(ValueError):
+            normalize_speculative(bad_cfg)
+
 
 if __name__ == "__main__":
     unittest.main()
