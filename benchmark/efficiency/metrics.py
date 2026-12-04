@@ -606,5 +606,19 @@ def scheduler_phase_metrics(steps: list[dict]) -> dict:
     }
 
 
+def speculative_acceptance_metrics(counts):
+    """Aggregate request-level verify outcomes across measured iterations."""
+    if not counts:
+        return {}
+    total = {key: sum(row[key] for row in counts) for key in counts[0]}
+    rows = total["verified_sequences"]
+    proposed = total["total_proposed_tokens"]
+    return {
+        **total,
+        "avg_accept_len": total["total_emitted_tokens"] / rows if rows else None,
+        "draft_acceptance_rate": total["total_accepted_draft_tokens"] / proposed if proposed else None,
+    }
+
+
 if __name__ == "__main__":
     main()

@@ -38,6 +38,7 @@ from benchmark.efficiency.metrics import (
     percentile as _percentile,
     request_metrics,
     request_summary,
+    speculative_acceptance_metrics,
     request_timeline_metrics as _request_phase_metrics_from_timestamps,
     tpot_concurrency_proxy_tps as _tpot_concurrency_proxy_tps,
 )
@@ -837,6 +838,8 @@ def run_sparseengine_probe(
                         prefix_prime = _prime_shared_prompt(args, llm, trace)
                         state_before = llm.debug_sparse_state_summaries()[0]
                         graph_before = state_before["decode_graph"]
+                        spec_stats = getattr(llm, "speculative_stats", None)
+                        spec_before = spec_stats() if spec_stats else None
                         t_start = time.perf_counter()
 
                         seq_to_request: dict[int, Any] = {}
@@ -912,6 +915,12 @@ def run_sparseengine_probe(
                             raise RuntimeError("Wave workload ended before all requests were admitted")
 
                         elapsed_s = time.perf_counter() - t_start
+                        spec_after = spec_stats() if spec_stats else None
+                        spec_counts = {
+                            key: spec_after[key] - spec_before[key]
+                            for key in ("verified_sequences", "total_emitted_tokens",
+                                        "total_proposed_tokens", "total_accepted_draft_tokens")
+                        } if spec_after is not None else {}
                         state_after = llm.debug_sparse_state_summaries()[0]
                         graph_after = state_after["decode_graph"]
                         compression = (context_compaction_evidence(state_before, state_after,
@@ -974,6 +983,8 @@ def run_sparseengine_probe(
                             "status": "success",
                             "elapsed_s": elapsed_s,
                             "prefix_prime": prefix_prime,
+                            "speculative_counts": spec_counts,
+                            **speculative_acceptance_metrics([spec_counts] if spec_counts else []),
                             "context_compaction": compression,
                             "ttft_ms": ttft_ms,
                             "batch_max_ttft_ms": max(row["ttft_ms"] for row in request_results),
@@ -1055,6 +1066,7 @@ def run_sparseengine_probe(
                     "concurrency": bs,
                     "request_count": bs,
                     **request_stats,
+                    **speculative_acceptance_metrics([r["speculative_counts"] for r in iter_records if r["speculative_counts"]]),
                     "batch_max_ttft_ms_mean": statistics.fmean(r["batch_max_ttft_ms"] for r in iter_records),
                     "tpot_timing_scope": REQUEST_TPOT_SCOPE,
                     "tpot_concurrency_proxy_tps": _tpot_concurrency_proxy_tps(

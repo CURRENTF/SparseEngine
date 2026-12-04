@@ -103,3 +103,17 @@ def test_cli_preserves_workload_and_timing_source_boundaries(tmp_path):
     assert len(records) == 2
     assert records[0]["ttft_ms_mean"] == pytest.approx(200)
     assert records[1]["ttft_ms_mean"] == pytest.approx(900)
+
+
+def test_speculative_acceptance_weights_requests_and_proposals_across_batches():
+    from benchmark.efficiency.metrics import speculative_acceptance_metrics
+
+    batches = [
+        dict(verified_sequences=1, total_emitted_tokens=5, total_proposed_tokens=4,
+             total_accepted_draft_tokens=4),
+        dict(verified_sequences=3, total_emitted_tokens=3, total_proposed_tokens=12,
+             total_accepted_draft_tokens=0),
+    ]
+    result = speculative_acceptance_metrics(batches)
+    assert result["avg_accept_len"] == 2
+    assert result["draft_acceptance_rate"] == .25

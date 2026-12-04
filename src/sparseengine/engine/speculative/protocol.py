@@ -53,6 +53,7 @@ class SpeculativeStats:
 
     verify_steps: int = 0
     bypass_steps: int = 0
+    verified_sequences: int = 0
     total_proposed_tokens: int = 0
     total_accepted_draft_tokens: int = 0
     total_emitted_tokens: int = 0
@@ -72,6 +73,8 @@ class SpeculativeStats:
     def as_dict(self) -> dict[str, int | float]:
         return {
             "verify_steps": int(self.verify_steps),
+            "verified_sequences": self.verified_sequences,
+            "avg_accept_len": self.total_emitted_tokens / self.verified_sequences if self.verified_sequences else 0.0,
             "bypass_steps": int(self.bypass_steps),
             "total_proposed_tokens": int(self.total_proposed_tokens),
             "total_accepted_draft_tokens": int(self.total_accepted_draft_tokens),

@@ -57,6 +57,7 @@ class SpeculativeController:
         outcomes: list[VerificationOutcome],
     ) -> None:
         self.stats.verify_steps += 1
+        self.stats.verified_sequences += len(outcomes)
         for outcome in outcomes:
             self.stats.total_proposed_tokens += int(outcome.proposed_draft_tokens)
             self.stats.total_accepted_draft_tokens += int(outcome.accepted_draft_tokens)
