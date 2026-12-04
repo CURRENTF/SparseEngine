@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+
+import torch
+import triton
+import triton.language as tl
+
+
+# Adapted from SGLang (python/sglang/srt/sampling/penalties.py, Apache-2.0).
+@triton.jit
+def _apply_verify_penalties(
+    logits, drafts, seen, presence, repetition, output,
+    BATCH: tl.constexpr, WIDTH: tl.constexpr, VOCAB: tl.constexpr,
+    STRIDE_ROW: tl.constexpr, STRIDE_POS: tl.constexpr, STRIDE_TOKEN: tl.constexpr,
+    DRAFT_STRIDE: tl.constexpr, BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    pos = tl.program_id(1)
+    token = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
+    in_vocab = token < VOCAB
+    logits_offset = row * STRIDE_ROW + pos * STRIDE_POS + token * STRIDE_TOKEN
+    values = tl.load(logits + logits_offset, mask=in_vocab, other=0).to(tl.float32)
+    additive = tl.load(presence + row)
+    repeat = tl.load(repetition + row)
+    if additive != 0 or repeat != 1:
+        prefix_seen = tl.full((BLOCK,), False, tl.int1)
+        for i in tl.static_range(WIDTH - 1):
+            prefix_id = tl.load(drafts + row * DRAFT_STRIDE + i, mask=i < pos, other=-1)
+            prefix_seen |= token == prefix_id
+        if repeat != 1:
+            repeated = tl.load(seen + (BATCH + row) * VOCAB + token, mask=in_vocab, other=False)
+            scaled = tl.where(values > 0, values / repeat, values * repeat)
+            values = tl.where(repeated | prefix_seen, scaled, values)
+        if additive != 0:
+            present = tl.load(seen + row * VOCAB + token, mask=in_vocab, other=False)
+            values -= tl.where(present | prefix_seen, additive, 0.0)
+    tl.store(output + (row * WIDTH + pos) * VOCAB + token, values, mask=in_vocab)
+
+
+def apply_verify_penalties(logits, drafts, seen, presence, repetition):
+    """Apply penalties from pre-step history and the proposed prefix before each logit row."""
+    batch, width, vocab = logits.shape
+    out = torch.empty((batch, width, vocab), dtype=torch.float32, device=logits.device)
+    block = 256
+    _apply_verify_penalties[(batch, width, triton.cdiv(vocab, block))](
+        logits, drafts, seen, presence, repetition, out, batch, width, vocab,
+        *logits.stride(), drafts.stride(0), block, enable_fp_fusion=False,
+    )
+    return out

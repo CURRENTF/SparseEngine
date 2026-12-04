@@ -412,6 +412,21 @@ def verify_speculative_batch(
             f"verify_logits must be 2D or 3D, got shape {tuple(verify_logits.shape)}."
         )
 
+    if logits_3d.is_cuda and seqs:
+        from sparseengine.engine.speculative.gpu_rejection_sampling import verify_gpu_batch
+
+        metadata = []
+        for seq, drafts in zip(seqs, proposal.draft_tokens, strict=True):
+            n = len(drafts)
+            if n >= width:
+                raise ValueError("Draft row exceeds the speculative verify width.")
+            metadata.append((seq.decode_input_token, n, *drafts, *([-1] * (width - n - 1))))
+        meta = torch.tensor(metadata, dtype=torch.long, device=logits_3d.device)
+        return verify_gpu_batch(
+            seqs, logits_3d, meta[:, 0], meta[:, 2:].contiguous(), meta[:, 1].int(), proposal.draft_probs,
+            default_eos_token_ids=default_eos_token_ids, generator=generator,
+        )
+
     all_fast_greedy = all(
         float(seq.temperature) <= 1e-10
         and float(getattr(seq, "presence_penalty", 0.0)) == 0.0
