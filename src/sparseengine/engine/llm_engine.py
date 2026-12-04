@@ -345,10 +345,12 @@ class LLMEngine:
         # batches or CUDA Graph families.
         self._speculative_controller = None
         self._startup_warmup_active = True
+        self.model_runner.call("set_startup_warmup_active", True)
         try:
             self._warmup()
         finally:
             self._startup_warmup_active = False
+            self.model_runner.call("set_startup_warmup_active", False)
         self._init_speculative_controller()
         self.model_runner.call("arm_runtime_compilation_guard")
         if profiler_reset_after_warmup():

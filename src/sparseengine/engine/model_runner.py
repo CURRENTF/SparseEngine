@@ -499,6 +499,7 @@ class ModelRunner:
         self.dflash_draft_model = None
         self.dflash_proposer = None
         self.mtp_proposer = None
+        self._startup_warmup_active = False
         self._capture_prefill_final_hidden = False
         self._last_prefill_hidden: torch.Tensor | None = None
         self.verify_width_buckets: tuple[int, ...] = ()
@@ -1232,7 +1233,14 @@ class ModelRunner:
     def load_deltakv_compressors(self):
         self.cache_manager.load_external_assets()
 
+    def set_startup_warmup_active(self, active: bool) -> None:
+        self._startup_warmup_active = bool(active)
+
     def reset_after_warmup(self) -> None:
+        if getattr(self, "dflash_proposer", None) is not None:
+            self.dflash_proposer.clear()
+        if getattr(self, "mtp_proposer", None) is not None:
+            self.mtp_proposer.clear()
         reset_after_warmup = getattr(self.runtime_state, "reset_after_warmup", None)
         if callable(reset_after_warmup):
             reset_after_warmup()
@@ -2261,14 +2269,19 @@ class ModelRunner:
             # 1. 准备前向上下文
             ctx = get_context()
             input_ids, positions = self.prepare_step(seqs, is_prefill, **step_kwargs)
+            in_production = (
+                getattr(self, "cache_runtime_phase", "production") == "production"
+                and not getattr(self, "_startup_warmup_active", False)
+            )
             dflash_capture = (
-                getattr(self, "dflash_proposer", None) is not None
-                and getattr(self, "cache_runtime_phase", "production") == "production"
+                is_prefill
+                and getattr(self, "dflash_proposer", None) is not None
+                and in_production
             )
             mtp_capture = (
                 is_prefill
                 and getattr(self, "mtp_proposer", None) is not None
-                and getattr(self, "cache_runtime_phase", "production") == "production"
+                and in_production
             )
             if dflash_capture:
                 ctx.capture_hidden_layer_ids = self.dflash_proposer.target_layer_ids
