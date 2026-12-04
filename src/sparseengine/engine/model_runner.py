@@ -770,6 +770,7 @@ class ModelRunner:
             self.draft_kv_store.bind_to_cache_manager(self.cache_manager)
             self.runtime_state.draft_kv_store = self.draft_kv_store
         self.draft_graph_runner = None
+        self._speculative_kernels_warmed = False
         if draft_graph_enabled:
             from sparseengine.engine.speculative.draft_graph_runner import DraftCudaGraphRunner
 
@@ -2054,6 +2055,91 @@ class ModelRunner:
         if self.draft_graph_runner is not None:
             for batch in reversed(self.draft_graph_runner.capture_sizes):
                 self.draft_graph_runner.capture(batch)
+        self._warmup_speculative_triton_kernels(widths)
+
+    @torch.inference_mode()
+    def _warmup_speculative_triton_kernels(self, widths) -> None:
+        """Compile speculative commit/ingest/pack Triton kernels before compilation guard."""
+        if self._speculative_kernels_warmed or self.device.type != "cuda":
+            return
+        self._speculative_kernels_warmed = True
+        sorted_widths = tuple(sorted(set(int(w) for w in widths if int(w) > 1)))
+        if not sorted_widths:
+            return
+        if self.draft_graph_runner is not None:
+            from sparseengine.engine.speculative.protocol import GpuSpeculativeProposal
+            from sparseengine.kernels.triton.speculative.verify_inputs import pack_verify_inputs_from_gpu
+
+            max_w = sorted_widths[-1]
+            scratch_anchors = torch.zeros((1,), dtype=torch.long, device=self.device)
+            scratch_pos = torch.zeros((1,), dtype=torch.long, device=self.device)
+            scratch_drafts = torch.zeros((1, max_w - 1), dtype=torch.long, device=self.device)
+            scratch_counts = torch.zeros((1,), dtype=torch.int32, device=self.device)
+            for width in sorted_widths:
+                in_buf = torch.empty((width,), dtype=torch.long, device=self.device)
+                pos_buf = torch.empty((width,), dtype=torch.long, device=self.device)
+                pack_verify_inputs_from_gpu(
+                    GpuSpeculativeProposal(scratch_drafts, scratch_counts, scratch_anchors, scratch_pos, width),
+                    in_buf, pos_buf,
+                )
+        recurrent = self.recurrent_state_manager
+        if recurrent is not None and hasattr(recurrent, "verify_rows"):
+            from sparseengine.kernels.triton.qwen3_5.gdn_verify_commit import (
+                commit_gdn_conv_window,
+                reconstruct_gdn_ssm_from_tuples,
+            )
+
+            scratch_row = torch.tensor([recurrent.scratch_row], dtype=torch.int32, device=self.device)
+            zero_counts = torch.zeros((1,), dtype=torch.int32, device=self.device)
+            neg_steps = torch.full((1,), -1, dtype=torch.int32, device=self.device)
+            dummy_ptrs = torch.zeros((1,), dtype=torch.long, device=self.device)
+            for width in sorted_widths:
+                commit_gdn_conv_window(
+                    recurrent.all_layer_buffers["conv_state"], recurrent.verify_raw_conv,
+                    scratch_row, scratch_row, zero_counts, width=width,
+                )
+                reconstruct_gdn_ssm_from_tuples(
+                    recurrent.all_layer_buffers["recurrent_state"], scratch_row, scratch_row, zero_counts,
+                    recurrent.verify_u, recurrent.verify_k, recurrent.verify_g, width=width, steps_are_counts=True,
+                )
+                if getattr(self.runtime_state, "prefix_cache_coordinator", None) is not None:
+                    commit_gdn_conv_window(
+                        recurrent.all_layer_buffers["conv_state"], recurrent.verify_raw_conv,
+                        scratch_row, scratch_row, neg_steps, width=width,
+                        dst_bases=dummy_ptrs, steps_are_counts=False,
+                    )
+                    reconstruct_gdn_ssm_from_tuples(
+                        recurrent.all_layer_buffers["recurrent_state"], scratch_row, scratch_row, neg_steps,
+                        recurrent.verify_u, recurrent.verify_k, recurrent.verify_g, width=width,
+                        dst_bases=dummy_ptrs,
+                    )
+        proposer = getattr(self, "dflash_proposer", None)
+        model = getattr(self, "dflash_draft_model", None)
+        store = getattr(self, "draft_kv_store", None)
+        if (
+            proposer is not None and model is not None and store is not None
+            and getattr(model, "_all_layers_kv_weight", None) is not None
+            and getattr(store, "k_cache", None) is not None
+        ):
+            from sparseengine.kernels.triton.speculative.draft_kv_write import (
+                fused_draft_kv_write,
+                prepare_draft_commit_slots,
+            )
+
+            scratch_meta = torch.tensor([[-1, 0, 0, 0]], dtype=torch.int32, device=self.device)
+            kv_dim = int(model._all_layers_kv_weight.size(0))
+            kv_dtype = model._all_layers_kv_weight.dtype
+            for width in sorted_widths:
+                positions, slots, counts = prepare_draft_commit_slots(
+                    scratch_meta, store._draft_target_table(), width,
+                    ring_capacity=store._draft_ring_capacity(), window=store.window_size or 0,
+                )
+                dummy_kv = torch.empty((width, kv_dim), dtype=kv_dtype, device=self.device)
+                fused_draft_kv_write(
+                    dummy_kv, model._all_layers_k_norm_weight, model.rotary_emb.inv_freq,
+                    positions, slots, counts, store.k_cache, store.v_cache,
+                    eps=model.rms_norm_eps, rope_scale=model.rotary_emb.attention_factor,
+                )
 
     @torch.inference_mode()
     @cpu_timing.timed

@@ -6,6 +6,7 @@ from typing import Protocol
 
 import torch
 
+import sparseengine.platforms as platforms
 from sparseengine.engine.sequence import Sequence
 from sparseengine.method_registry import DraftKVBindingMode
 
@@ -108,10 +109,14 @@ class _DraftKVStore(DraftKVStore):
             self.valid = torch.zeros(slots, dtype=torch.bool, device=self.device)
             self.carry_hidden = self.k_cache.new_empty((self.max_batch_size, self.spec.carry_hidden_size))
             self._reset_carry()
+        pin_memory = self.device.type != "cpu" and platforms.current_platform.supports_pin_memory()
+        self._commit_meta_host = torch.empty((self.max_batch_size, 4), dtype=torch.int32, pin_memory=pin_memory)
+        self._commit_meta_gpu = torch.empty((self.max_batch_size, 4), dtype=torch.int32, device=self.device)
 
     def release_cache_binding(self):
         self.manager = None
         self.k_cache = self.v_cache = None
+        self._commit_meta_host = self._commit_meta_gpu = None
         if self.spec.carry_hidden_size:
             self.valid = self.carry_hidden = None
 
@@ -218,6 +223,7 @@ class _DraftKVStore(DraftKVStore):
 
     def prepare_draft_attention_view_into(
         self, seqs, block_size, *, metadata_buf, page_table_buf, kv_seqlens_buf, write_slots_buf, cu_seqlens_q,
+        host_metadata_buf=None,
     ):
         from sparseengine.kernels.triton.speculative.dflash_ops import fill_draft_page_table
 
@@ -227,8 +233,16 @@ class _DraftKVStore(DraftKVStore):
         rows = self._draft_view_rows(seqs)
         if any(length + block_size > width for _, length, _ in rows):
             raise ValueError("Draft graph page table does not cover the committed context.")
-        rows.extend([(-1, 0, 0)] * (batch - len(rows)))
-        metadata_buf.copy_(torch.tensor(rows, dtype=torch.int32, device="cpu"), non_blocking=True)
+        if host_metadata_buf is not None:
+            meta_np = host_metadata_buf.numpy()
+            for idx, entry in enumerate(rows):
+                meta_np[idx] = entry
+            if len(rows) < batch:
+                meta_np[len(rows):] = (-1, 0, 0)
+            metadata_buf.copy_(host_metadata_buf, non_blocking=host_metadata_buf.is_pinned())
+        else:
+            rows.extend([(-1, 0, 0)] * (batch - len(rows)))
+            metadata_buf.copy_(torch.tensor(rows, dtype=torch.int32, device="cpu"), non_blocking=True)
         fill_draft_page_table(
             metadata_buf, self._draft_target_table(), page_table_buf, kv_seqlens_buf, write_slots_buf,
             block_size=block_size, scratch_base=self._draft_scratch_base(),
@@ -242,7 +256,16 @@ class _DraftKVStore(DraftKVStore):
         from sparseengine.kernels.triton.speculative.draft_kv_write import prepare_draft_commit_slots
 
         rows = self._draft_commit_rows(seqs, retained_counts)
-        metadata = torch.tensor(rows, dtype=torch.int32, device="cpu").to(self.device, non_blocking=True)
+        count = len(rows)
+        host = getattr(self, "_commit_meta_host", None)
+        if host is not None and count <= host.size(0):
+            meta_np = host.numpy()
+            for idx, entry in enumerate(rows):
+                meta_np[idx] = entry
+            metadata = self._commit_meta_gpu[:count]
+            metadata.copy_(host[:count], non_blocking=host.is_pinned())
+        else:
+            metadata = torch.tensor(rows, dtype=torch.int32, device="cpu").to(self.device, non_blocking=True)
         return prepare_draft_commit_slots(
             metadata, self._draft_target_table(), width,
             ring_capacity=self._draft_ring_capacity(), window=self.window_size or 0,

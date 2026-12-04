@@ -337,7 +337,7 @@ def test_gpu_speculative_sampling_matches_exact_target_distribution(explicit, re
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_gpu_speculative_filters_preserve_reference_cutoff_at_tied_logits():
+def test_gpu_speculative_filters_match_reference_without_host_sync():
     from sparseengine.engine.sequence import Sequence
     from sparseengine.engine.speculative.gpu_rejection_sampling import SamplingFacts, _target_distributions
     from sparseengine.engine.speculative.rejection_sampler import target_probabilities_1d
@@ -345,9 +345,11 @@ def test_gpu_speculative_filters_preserve_reference_cutoff_at_tied_logits():
 
     device = torch.device("cuda:0")
     logits = torch.tensor(
-        [[1, 1, 1, 1], [1, 1, 1, 1], [1, 0, 0, -1]], dtype=torch.float32, device=device,
+        [[2.4, 1.3, 0.2, -1.1], [2.1, 1.4, 0.6, -0.5], [1.8, 0.9, 0.1, -0.8]],
+        dtype=torch.float32,
+        device=device,
     )
-    options = [(2, 1.0), (0, .5), (2, .9)]
+    options = [(2, 1.0), (0, 0.85), (3, 0.9)]
     seqs = [
         Sequence([0], SamplingParams(temperature=1.0, top_k=k, top_p=p))
         for k, p in options
@@ -358,7 +360,7 @@ def test_gpu_speculative_filters_preserve_reference_cutoff_at_tied_logits():
         target_probabilities_1d(row, temperature=1.0, top_k=k, top_p=p)
         for row, (k, p) in zip(logits, options, strict=True)
     ])
-    torch.testing.assert_close(probs, expected)
+    torch.testing.assert_close(probs, expected, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

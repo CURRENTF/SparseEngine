@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import torch
 
+import sparseengine.platforms as platforms
 from sparseengine.utils.log import logger
 
 
@@ -13,6 +14,9 @@ class DraftGraphState:
     anchors: torch.Tensor
     positions: torch.Tensor
     metadata: torch.Tensor
+    host_anchors: torch.Tensor
+    host_positions: torch.Tensor
+    host_metadata: torch.Tensor
     page_table: torch.Tensor
     kv_seqlens: torch.Tensor
     write_slots: torch.Tensor
@@ -41,16 +45,23 @@ class DraftCudaGraphRunner:
         self.replay_count = 0
 
     def _prepare_view(self, state, seqs):
-        pad = state.anchors.numel() - len(seqs)
-        anchors = [seq.decode_input_token for seq in seqs] + [0] * pad
-        positions = [seq.decode_input_position for seq in seqs] + [0] * pad
-        state.anchors.copy_(torch.tensor(anchors, dtype=torch.long, device="cpu"), non_blocking=True)
-        state.positions.copy_(torch.tensor(positions, dtype=torch.long, device="cpu"), non_blocking=True)
+        real = len(seqs)
+        anchors_np = state.host_anchors.numpy()
+        positions_np = state.host_positions.numpy()
+        for row, seq in enumerate(seqs):
+            anchors_np[row] = seq.decode_input_token
+            positions_np[row] = seq.decode_input_position
+        if real < anchors_np.shape[0]:
+            anchors_np[real:] = 0
+            positions_np[real:] = 0
+        non_blocking = state.host_anchors.is_pinned()
+        state.anchors.copy_(state.host_anchors, non_blocking=non_blocking)
+        state.positions.copy_(state.host_positions, non_blocking=non_blocking)
         return self.store.prepare_draft_attention_view_into(
             seqs, self.proposer.block_size,
             metadata_buf=state.metadata, page_table_buf=state.page_table,
             kv_seqlens_buf=state.kv_seqlens, write_slots_buf=state.write_slots,
-            cu_seqlens_q=state.cu_seqlens_q,
+            cu_seqlens_q=state.cu_seqlens_q, host_metadata_buf=state.host_metadata,
         )
 
     @torch.inference_mode()
@@ -63,6 +74,7 @@ class DraftCudaGraphRunner:
         block = proposer.block_size
         count = proposer.num_speculative_tokens
         device = proposer.device
+        pin_memory = device.type != "cpu" and platforms.current_platform.supports_pin_memory()
         width = self.store.draft_context_capacity + block
         model = proposer.draft_model
         scheduler = proposer.confidence_scheduler
@@ -72,6 +84,9 @@ class DraftCudaGraphRunner:
             anchors=torch.empty(batch, dtype=torch.long, device=device),
             positions=torch.empty(batch, dtype=torch.long, device=device),
             metadata=torch.empty((batch, 3), dtype=torch.int32, device=device),
+            host_anchors=torch.empty(batch, dtype=torch.long, pin_memory=pin_memory),
+            host_positions=torch.empty(batch, dtype=torch.long, pin_memory=pin_memory),
+            host_metadata=torch.empty((batch, 3), dtype=torch.int32, pin_memory=pin_memory),
             page_table=torch.empty((batch, width), dtype=torch.int32, device=device),
             kv_seqlens=torch.empty(batch, dtype=torch.int32, device=device),
             write_slots=torch.empty(batch * block, dtype=torch.long, device=device),

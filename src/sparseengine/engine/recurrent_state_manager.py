@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+import sparseengine.platforms as platforms
 from sparseengine.config import Config
 from sparseengine.distributed import ParallelContext
 from sparseengine.engine.sequence import Sequence
@@ -186,6 +187,10 @@ class RecurrentStateManager(VerifyParticipant):
         self.verify_work_conv = conv.new_empty((max_batch, *conv.shape[2:]))
         self.verify_conv_indices = torch.arange(max_batch, dtype=torch.int32, device=self.device)
         self.verify_has_initial = torch.ones(max_batch, dtype=torch.bool, device=self.device)
+        pin_memory = self.device.type != "cpu" and platforms.current_platform.supports_pin_memory()
+        self._verify_rows_host = torch.empty((max_batch,), dtype=torch.int32, pin_memory=pin_memory)
+        self._verify_counts_host = torch.empty((max_batch,), dtype=torch.int32, pin_memory=pin_memory)
+        self._verify_counts_gpu = torch.empty((max_batch,), dtype=torch.int32, device=self.device)
 
     def exact_verify_stage_bytes(self) -> int:
         if not hasattr(self, "verify_rows"):
@@ -211,7 +216,12 @@ class RecurrentStateManager(VerifyParticipant):
                 for idx in self.layer_buffers:
                     self._materialize_pending_prefix_layer(seq.seq_id, idx)
         rows += [self.scratch_row] * (graph_batch_size - len(seqs))
-        self.verify_rows[:graph_batch_size].copy_(torch.tensor(rows, dtype=torch.int32, device="cpu"), non_blocking=True)
+        rows_np = self._verify_rows_host.numpy()
+        rows_np[:graph_batch_size] = rows
+        self.verify_rows[:graph_batch_size].copy_(
+            self._verify_rows_host[:graph_batch_size],
+            non_blocking=self._verify_rows_host.is_pinned(),
+        )
         key = graph_batch_size, verify_width
         if key not in self.verify_cu:
             self.verify_cu[key] = torch.arange(graph_batch_size + 1, device=device, dtype=torch.long) * verify_width
@@ -239,8 +249,11 @@ class RecurrentStateManager(VerifyParticipant):
         else:
             if not all(1 <= keep <= width for keep in retained_counts):
                 raise ValueError("Invalid recurrent verify retained count.")
-            counts = torch.as_tensor(retained_counts, dtype=torch.int32, device="cpu")
-            counts = counts.to(self.device, non_blocking=True)
+            batch = len(ids)
+            counts_np = self._verify_counts_host.numpy()
+            counts_np[:batch] = retained_counts
+            counts = self._verify_counts_gpu[:batch]
+            counts.copy_(self._verify_counts_host[:batch], non_blocking=self._verify_counts_host.is_pinned())
         rows = self.verify_rows[:len(ids)]
         if boundary_steps is not None:
             self._snapshot_verify_boundary(rows, boundary_steps, snapshot_rows, width)

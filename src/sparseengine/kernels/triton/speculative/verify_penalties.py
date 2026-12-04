@@ -9,7 +9,7 @@ import triton.language as tl
 @triton.jit
 def _apply_verify_penalties(
     logits, drafts, seen, presence, repetition, output,
-    BATCH: tl.constexpr, WIDTH: tl.constexpr, VOCAB: tl.constexpr,
+    BATCH: tl.constexpr, WIDTH: tl.constexpr, VOCAB: tl.constexpr, SEEN_STRIDE: tl.constexpr,
     STRIDE_ROW: tl.constexpr, STRIDE_POS: tl.constexpr, STRIDE_TOKEN: tl.constexpr,
     DRAFT_STRIDE: tl.constexpr, BLOCK: tl.constexpr,
 ):
@@ -27,11 +27,11 @@ def _apply_verify_penalties(
             prefix_id = tl.load(drafts + row * DRAFT_STRIDE + i, mask=i < pos, other=-1)
             prefix_seen |= token == prefix_id
         if repeat != 1:
-            repeated = tl.load(seen + (BATCH + row) * VOCAB + token, mask=in_vocab, other=False)
+            repeated = tl.load(seen + (BATCH + row) * SEEN_STRIDE + token, mask=in_vocab, other=False)
             scaled = tl.where(values > 0, values / repeat, values * repeat)
             values = tl.where(repeated | prefix_seen, scaled, values)
         if additive != 0:
-            present = tl.load(seen + row * VOCAB + token, mask=in_vocab, other=False)
+            present = tl.load(seen + row * SEEN_STRIDE + token, mask=in_vocab, other=False)
             values -= tl.where(present | prefix_seen, additive, 0.0)
     tl.store(output + (row * WIDTH + pos) * VOCAB + token, values, mask=in_vocab)
 
@@ -42,7 +42,7 @@ def apply_verify_penalties(logits, drafts, seen, presence, repetition):
     out = torch.empty((batch, width, vocab), dtype=torch.float32, device=logits.device)
     block = 256
     _apply_verify_penalties[(batch, width, triton.cdiv(vocab, block))](
-        logits, drafts, seen, presence, repetition, out, batch, width, vocab,
+        logits, drafts, seen, presence, repetition, out, batch, width, vocab, seen.size(-1),
         *logits.stride(), drafts.stride(0), block, enable_fp_fusion=False,
     )
     return out

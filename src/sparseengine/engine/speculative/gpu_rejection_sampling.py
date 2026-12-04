@@ -43,46 +43,20 @@ def _apply_penalties(seqs, logits, drafts):
 
     batch, _, vocab = logits.shape
     device = logits.device
-    seen = torch.zeros((2, batch, vocab), dtype=torch.bool, device=device)
-    history_ids = []
+    # Extra sink column at index ``vocab`` absorbs out-of-range IDs without GPU->CPU sync.
+    seen = torch.zeros((2, batch, vocab + 1), dtype=torch.bool, device=device)
     for row, seq in enumerate(seqs):
-        for kind, history in enumerate((seq._presence_penalty_tokens, seq._repetition_penalty_tokens)):
-            if history is not None:
-                offset = (kind * batch + row) * vocab
-                history_ids.extend(offset + token for token in history.seen if 0 <= token < vocab)
-    if history_ids:
-        ids = torch.tensor(history_ids, dtype=torch.long, device=device)
-        seen.view(-1).index_fill_(0, ids, True)
+        for kind, getter in (
+            (0, seq.presence_penalty_token_ids_tensor),
+            (1, seq.repetition_penalty_token_ids_tensor),
+        ):
+            ids = getter(device=device, vocab_size=vocab)
+            if ids is not None and ids.numel():
+                safe_ids = torch.where((ids >= 0) & (ids < vocab), ids, vocab)
+                seen[kind, row].index_fill_(0, safe_ids, True)
     presence = torch.tensor([seq.presence_penalty for seq in seqs], dtype=torch.float32, device=device)
     repetition = torch.tensor([seq.repetition_penalty for seq in seqs], dtype=torch.float32, device=device)
     return apply_verify_penalties(logits, drafts, seen, presence, repetition)
-
-
-def _correct_filter_boundary(probs, scaled, ambiguous, ks, ps, width, greedy):
-    """Restore the reference cutoff when a renormalizer retains a full tie group."""
-    affected = ambiguous.cpu().tolist()
-    by_k = {}
-    for index, needs_correction in enumerate(affected):
-        row = index // width
-        if needs_correction and not greedy[row]:
-            by_k.setdefault(ks[row], []).append(index)
-    vocab = scaled.size(-1)
-    for k, rows in by_k.items():
-        indices = torch.tensor(rows, device=scaled.device)
-        logits = scaled.index_select(0, indices)
-        if k < vocab:
-            top_values, top_ids = torch.topk(logits, k, dim=-1)
-            values, order = top_values.sort(dim=-1, descending=True)
-            ids = top_ids.gather(-1, order)
-        else:
-            values, ids = logits.sort(dim=-1, descending=True)
-        filtered = torch.softmax(values, dim=-1)
-        limits = torch.tensor([ps[i // width] for i in rows], dtype=torch.float32, device=scaled.device)
-        remove = (filtered.cumsum(-1) > limits[:, None]) & (limits[:, None] < 1.0)
-        filtered[:, 1:].masked_fill_(remove[:, :-1], 0.0)
-        filtered /= filtered.sum(-1, keepdim=True)
-        exact = torch.zeros_like(logits).scatter_(-1, ids, filtered)
-        probs.index_copy_(0, indices, exact)
 
 
 def _target_distributions(seqs, logits, facts):
@@ -96,31 +70,17 @@ def _target_distributions(seqs, logits, facts):
     )
     scaled = (logits.float() / temps[:, None, None]).flatten(0, 1)
     probs = torch.softmax(scaled, dim=-1)
-    ks = [
-        1 if g else min(seq.top_k, vocab) if seq.top_k > 0 else vocab
-        for seq, g in zip(seqs, facts.greedy, strict=True)
-    ]
-    ps = [1.0 if g else seq.top_p for seq, g in zip(seqs, facts.greedy, strict=True)]
-    ambiguous = None
     if facts.any_top_k:
+        ks = [
+            1 if g else min(seq.top_k, vocab) if seq.top_k > 0 else vocab
+            for seq, g in zip(seqs, facts.greedy, strict=True)
+        ]
         top_k = torch.tensor(ks, dtype=torch.int32, device=device).repeat_interleave(width)
         probs = top_k_renorm_probs(probs, top_k)
-        ambiguous = (probs > 0).sum(-1) > top_k
     if facts.any_top_p:
+        ps = [1.0 if g else seq.top_p for seq, g in zip(seqs, facts.greedy, strict=True)]
         top_p = torch.tensor(ps, dtype=torch.float32, device=device).repeat_interleave(width)
-        filtered = top_p_renorm_probs(probs, top_p)
-        included = filtered > 0
-        mass = torch.where(included, probs, 0.0).sum(-1)
-        last = torch.where(included, probs, torch.inf).amin(-1)
-        # The reference includes the first token that takes mass strictly past p.
-        epsilon = 4 * torch.finfo(torch.float32).eps
-        undershoot = (mass <= top_p + epsilon) & ((probs > 0) & ~included).any(-1)
-        overshoot = mass - last >= top_p - epsilon
-        needs_correction = (top_p < 1.0) & (undershoot | overshoot)
-        ambiguous = needs_correction if ambiguous is None else ambiguous | needs_correction
-        probs = filtered
-    if ambiguous is not None:
-        _correct_filter_boundary(probs, scaled, ambiguous, ks, ps, width, facts.greedy)
+        probs = top_p_renorm_probs(probs, top_p)
     probs = probs.view(batch, width, vocab)
     if any(facts.greedy):
         # Resolve ties with the same first argmax as an entirely greedy batch.
