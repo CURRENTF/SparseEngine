@@ -11,6 +11,8 @@ import torch.nn.functional as F
 from safetensors.torch import load_file
 
 from sparseengine.engine.cache_manager.draft_kv import DraftAttentionView, DraftKVSpec, DraftKVStore
+from sparseengine.engine.speculative.dspark_heads import VanillaMarkovHead, DSparkConfidenceHead
+from sparseengine.layers.rotary_embedding import _compute_rope_parameters
 from sparseengine.engine.sequence import Sequence
 from sparseengine.engine.speculative.confidence_scheduler import ConfidenceScheduler
 from sparseengine.engine.speculative.protocol import (
@@ -55,31 +57,20 @@ class _DFlashRotaryEmbedding(nn.Module):
         head_dim: int,
         max_position_embeddings: int,
         rope_theta: float = 1_000_000.0,
+        rope_scaling: dict | None = None,
         device: torch.device | None = None,
     ) -> None:
         super().__init__()
         self.head_dim = int(head_dim)
         self.max_position_embeddings = int(max_position_embeddings)
         self.rope_theta = float(rope_theta)
-        inv_freq = 1.0 / (
-            self.rope_theta
-            ** (
-                torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=device)
-                / self.head_dim
-            )
-        )
-        # Keep inv_freq strictly in FP32; never downcast to BF16!
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.scaling = tuple((rope_scaling or {}).items()) or None
+        self.register_buffer("inv_freq", None, persistent=False)
+        self.ensure_fp32(device)
 
     def ensure_fp32(self, device: torch.device) -> None:
-        inv_freq = 1.0 / (
-            self.rope_theta
-            ** (
-                torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=device)
-                / self.head_dim
-            )
-        )
-        self.inv_freq = inv_freq
+        freq, self.attention_factor = _compute_rope_parameters(self.head_dim, self.rope_theta, self.scaling)
+        self.inv_freq = freq.to(device=device, dtype=torch.float32)
 
     @torch.no_grad()
     def forward(
@@ -90,7 +81,7 @@ class _DFlashRotaryEmbedding(nn.Module):
         # position_ids: [L] -> cos, sin: [L, D]
         freqs = torch.outer(position_ids.float(), self.inv_freq.float())
         emb = torch.cat((freqs, freqs), dim=-1)
-        return emb.cos().to(dtype), emb.sin().to(dtype)
+        return (emb.cos() * self.attention_factor).to(dtype), (emb.sin() * self.attention_factor).to(dtype)
 
 
 class _DFlashMLP(nn.Module):
@@ -540,7 +531,8 @@ class DFlashDraftModel(nn.Module):
     def __init__(self, cfg: dict[str, Any], device: torch.device, dtype: torch.dtype) -> None:
         super().__init__()
         self.raw_config = dict(cfg)
-        dflash_cfg = cfg.get("dflash_config") or {}
+        dspark = "DSparkDraftModel" in cfg.get("architectures", ())
+        dflash_cfg = cfg.get("dspark_config") or cfg.get("dflash_config") or {}
         self.hidden_size = int(cfg["hidden_size"])
         self.intermediate_size = int(cfg["intermediate_size"])
         self.num_hidden_layers = int(cfg["num_hidden_layers"])
@@ -550,10 +542,12 @@ class DFlashDraftModel(nn.Module):
         self.rms_norm_eps = float(cfg.get("rms_norm_eps", 1e-6))
         self.attention_bias = bool(cfg.get("attention_bias", False))
         self.block_size = int(dflash_cfg.get("block_size", cfg.get("block_size", 16)))
+        if dspark:
+            self.block_size += 1  # DSpark stores gamma, excluding the anchor.
         self.mask_token_id = int(dflash_cfg["mask_token_id"])
         self.target_layer_ids = tuple(int(i) for i in dflash_cfg["target_layer_ids"])
         self.max_position_embeddings = int(cfg.get("max_position_embeddings", 40960))
-        rope_params = cfg.get("rope_parameters") or {}
+        rope_params = cfg.get("rope_parameters") or cfg.get("rope_scaling") or {}
         rope_theta = float(rope_params.get("rope_theta", cfg.get("rope_theta", 1_000_000.0)))
         layer_types = cfg.get("layer_types") or ["full_attention"] * self.num_hidden_layers
         raw_sw = cfg.get("sliding_window")
@@ -605,10 +599,22 @@ class DFlashDraftModel(nn.Module):
             if self.selector_rank > 0 and self.selector_top_k > 0 and self.vocab_size > 0
             else None
         )
+        self.markov_head = None
+        self.confidence_head = None
+        if dspark:
+            if dflash_cfg.get("markov_head_type") != "vanilla":
+                raise ValueError("DSpark requires a vanilla Markov checkpoint.")
+            rank = int(dflash_cfg["markov_rank"])
+            self.markov_head = VanillaMarkovHead(self.vocab_size, rank)
+            if dflash_cfg.get("enable_confidence_head"):
+                self.confidence_head = DSparkConfidenceHead(
+                    self.hidden_size, rank, dflash_cfg.get("confidence_head_with_markov", True)
+                )
         self.rotary_emb = _DFlashRotaryEmbedding(
             self.head_dim,
             self.max_position_embeddings,
             rope_theta=rope_theta,
+            rope_scaling=rope_params if rope_params.get("rope_type", "default") != "default" else None,
             device=device,
         )
         self.to(device=device, dtype=dtype)
@@ -666,7 +672,7 @@ class DFlashDraftModel(nn.Module):
                 f"DFlash checkpoint {root} is missing required weights: {missing[:10]}."
             )
         if unexpected:
-            logger.debug("DFlash checkpoint {} had ignored extra keys: {}", root, unexpected[:8])
+            raise RuntimeError(f"Unexpected draft checkpoint weights in {root}: {unexpected[:10]}.")
         model.rotary_emb.ensure_fp32(device)
         model.fuse_projections()
         logger.info(
@@ -838,7 +844,11 @@ class DFlashProposer:
         use_conf = self.confidence_scheduler is not None and self.confidence_scheduler.enabled
         selector = self.draft_model.candidate_selector
         confidence = None
-        if selector is not None:
+        if self.draft_model.markov_head is not None:
+            tokens, predecessors = self.draft_model.markov_head(logits, anchors)
+            if use_conf and self.draft_model.confidence_head is not None:
+                confidence = self.draft_model.confidence_head(draft_hidden, predecessors)
+        elif selector is not None:
             tokens, confidence = selector.select_greedy(draft_hidden, logits, anchors, return_confidences=use_conf)
         elif use_conf:
             values, indices = logits.topk(min(8, logits.shape[-1]), dim=-1)

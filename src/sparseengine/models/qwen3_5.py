@@ -997,6 +997,9 @@ class Qwen35Model(nn.Module):
                     residual,
                     context,
                 )
+            if context.capture_hidden_layer_ids and layer_idx in context.capture_hidden_layer_ids:
+                output = hidden_states if residual is None else hidden_states + residual
+                context.captured_hidden_states.append(output)
             if debug_layers is not None and layer_idx in debug_layers:
                 layer_output = hidden_states if residual is None else hidden_states + residual
                 self.debug_last_hidden_states[int(layer_idx)] = layer_output[-1:].detach().clone()

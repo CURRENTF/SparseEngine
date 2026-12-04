@@ -374,7 +374,7 @@ class LLMEngine:
                 min_n=int(self.config.speculative_ngram_min_n),
                 max_n=int(self.config.speculative_ngram_max_n),
             )
-        elif method in {"dflash", "dflash2"}:
+        elif method in {"dflash", "dflash2", "dspark"}:
             proposer = getattr(self.model_runner, "dflash_proposer", None)
             if proposer is None:
                 raise RuntimeError(

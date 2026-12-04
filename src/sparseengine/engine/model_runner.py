@@ -510,7 +510,7 @@ class ModelRunner:
         self._last_prefill_hidden: torch.Tensor | None = None
         self.verify_width_buckets: tuple[int, ...] = ()
         spec_method = str(getattr(config, "resolved_speculative_method", "") or "")
-        if spec_method in {"dflash", "dflash2"}:
+        if spec_method in {"dflash", "dflash2", "dspark"}:
             from sparseengine.engine.speculative.confidence_scheduler import (
                 ConfidenceScheduler,
                 build_verify_width_buckets,
@@ -2294,6 +2294,10 @@ class ModelRunner:
             # 1. 准备前向上下文
             ctx = get_context()
             input_ids, positions = self.prepare_step(seqs, is_prefill, **step_kwargs)
+            if not is_prefill and self.recurrent_state_manager is not None:
+                self.recurrent_state_manager.prepare_decode_static(
+                    seqs, token_batch=len(seqs), device=self.device
+                )
             mtp_capture = (
                 is_prefill
                 and getattr(self, "mtp_proposer", None) is not None

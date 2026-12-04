@@ -627,3 +627,40 @@ def test_verify_begin_failure_releases_all_participants():
         state.begin_verify_step([SimpleNamespace(seq_id=4)], [[3]], verify_width=2, req_indices=torch.tensor([0]))
     state.rollback_verify_step()
     assert calls == ["allocate", "reclaim", "release"]
+
+
+def test_dspark_logits_condition_on_predecessor_and_confidence_uses_same_embedding():
+    from sparseengine.engine.speculative.dspark_heads import DSparkConfidenceHead, VanillaMarkovHead
+
+    torch.manual_seed(31)
+    markov = VanillaMarkovHead(11, 3)
+    confidence = DSparkConfidenceHead(4, 3, True)
+    base, hidden = torch.randn(3, 5, 11), torch.randn(3, 5, 4)
+    anchors = torch.tensor([3, 8, 2])
+    tokens, embeddings = markov(base, anchors)
+    probs = confidence(hidden, embeddings)
+    for i in range(3):
+        prev = anchors[i]
+        for j in range(5):
+            emb = markov.markov_w1.weight[prev]
+            prev = (base[i, j] + markov.markov_w2.weight @ emb).argmax()
+            assert tokens[i, j] == prev
+            features = torch.cat((hidden[i, j], emb))
+            expected = torch.sigmoid(confidence.proj.weight[0] @ features + confidence.proj.bias[0])
+            torch.testing.assert_close(probs[i, j], expected)
+    assert ((0 < probs) & (probs < 1)).all()
+
+
+def test_dspark_yarn_long_positions_match_frequency_endpoints():
+    import math
+    from sparseengine.engine.speculative.dflash import _DFlashRotaryEmbedding
+
+    base, factor, dim, pos = 10_000_000, 32, 128, 10321
+    rope = _DFlashRotaryEmbedding(dim, 262144, base, {
+        "rope_type": "yarn", "factor": factor, "original_max_position_embeddings": 8192
+    })
+    cos, sin = rope(torch.tensor([pos]), torch.float32)
+    angles = torch.tensor([pos, pos / (base ** ((dim - 2) / dim) * factor)])
+    scale = 1 + 0.1 * math.log(factor)
+    torch.testing.assert_close(cos[0, [0, dim // 2 - 1]], angles.cos() * scale)
+    torch.testing.assert_close(sin[0, [0, dim // 2 - 1]], angles.sin() * scale)
