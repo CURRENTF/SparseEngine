@@ -22,6 +22,14 @@ class DraftGraphState:
     graph: torch.cuda.CUDAGraph
 
 
+@dataclass(frozen=True)
+class DraftGraphOutput:
+    anchors: torch.Tensor
+    positions: torch.Tensor
+    tokens: torch.Tensor
+    confidences: torch.Tensor | None
+
+
 class DraftCudaGraphRunner:
     def __init__(self, proposer, capture_sizes, *, graph_pool, capture_stream):
         self.proposer = proposer
@@ -97,7 +105,10 @@ class DraftCudaGraphRunner:
         self._prepare_view(state, seqs)
         state.graph.replay()
         self.replay_count += 1
-        return state.tokens[:real], None if state.confidences is None else state.confidences[:real]
+        return DraftGraphOutput(
+            state.anchors[:real], state.positions[:real], state.tokens[:real],
+            None if state.confidences is None else state.confidences[:real],
+        )
 
     def clear(self):
         self.graphs.clear()

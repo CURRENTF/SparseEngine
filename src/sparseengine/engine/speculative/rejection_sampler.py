@@ -15,6 +15,7 @@ import torch
 from sparseengine.sampling_params import resolve_eos_token_ids
 from sparseengine.engine.sequence import Sequence
 from sparseengine.engine.speculative.protocol import (
+    GpuSpeculativeProposal,
     SpeculativeProposal,
     VerificationOutcome,
 )
@@ -385,10 +386,11 @@ def _verify_sequence_general(
 def verify_speculative_batch(
     seqs: list[Sequence],
     verify_logits: torch.Tensor,
-    proposal: SpeculativeProposal,
+    proposal: SpeculativeProposal | GpuSpeculativeProposal,
     *,
     default_eos_token_ids: tuple[int, ...] = (),
     generator: torch.Generator | None = None,
+    tp_sync=None,
 ) -> list[VerificationOutcome]:
     """Verify ``proposal`` against target logits ``[B * W, vocab]`` or ``[B, W, vocab]``."""
     batch_size = len(seqs)
@@ -415,6 +417,12 @@ def verify_speculative_batch(
     if logits_3d.is_cuda and seqs:
         from sparseengine.engine.speculative.gpu_rejection_sampling import verify_gpu_batch
 
+        if isinstance(proposal, GpuSpeculativeProposal):
+            return verify_gpu_batch(
+                seqs, logits_3d, proposal.anchors_gpu, proposal.draft_tokens_gpu[:, :width - 1],
+                proposal.draft_counts_gpu, None, default_eos_token_ids=default_eos_token_ids,
+                generator=generator, tp_sync=tp_sync,
+            )
         metadata = []
         for seq, drafts in zip(seqs, proposal.draft_tokens, strict=True):
             n = len(drafts)

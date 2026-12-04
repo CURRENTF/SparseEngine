@@ -343,7 +343,6 @@ class LLMEngine:
         # Startup requests only exercise kernels and capacity profiles. They
         # must not consume persistent ChainCache identities across warmup
         # batches or CUDA Graph families.
-        self._speculative_controller = None
         self._startup_warmup_active = True
         self.model_runner.call("set_startup_warmup_active", True)
         try:
@@ -351,7 +350,6 @@ class LLMEngine:
         finally:
             self._startup_warmup_active = False
             self.model_runner.call("set_startup_warmup_active", False)
-        self._init_speculative_controller()
         self.model_runner.call("arm_runtime_compilation_guard")
         if profiler_reset_after_warmup():
             profiler.reset()
@@ -360,53 +358,10 @@ class LLMEngine:
             from sparseengine.engine.async_scheduling.scheduler import AsyncScheduler
             self._async_scheduler = AsyncScheduler(self)
 
-    def _init_speculative_controller(self) -> None:
-        method = str(getattr(self.config, "resolved_speculative_method", "") or "")
-        if not method:
-            self._speculative_controller = None
-            return
-        from sparseengine.engine.speculative.controller import SpeculativeController
-        from sparseengine.engine.speculative.suffix_proposer import SuffixProposer
-
-        if method == "suffix":
-            proposer = SuffixProposer(
-                num_speculative_tokens=int(self.config.resolved_num_speculative_tokens),
-                min_n=int(self.config.speculative_ngram_min_n),
-                max_n=int(self.config.speculative_ngram_max_n),
-            )
-        elif method in {"dflash", "dflash2", "dspark"}:
-            proposer = getattr(self.model_runner, "dflash_proposer", None)
-            if proposer is None:
-                raise RuntimeError(
-                    f"Speculative method {method!r} requires model_runner.dflash_proposer."
-                )
-        elif method == "mtp":
-            proposer = getattr(self.model_runner, "mtp_proposer", None)
-            if proposer is None:
-                raise RuntimeError(
-                    "Speculative method 'mtp' requires model_runner.mtp_proposer."
-                )
-        else:
-            raise ValueError(
-                f"Speculative proposer for method={method!r} is not yet initialized."
-            )
-        self._speculative_controller = SpeculativeController(
-            proposer=proposer,
-            max_batch_size=int(self.config.speculative_max_batch_size),
-            runtime_state=self.model_runner.runtime_state,
-        )
-        logger.info(
-            "Speculative decoding enabled: method={} num_draft_tokens={} max_batch_size={} confidence_scheduling={}.",
-            method,
-            int(self.config.resolved_num_speculative_tokens),
-            int(self.config.speculative_max_batch_size),
-            bool(getattr(self.config, "speculative_confidence_scheduling", True)),
-        )
-
     def speculative_stats(self) -> dict[str, int | float] | None:
-        if self._speculative_controller is None:
+        if not getattr(self.config, "resolved_speculative_method", ""):
             return None
-        return self._speculative_controller.stats.as_dict()
+        return self.model_runner.call("get_speculative_stats")
 
     @staticmethod
     def _build_delimiter_token_ids(tokenizer) -> list[int]:
@@ -1311,8 +1266,6 @@ class LLMEngine:
             self._release_slots_transaction(seq_id, finish=False)
         elif multimodal:
             self.model_runner.call("free_multimodal", seq_id)
-        if getattr(self, "_speculative_controller", None) is not None:
-            self._speculative_controller.on_sequence_finished(seq_id)
         self.scheduler.abort(seq_id)
 
     def _release_slots_transaction(self, seq_id: int, *, finish: bool) -> None:
@@ -1825,9 +1778,6 @@ class LLMEngine:
         pending.update(preempted_seq_ids)
         self.model_runner.call("free_slots_batch", preempted_seq_ids)
         pending.difference_update(preempted_seq_ids)
-        if getattr(self, "_speculative_controller", None) is not None:
-            for sid in preempted_seq_ids:
-                self._speculative_controller.on_sequence_finished(sid)
 
     @cpu_timing.timed
     def step(self):
@@ -1897,25 +1847,15 @@ class LLMEngine:
                 
             # 3. 跨进程广播并执行推理：
             # Rank 0 会驱动所有 Rank 进程同步运行本地的 ModelRunner.run
-            spec_controller = (
-                None
-                if is_prefill or getattr(self, "_startup_warmup_active", False)
-                else getattr(self, "_speculative_controller", None)
-            )
-            spec_proposal = (
-                spec_controller.propose_for_batch(seqs)
-                if spec_controller is not None
-                else None
-            )
+            outcomes = None
             step_decode_tokens = len(seqs)
-            if spec_proposal is not None:
+            if (
+                not is_prefill and not getattr(self, "_startup_warmup_active", False)
+                and getattr(getattr(self, "config", None), "resolved_speculative_method", "")
+            ):
                 with profiler.record("model_run_call"):
                     try:
-                        outcomes = self.model_runner.call(
-                            "run_speculative_verify",
-                            seqs,
-                            spec_proposal,
-                        )
+                        outcomes = self.model_runner.call("run_speculative_step", seqs)
                     except Exception:
                         reclaimed_seq_ids = []
                         for seq in seqs:
@@ -1932,6 +1872,7 @@ class LLMEngine:
                             reclaimed_seq_ids.append(int(seq.seq_id))
                         self.scheduler.abort_many(reclaimed_seq_ids)
                         raise
+            if outcomes is not None:
                 token_outputs = []
                 logprob_step_outputs = []
                 for seq, outcome in zip(seqs, outcomes):
@@ -1951,7 +1892,6 @@ class LLMEngine:
                         outcomes,
                         retain_finished=True,
                     )
-                    spec_controller.record_outcomes(seqs, outcomes)
                 self.last_step_token_outputs = token_outputs
                 self.last_step_logprob_outputs = logprob_step_outputs
             else:
@@ -2082,8 +2022,6 @@ class LLMEngine:
                     for seq_id in finished_seq_ids:
                         self._release_slots_transaction(seq_id, finish=True)
                         released_seq_ids.append(seq_id)
-                        if self._speculative_controller is not None:
-                            self._speculative_controller.on_sequence_finished(seq_id)
                 finally:
                     # Physical release remains the commit point. If a later
                     # release fails, remove only the requests already released.

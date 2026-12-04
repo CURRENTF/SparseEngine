@@ -16,6 +16,7 @@ from sparseengine.layers.rotary_embedding import _compute_rope_parameters
 from sparseengine.engine.sequence import Sequence
 from sparseengine.engine.speculative.confidence_scheduler import ConfidenceScheduler
 from sparseengine.engine.speculative.protocol import (
+    GpuSpeculativeProposal,
     SpeculativeProposal,
     VerificationOutcome,
 )
@@ -870,20 +871,52 @@ class DFlashProposer:
         keys, values = self.draft_model.project_context_features(hidden[indices], positions)
         self.store.write_verify_committed_kv(seqs, keys, values, retained_counts, positions, committed_slots)
 
-    @torch.inference_mode()
-    def propose(self, seqs: list[Sequence]) -> SpeculativeProposal | None:
+    def _eligible_drafts(self, seqs):
         k_max = self.num_speculative_tokens
         eligible = []
         for idx, seq in enumerate(seqs):
             count = min(k_max, seq.max_tokens - seq.num_completion_tokens - 1)
             if count > 0 and not seq.is_recompute_decode and self.store.has_context(seq.seq_id):
                 eligible.append((idx, seq, count))
+        return eligible
+
+    @torch.inference_mode()
+    def propose_gpu(self, seqs: list[Sequence]) -> GpuSpeculativeProposal | None:
+        eligible = self._eligible_drafts(seqs)
+        if not eligible:
+            return None
+        result = self.graph_runner.run([seq for _, seq, _ in eligible])
+        tokens, anchors, positions = result.tokens, result.anchors, result.positions
+        confidences = result.confidences
+        counts = [0] * len(seqs)
+        for row, _, count in eligible:
+            counts[row] = count
+        if len(eligible) != len(seqs):
+            rows = torch.tensor([i for i, _, _ in eligible], dtype=torch.long, device=self.device)
+            tokens = tokens.new_zeros((len(seqs), tokens.size(1))).index_copy_(0, rows, tokens)
+            if confidences is not None:
+                confidences = confidences.new_zeros((len(seqs), confidences.size(1))).index_copy_(0, rows, confidences)
+            anchors = torch.tensor([seq.decode_input_token for seq in seqs], device=self.device)
+            positions = torch.tensor([seq.decode_input_position for seq in seqs], device=self.device)
+        counts_gpu = torch.tensor(counts, dtype=torch.int32, device=self.device)
+        width = self.num_speculative_tokens + 1
+        if self.confidence_scheduler is not None:
+            counts_gpu, width = self.confidence_scheduler.schedule_gpu(counts_gpu, confidences, width - 1)
+            if width == 0:
+                return None
+        return GpuSpeculativeProposal(tokens, counts_gpu, anchors, positions, width)
+
+    @torch.inference_mode()
+    def propose(self, seqs: list[Sequence]) -> SpeculativeProposal | None:
+        k_max = self.num_speculative_tokens
+        eligible = self._eligible_drafts(seqs)
         if not eligible:
             return None
         batch = [seq for _, seq, _ in eligible]
         max_count = max(count for _, _, count in eligible)
         if self.graph_runner is not None:
-            tokens, confidence = self.graph_runner.run(batch)
+            result = self.graph_runner.run(batch)
+            tokens, confidence = result.tokens, result.confidences
         else:
             anchors = torch.tensor([seq.decode_input_token for seq in batch], device=self.device)
             positions = torch.tensor([seq.decode_input_position for seq in batch], device=self.device)

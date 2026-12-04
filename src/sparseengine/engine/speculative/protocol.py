@@ -36,6 +36,32 @@ class SpeculativeProposal:
 
 
 @dataclass(slots=True)
+class GpuSpeculativeProposal:
+    """A verified-width proposal with GPU-resident inputs and per-request lengths."""
+
+    draft_tokens_gpu: torch.Tensor
+    draft_counts_gpu: torch.Tensor
+    anchors_gpu: torch.Tensor
+    positions_gpu: torch.Tensor
+    verify_width: int
+
+    def __post_init__(self):
+        tokens = self.draft_tokens_gpu
+        counts, anchors, positions = self.draft_counts_gpu, self.anchors_gpu, self.positions_gpu
+        if tokens.ndim != 2 or tokens.dtype != torch.long or not tokens.is_cuda or tokens.stride(1) != 1:
+            raise ValueError("GPU draft tokens must be CUDA int64 [batch, slots] with contiguous rows.")
+        if not 1 <= self.verify_width <= tokens.size(1) + 1:
+            raise ValueError("GPU verify width exceeds the proposed token capacity.")
+        for tensor, dtype in ((counts, torch.int32), (anchors, torch.long), (positions, torch.long)):
+            if (tensor.device != tokens.device or tensor.shape != (tokens.size(0),)
+                    or tensor.dtype != dtype or not tensor.is_contiguous()):
+                raise ValueError("GPU proposal metadata must match the draft batch and device.")
+
+    def __len__(self) -> int:
+        return self.draft_counts_gpu.numel()
+
+
+@dataclass(slots=True)
 class VerificationOutcome:
     """Lossless verification result for one sequence in a verify batch."""
 

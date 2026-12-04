@@ -282,7 +282,8 @@ def test_draft_graph_replays_match_eager_across_batch_buckets(variant):
         positions = torch.tensor([seq.decode_input_position for seq in batch], device=device)
         eager_view = store.prepare_draft_attention_view(batch, model.block_size)
         expected_tokens, expected_conf = proposer.run_draft_block(anchors, positions, eager_view, 4)
-        tokens, conf = runner.run(batch)
+        result = runner.run(batch)
+        tokens, conf = result.tokens, result.confidences
         torch.testing.assert_close(tokens, expected_tokens, rtol=0, atol=0)
         if len(batch) not in runner.capture_sizes:
             # Compare floating-point outputs at the same GEMM shape. The padding

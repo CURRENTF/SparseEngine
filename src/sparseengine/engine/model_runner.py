@@ -509,6 +509,7 @@ class ModelRunner:
         self.dflash_draft_model = None
         self.dflash_proposer = None
         self.mtp_proposer = None
+        self.speculative_controller = None
         self._startup_warmup_active = False
         self._capture_final_hidden = False
         self._last_final_hidden: torch.Tensor | None = None
@@ -909,6 +910,7 @@ class ModelRunner:
             self.config,
             allocation_budget_bytes=int(allocation_budget_bytes),
         )
+        self._init_speculative_controller()
         self.platform.synchronize()
         self.cache_runtime_phase = "production"
         return self._gather_startup_record(
@@ -917,6 +919,43 @@ class ModelRunner:
                 "num_kvcache_slots": self.config.num_kvcache_slots,
             }
         )
+
+    def _init_speculative_controller(self):
+        method = str(getattr(self.config, "resolved_speculative_method", "") or "")
+        if not method:
+            return
+        from sparseengine.engine.speculative.controller import SpeculativeController
+        from sparseengine.engine.speculative.suffix_proposer import SuffixProposer
+        from sparseengine.engine.speculative.tp_sync import SpeculativeTpSync
+
+        if method == "suffix":
+            proposer = SuffixProposer(
+                num_speculative_tokens=int(self.config.resolved_num_speculative_tokens),
+                min_n=int(self.config.speculative_ngram_min_n),
+                max_n=int(self.config.speculative_ngram_max_n),
+            )
+        elif method == "mtp":
+            proposer = self.mtp_proposer
+        else:
+            proposer = self.dflash_proposer
+        if proposer is None:
+            raise RuntimeError(f"Speculative proposer for {method!r} is not initialized.")
+        self.speculative_controller = SpeculativeController(
+            proposer=proposer,
+            max_batch_size=int(self.config.speculative_max_batch_size),
+            runtime_state=self.runtime_state,
+        )
+        self.speculative_tp_sync = SpeculativeTpSync(self.parallel_context.attn_tp)
+        if self.parallel_context.attn_tp_rank == 0:
+            logger.info(
+                "Speculative decoding enabled: method={} num_draft_tokens={} max_batch_size={} confidence_scheduling={}.",
+                method, self.config.resolved_num_speculative_tokens, self.config.speculative_max_batch_size,
+                self.config.speculative_confidence_scheduling,
+            )
+
+    def get_speculative_stats(self):
+        controller = self.speculative_controller
+        return None if controller is None else controller.stats.as_dict()
 
     def capture_startup_memory_snapshot(self):
         release_unused_device_memory(self.platform)
@@ -1432,6 +1471,9 @@ class ModelRunner:
             states[int(seq_id)] = "failed"
             raise
         states[int(seq_id)] = "released"
+        controller = getattr(self, "speculative_controller", None)
+        if controller is not None:
+            controller.on_sequence_finished(seq_id)
 
     def commit_slot_releases(self, seq_ids: list[int]) -> None:
         states = getattr(self, "_slot_release_states", None)
@@ -2047,6 +2089,39 @@ class ModelRunner:
         return logits, (hidden_states if return_hidden_states else None), captured
 
     @cpu_timing.timed
+    def run_speculative_step(self, seqs):
+        from sparseengine.engine.speculative.protocol import GpuSpeculativeProposal
+
+        controller = self.speculative_controller
+        if controller is None:
+            return None
+        tp_sync = self.speculative_tp_sync
+        if self.parallel_context.attn_tp_size == 1:
+            proposal = controller.propose_for_batch(seqs)
+        else:
+            # Neural draft TP is rejected at configuration. Suffix proposes
+            # only on rank zero and publishes a small host proposal.
+            proposal = None
+            local_error = None
+            if self.parallel_context.attn_tp_rank == 0:
+                try:
+                    proposal = controller.propose_for_batch(seqs)
+                except BaseException as exc:
+                    local_error = exc
+            self._sync_tp_rpc_status("speculative_proposal", local_error)
+            if local_error is not None:
+                raise local_error
+            proposal = tp_sync.broadcast_host(proposal)
+        if proposal is None:
+            return None
+        if isinstance(proposal, GpuSpeculativeProposal):
+            tp_sync.broadcast_proposal(proposal.draft_tokens_gpu, proposal.draft_counts_gpu)
+        outcomes = self.run_speculative_verify(seqs, proposal)
+        if outcomes is not None:
+            controller.record_outcomes(seqs, outcomes)
+        return outcomes
+
+    @cpu_timing.timed
     def run_speculative_verify(
         self,
         seqs: list[Sequence],
@@ -2060,6 +2135,7 @@ class ModelRunner:
         from sparseengine.engine.speculative.rejection_sampler import (
             verify_speculative_batch,
         )
+        from sparseengine.engine.speculative.protocol import GpuSpeculativeProposal
 
         need_hidden = bool(return_hidden_states) or (
             getattr(self, "mtp_proposer", None) is not None
@@ -2080,6 +2156,7 @@ class ModelRunner:
                         verify_logits,
                         proposal,
                         default_eos_token_ids=self.config.eos_token_ids,
+                        tp_sync=self.speculative_tp_sync if isinstance(proposal, GpuSpeculativeProposal) else None,
                     )
                     retained_counts = [int(o.retained_kv_slots) for o in outcomes]
                     accepted_inputs = [
@@ -2092,11 +2169,7 @@ class ModelRunner:
                     commit_payload = [None, None]
 
                 if self.parallel_context.attn_tp_size > 1:
-                    dist.broadcast_object_list(
-                        commit_payload,
-                        src=0,
-                        group=self.parallel_context.attn_tp.process_group,
-                    )
+                    commit_payload = self.speculative_tp_sync.broadcast_host(commit_payload)
                 retained_counts, accepted_inputs = commit_payload
 
                 def write_accepted_draft(committed_slots):

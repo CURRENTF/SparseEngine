@@ -16,6 +16,8 @@ from sparseengine.engine.decode_graph_contract import (
 )
 from sparseengine.engine.prefix_cache import PrefixCacheBlock
 from sparseengine.engine.sequence import Sequence
+from sparseengine.engine.speculative.protocol import GpuSpeculativeProposal
+from sparseengine.engine.speculative.verify_inputs import pack_verify_inputs
 from sparseengine.env import debug_slots_enabled
 from sparseengine.platforms import device_runtime
 from sparseengine.utils.log import log_level, logger
@@ -1433,7 +1435,7 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
     def prepare_verify_graph_step(
         self,
         seqs: list[Sequence],
-        draft_tokens_batch: list[list[int]],
+        draft_tokens_batch: list[list[int]] | GpuSpeculativeProposal,
         *,
         verify_width: int,
         input_ids: torch.Tensor,
@@ -1504,22 +1506,9 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
             verify_width,
         )
 
-        # Pack [real_B * W] input_ids and positions on CPU pinned buffers.
-        in_np = host_input_ids.numpy()
-        pos_np = host_positions.numpy()
-        for b, (seq, drafts) in enumerate(zip(seqs, draft_tokens_batch)):
-            offset = b * verify_width
-            base_tok = int(seq.decode_input_token)
-            base_pos = int(seq.decode_input_position)
-            in_np[offset] = base_tok
-            pos_np[offset] = base_pos
-            num_drafts = min(len(drafts), verify_width - 1)
-            for w in range(num_drafts):
-                in_np[offset + 1 + w] = int(drafts[w])
-                pos_np[offset + 1 + w] = base_pos + 1 + w
-            for w in range(num_drafts + 1, verify_width):
-                in_np[offset + w] = base_tok
-                pos_np[offset + w] = base_pos + w
+        pack_verify_inputs(
+            seqs, draft_tokens_batch, verify_width, input_ids, positions, host_input_ids, host_positions,
+        )
 
         ctx_np = host_context_lens.numpy()
         req_np = host_req_indices.numpy()
@@ -1531,12 +1520,6 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
         if graph_batch_size > real_batch_size:
             first_ctx = int(ctx_np[0])
             first_row = int(req_np[0])
-            first_in = in_np[:verify_width].copy()
-            first_pos = pos_np[:verify_width].copy()
-            for b in range(real_batch_size, graph_batch_size):
-                offset = b * verify_width
-                in_np[offset : offset + verify_width] = first_in
-                pos_np[offset : offset + verify_width] = first_pos
             ctx_np[real_batch_size:] = first_ctx
             req_np[real_batch_size:] = first_row
             mask_np[real_batch_size:] = False
@@ -1546,8 +1529,6 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
         slot_mapping[:total_real_tokens].copy_(new_slots)
         if graph_batch_size > real_batch_size:
             slot_mapping[total_real_tokens:].fill_(-1)
-        input_ids.copy_(host_input_ids, non_blocking=non_blocking)
-        positions.copy_(host_positions, non_blocking=non_blocking)
         context_lens.copy_(host_context_lens, non_blocking=non_blocking)
         req_indices.copy_(host_req_indices, non_blocking=non_blocking)
         active_mask.copy_(host_active_mask, non_blocking=non_blocking)

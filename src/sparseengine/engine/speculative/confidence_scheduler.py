@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import torch
+
 from sparseengine.engine.speculative.protocol import SpeculativeProposal
 
 
@@ -198,6 +200,40 @@ class ConfidenceScheduler:
                 pruned_draft_tokens=pruned,
             ),
         )
+
+    def schedule_gpu(self, counts, confidences, max_draft_tokens):
+        """Select the same width from survival curves without reading draft tokens."""
+        if not self.enabled or len(self.available_widths) == 1:
+            return counts, max_draft_tokens + 1
+        device = counts.device
+        batch_size = counts.numel()
+        if confidences is None:
+            confidences = torch.full(
+                (batch_size, max_draft_tokens), 0.72, dtype=torch.float64, device=device,
+            )
+        survival = confidences.clamp(0, 1).cumprod(-1, dtype=torch.float64)
+        positions = torch.arange(max_draft_tokens, device=device)
+        eligible = positions < counts[:, None]
+        if self.min_survival_threshold > 0:
+            eligible &= survival >= self.min_survival_threshold
+            counts = eligible.sum(-1, dtype=torch.int32)
+        survival = torch.where(eligible, survival, 0.0).sum(0)
+        widths = torch.tensor(self.available_widths, dtype=torch.int32, device=device)
+        costs = torch.tensor(
+            [self._step_cost(batch_size, width) for width in self.available_widths],
+            dtype=torch.float64, device=device,
+        )
+        expected = batch_size + (survival * (positions < widths[:, None] - 1)).sum(-1)
+        max_count = counts.max()
+        previous_limits = torch.cat((widths.new_zeros(1), widths[:-1] - 1))
+        scores = torch.where(previous_limits < max_count, expected / costs, -1.0)
+        best = scores.argmax().view(1)
+        selected = widths.gather(0, best)
+        allowed = max_count > 0
+        if batch_size >= 4:
+            allowed = allowed & (scores.gather(0, best) / batch_size >= 1.05)
+        width = int(torch.where(allowed, selected, 0).item())
+        return counts.clamp_max(max(0, width - 1)), width
 
 
 def build_verify_width_buckets(max_draft_tokens: int) -> tuple[int, ...]:

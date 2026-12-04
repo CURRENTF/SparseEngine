@@ -748,3 +748,49 @@ def test_dspark_sample_from_anchor_aligns_query_block_and_hidden_slice():
             )
             expected_tokens, _ = model.markov_head(expected_logits, torch.tensor([7]))
         assert proposal.draft_tokens[0] == expected_tokens[0].tolist()
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class GpuSpeculativeProposalTest(unittest.TestCase):
+    def test_gpu_packing_preserves_anchor_padding_and_short_drafts(self):
+        from sparseengine.engine.speculative.protocol import GpuSpeculativeProposal
+        from sparseengine.engine.speculative.verify_inputs import pack_verify_inputs
+
+        device = torch.device("cuda:0")
+        seqs = [
+            SimpleNamespace(decode_input_token=anchor, decode_input_position=position)
+            for anchor, position in ((7, 9), (8, 61), (9, 100))
+        ]
+        drafts = [[], [10, 11], [12]]
+        width, graph_batch = 3, 4
+        proposal = GpuSpeculativeProposal(
+            draft_tokens_gpu=torch.tensor([[25, 26, 27], [10, 11, 13], [12, 14, 15]], device=device),
+            draft_counts_gpu=torch.tensor([0, 2, 1], device=device, dtype=torch.int32),
+            anchors_gpu=torch.tensor([7, 8, 9], device=device),
+            positions_gpu=torch.tensor([9, 61, 100], device=device),
+            verify_width=width,
+        )
+        ids = torch.empty(graph_batch * width, dtype=torch.long, device=device)
+        pos = torch.empty_like(ids)
+        host_ids = torch.empty_like(ids, device="cpu")
+        host_pos = torch.empty_like(pos, device="cpu")
+        pack_verify_inputs(seqs, drafts, width, host_ids, host_pos, host_ids, host_pos)
+        pack_verify_inputs(seqs, proposal, width, ids, pos, None, None)
+        torch.testing.assert_close(ids.cpu(), host_ids)
+        torch.testing.assert_close(pos.cpu(), host_pos)
+
+    def test_device_confidence_schedule_agrees_with_host_width_and_lengths(self):
+        from sparseengine.engine.speculative.confidence_scheduler import ConfidenceScheduler
+
+        scheduler = ConfidenceScheduler(available_widths=(4, 8), min_survival_threshold=.12)
+        counts = [7, 3, 0, 6]
+        conf = torch.tensor([
+            [.9, .8, .55, .2, .1, .1, .1],
+            [.8, .7, .6, .0, .0, .0, .0],
+            [.0, .0, .0, .0, .0, .0, .0],
+            [.9, .9, .9, .35, .35, .35, .0],
+        ], dtype=torch.float32)
+        host, _ = scheduler.schedule(SpeculativeProposal([list(range(n)) for n in counts], 7), conf.tolist())
+        kept, width = scheduler.schedule_gpu(torch.tensor(counts, device="cuda", dtype=torch.int32), conf.cuda(), 7)
+        assert width == host.verify_width
+        assert kept.tolist() == [len(row) for row in host.draft_tokens]

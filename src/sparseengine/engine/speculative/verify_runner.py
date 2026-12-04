@@ -9,7 +9,7 @@ import torch
 import sparseengine.platforms as platforms
 from sparseengine.configs.cuda_graph import _select_decode_cuda_graph_batch_size
 from sparseengine.engine.sequence import Sequence
-from sparseengine.engine.speculative.protocol import SpeculativeProposal
+from sparseengine.engine.speculative.protocol import GpuSpeculativeProposal, SpeculativeProposal
 from sparseengine.utils.context import get_context, set_context
 from sparseengine.utils.log import logger
 from sparseengine.utils.profiler import cpu_timing
@@ -172,7 +172,7 @@ class SpeculativeVerifyGraphRunner:
         self,
         state: VerifyGraphState,
         seqs: list[Sequence],
-        draft_tokens_batch: list[list[int]],
+        draft_tokens_batch: list[list[int]] | GpuSpeculativeProposal,
         *,
         publish_slots_outside_graph: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -235,7 +235,7 @@ class SpeculativeVerifyGraphRunner:
     def run(
         self,
         seqs: list[Sequence],
-        proposal: SpeculativeProposal,
+        proposal: SpeculativeProposal | GpuSpeculativeProposal,
         *,
         use_cuda_graph: bool = True,
         return_hidden_states: bool = False,
@@ -243,6 +243,7 @@ class SpeculativeVerifyGraphRunner:
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         real_batch = len(seqs)
         width = proposal.verify_width
+        drafts = proposal if isinstance(proposal, GpuSpeculativeProposal) else proposal.draft_tokens
         graph_batch = self._select_graph_batch_size(real_batch)
         state = self._get_or_alloc_state(
             batch_size=graph_batch,
@@ -256,7 +257,7 @@ class SpeculativeVerifyGraphRunner:
             self._prepare_step(
                 state,
                 seqs,
-                proposal.draft_tokens,
+                drafts,
                 publish_slots_outside_graph=True,
             )
             logits, hidden, features = self.run_verify_model(
@@ -274,7 +275,7 @@ class SpeculativeVerifyGraphRunner:
         self._prepare_step(
             state,
             seqs,
-            proposal.draft_tokens,
+            drafts,
             publish_slots_outside_graph=False,
         )
         if state.graph is None:

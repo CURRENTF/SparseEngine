@@ -11,6 +11,8 @@ from sparseengine.config import Config
 from sparseengine.distributed import ParallelContext
 from sparseengine.engine.decode_graph_contract import CacheDecodeGraphState
 from sparseengine.engine.sequence import Sequence
+from sparseengine.engine.speculative.protocol import GpuSpeculativeProposal
+from sparseengine.engine.speculative.verify_inputs import pack_verify_inputs
 from sparseengine.engine.prefill import (
     PREFILL_EXECUTION_CHUNKED,
     PREFILL_EXECUTION_FULL,
@@ -3869,7 +3871,7 @@ class SnapKVCacheManager(CacheManager):
     def prepare_verify_graph_step(
         self,
         seqs: list[Sequence],
-        draft_tokens_batch: list[list[int]],
+        draft_tokens_batch: list[list[int]] | GpuSpeculativeProposal,
         *,
         verify_width: int,
         input_ids: torch.Tensor,
@@ -3976,22 +3978,9 @@ class SnapKVCacheManager(CacheManager):
                 host_ctx_np[layer_id, real_batch_size:] = int(new_lens[0])
                 host_req_np[layer_id, real_batch_size:] = int(rows[0])
 
-        # Pack [real_B * W] input_ids and positions.
-        in_np = host_input_ids.numpy()
-        pos_np = host_positions.numpy()
-        for b, (seq, drafts) in enumerate(zip(seqs, draft_tokens_batch)):
-            offset = b * verify_width
-            base_tok = int(seq.decode_input_token)
-            base_pos = int(seq.decode_input_position)
-            in_np[offset] = base_tok
-            pos_np[offset] = base_pos
-            num_drafts = min(len(drafts), verify_width - 1)
-            for w in range(num_drafts):
-                in_np[offset + 1 + w] = int(drafts[w])
-                pos_np[offset + 1 + w] = base_pos + 1 + w
-            for w in range(num_drafts + 1, verify_width):
-                in_np[offset + w] = base_tok
-                pos_np[offset + w] = base_pos + w
+        pack_verify_inputs(
+            seqs, draft_tokens_batch, verify_width, input_ids, positions, host_input_ids, host_positions,
+        )
 
         first_layer = layer_ids[0]
         ctx_np = host_context_lens.numpy()
@@ -4001,17 +3990,9 @@ class SnapKVCacheManager(CacheManager):
         req_np[:graph_batch_size] = host_req_np[first_layer, :graph_batch_size]
         mask_np[:real_batch_size] = True
         if graph_batch_size > real_batch_size:
-            first_in = in_np[:verify_width].copy()
-            first_pos = pos_np[:verify_width].copy()
-            for b in range(real_batch_size, graph_batch_size):
-                offset = b * verify_width
-                in_np[offset : offset + verify_width] = first_in
-                pos_np[offset : offset + verify_width] = first_pos
             mask_np[real_batch_size:] = False
 
         non_blocking = bool(host_input_ids.is_pinned())
-        input_ids.copy_(host_input_ids, non_blocking=non_blocking)
-        positions.copy_(host_positions, non_blocking=non_blocking)
         layer_context_lens.copy_(host_layer_context_lens, non_blocking=non_blocking)
         layer_req_indices.copy_(host_layer_req_indices, non_blocking=non_blocking)
         context_lens.copy_(host_context_lens, non_blocking=non_blocking)

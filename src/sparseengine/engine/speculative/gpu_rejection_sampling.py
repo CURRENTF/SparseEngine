@@ -245,7 +245,7 @@ def _publish_outcomes(seqs, logits, tokens, kept, accepted, proposed, facts):
 
 
 def verify_gpu_batch(
-    seqs, logits, anchors, drafts, proposed, draft_probs, *, default_eos_token_ids, generator,
+    seqs, logits, anchors, drafts, proposed, draft_probs, *, default_eos_token_ids, generator, tp_sync=None,
 ):
     _, width, vocab = logits.shape
     device = logits.device
@@ -275,5 +275,7 @@ def verify_gpu_batch(
         else:
             tokens, accepted = _sample_point_mass(target, anchors, safe_drafts, lengths, generator)
     kept = _clip_eos(seqs, tokens, accepted + 1, default_eos_token_ids)
+    if tp_sync is not None:
+        tp_sync.broadcast_accept(tokens, kept)
     accepted = torch.minimum(accepted, kept)
     return _publish_outcomes(seqs, logits, tokens, kept, accepted, proposed, facts)
