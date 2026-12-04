@@ -80,6 +80,7 @@ class VerifyGraphState:
     graph: torch.cuda.CUDAGraph | None = None
     logits: torch.Tensor | None = None
     hidden_states: torch.Tensor | None = None
+    captured_features: torch.Tensor | None = None
     keepalive: list[object] = field(default_factory=list)
 
 
@@ -92,10 +93,14 @@ class SpeculativeVerifyGraphRunner:
         cache_manager,
         recurrent_state_manager,
         sparse_controller,
-        run_verify_model: Callable[[torch.Tensor, torch.Tensor, bool], tuple[torch.Tensor, torch.Tensor | None]],
+        run_verify_model: Callable[
+            [torch.Tensor, torch.Tensor, bool],
+            tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None],
+        ],
         capture_sizes: list[int],
         verify_width: int,
         context_capacity: int,
+        capture_hidden_layer_ids: tuple[int, ...] | None = None,
         graph_pool=None,
     ) -> None:
         self.cache_manager = cache_manager
@@ -109,6 +114,11 @@ class SpeculativeVerifyGraphRunner:
             )
         self.verify_width = int(verify_width)
         self.context_capacity = int(context_capacity)
+        self.capture_hidden_layer_ids = (
+            tuple(int(i) for i in capture_hidden_layer_ids)
+            if capture_hidden_layer_ids
+            else None
+        )
         self.graph_pool = graph_pool
         self.platform = platforms.current_platform
         self._graphs: dict[VerifyGraphKey, VerifyGraphState] = {}
@@ -191,6 +201,7 @@ class SpeculativeVerifyGraphRunner:
             seqs=seqs,
             recurrent_state_manager=self.recurrent_state_manager,
             verify_width=state.key.verify_width,
+            capture_hidden_layer_ids=self.capture_hidden_layer_ids,
         )
         self.cache_manager.set_decode_static_max_context_len(state.context_capacity)
         get_context().sparse_controller = self.sparse_controller
@@ -200,8 +211,11 @@ class SpeculativeVerifyGraphRunner:
     def _run_graph_body(
         self,
         state: VerifyGraphState,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         buf = state.buffers
+        ctx = get_context()
+        if self.capture_hidden_layer_ids:
+            ctx.captured_hidden_states = []
         self.cache_manager.prepare_verify_graph_in(
             req_indices=buf.req_indices,
             context_lens=buf.context_lens,
@@ -224,7 +238,7 @@ class SpeculativeVerifyGraphRunner:
         use_cuda_graph: bool = True,
         return_hidden_states: bool = False,
         replay_after_capture: bool = True,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         real_batch = len(seqs)
         width = proposal.verify_width
         graph_batch = self._select_graph_batch_size(real_batch)
@@ -243,7 +257,7 @@ class SpeculativeVerifyGraphRunner:
                 proposal.draft_tokens,
                 publish_slots_outside_graph=True,
             )
-            logits, hidden = self.run_verify_model(
+            logits, hidden, features = self.run_verify_model(
                 state.buffers.input_ids,
                 state.buffers.positions,
                 return_hidden_states,
@@ -252,6 +266,7 @@ class SpeculativeVerifyGraphRunner:
             return (
                 logits[:real_tokens],
                 None if hidden is None else hidden[:real_tokens],
+                None if features is None else features[:real_tokens],
             )
 
         self._prepare_step(
@@ -272,11 +287,12 @@ class SpeculativeVerifyGraphRunner:
             get_context().attention_validation_scope = object()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=self.graph_pool, stream=stream):
-                logits, hidden = self._run_graph_body(state)
+                logits, hidden, features = self._run_graph_body(state)
             stream.synchronize()
             state.graph = graph
             state.logits = logits
             state.hidden_states = hidden
+            state.captured_features = features
             self.capture_count += 1
             logger.info(
                 "Captured speculative verify CUDA Graph: batch={} width={} return_hidden={}",
@@ -295,6 +311,7 @@ class SpeculativeVerifyGraphRunner:
         return (
             state.logits[:real_tokens],
             None if state.hidden_states is None else state.hidden_states[:real_tokens],
+            None if state.captured_features is None else state.captured_features[:real_tokens],
         )
 
     def clear(self) -> None:
@@ -302,5 +319,6 @@ class SpeculativeVerifyGraphRunner:
             state.graph = None
             state.logits = None
             state.hidden_states = None
+            state.captured_features = None
             state.keepalive.clear()
         self._graphs.clear()

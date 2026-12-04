@@ -258,5 +258,135 @@ class SpeculativeConfigValidationTest(unittest.TestCase):
             )
 
 
+class ConfidenceSchedulerTest(unittest.TestCase):
+    def test_survival_pruning_truncates_low_confidence_tail_and_selects_valid_bucket(self):
+        from sparseengine.engine.speculative.confidence_scheduler import (
+            ConfidenceScheduler,
+            build_verify_width_buckets,
+        )
+        from sparseengine.engine.speculative.protocol import SpeculativeProposal
+
+        buckets = build_verify_width_buckets(16)
+        self.assertIn(16, buckets)
+        self.assertEqual(buckets, tuple(sorted(set(buckets))))
+
+        sched = ConfidenceScheduler(
+            available_widths=buckets,
+            enabled=True,
+            min_survival_threshold=0.25,
+        )
+        # Seq 0: high confidence for 3 tokens (0.9^3=0.729 >= 0.25), then cliff (0.1 -> 0.0729 < 0.25)
+        # Seq 1: very low confidence immediately (0.05 < 0.25)
+        proposal = SpeculativeProposal(
+            draft_tokens=[list(range(10, 25)), list(range(30, 45))],
+            max_draft_tokens=15,
+            draft_probs=None,
+        )
+        confs = [
+            [0.9, 0.9, 0.9, 0.1] + [0.1] * 11,
+            [0.05] * 15,
+        ]
+        scheduled, decision = sched.schedule(proposal, confs)
+        self.assertEqual(len(scheduled.draft_tokens[0]), 3)
+        self.assertEqual(len(scheduled.draft_tokens[1]), 0)
+        self.assertIn(scheduled.verify_width, buckets)
+        self.assertGreaterEqual(scheduled.verify_width, 4)
+        self.assertLess(scheduled.verify_width, 16)
+        self.assertEqual(decision.selected_width, scheduled.verify_width)
+
+    def test_disabled_scheduler_is_identity(self):
+        from sparseengine.engine.speculative.confidence_scheduler import ConfidenceScheduler
+        from sparseengine.engine.speculative.protocol import SpeculativeProposal
+
+        sched = ConfidenceScheduler(available_widths=(4, 8, 12, 16), enabled=False)
+        proposal = SpeculativeProposal(
+            draft_tokens=[[1, 2, 3, 4, 5]],
+            max_draft_tokens=15,
+            draft_probs=None,
+        )
+        scheduled, _ = sched.schedule(proposal, [[0.01, 0.01, 0.01, 0.01, 0.01]])
+        self.assertEqual(scheduled.draft_tokens, [[1, 2, 3, 4, 5]])
+        self.assertEqual(scheduled.verify_width, 16)
+
+
+class DFlashDraftModelTest(unittest.TestCase):
+    def _tiny_cfg(self) -> dict:
+        return {
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 512,
+            "rope_theta": 1_000_000.0,
+            "dflash_config": {
+                "block_size": 8,
+                "mask_token_id": 99,
+                "target_layer_ids": [1, 3],
+            },
+        }
+
+    def test_draft_block_batch_matches_single_seq_draft_block(self):
+        from sparseengine.engine.speculative.dflash import DFlashDraftModel, _DFlashSeqKV
+
+        torch.manual_seed(7)
+        cfg = self._tiny_cfg()
+        model = DFlashDraftModel(cfg, device=torch.device("cpu"), dtype=torch.float32)
+
+        block_size = 8
+        cached_lens = [7, 13]
+        states = []
+        noise_embs = []
+        noise_poss = []
+        for c_len in cached_lens:
+            raw_feat = torch.randn(c_len, 2 * 64)
+            pos_ctx = torch.arange(c_len, dtype=torch.long)
+            k_list, v_list = model.project_context_features(raw_feat, pos_ctx)
+            st = _DFlashSeqKV(k_layers=[], v_layers=[], token_ids=[], cached_len=0, capacity=0)
+            st.ensure_capacity(
+                c_len + block_size,
+                num_layers=2,
+                num_kv_heads=2,
+                head_dim=16,
+                dtype=torch.float32,
+                device=torch.device("cpu"),
+            )
+            for l in range(2):
+                st.k_layers[l][:c_len].copy_(k_list[l])
+                st.v_layers[l][:c_len].copy_(v_list[l])
+            st.cached_len = c_len
+            states.append(st)
+            noise_embs.append(torch.randn(block_size, 64))
+            noise_poss.append(torch.arange(c_len, c_len + block_size, dtype=torch.long))
+
+        singles = [
+            model.draft_block(
+                noise_embs[i], noise_poss[i], states[i].k_layers, states[i].v_layers, states[i].cached_len
+            )
+            for i in range(2)
+        ]
+        batched = model.draft_block_batch(
+            torch.cat(noise_embs, dim=0),
+            torch.cat(noise_poss, dim=0),
+            states,
+        ).view(2, block_size, 64)
+
+        for i in range(2):
+            self.assertTrue(
+                torch.allclose(batched[i], singles[i], atol=1e-5, rtol=1e-5),
+                f"Batched DFlash mismatch for seq {i}: max_diff={(batched[i] - singles[i]).abs().max().item()}",
+            )
+
+    def test_rope_inv_freq_stays_fp32_under_bf16_model(self):
+        from sparseengine.engine.speculative.dflash import DFlashDraftModel
+
+        model = DFlashDraftModel(
+            self._tiny_cfg(), device=torch.device("cpu"), dtype=torch.bfloat16
+        )
+        self.assertEqual(model.rotary_emb.inv_freq.dtype, torch.float32)
+
+
 if __name__ == "__main__":
     unittest.main()

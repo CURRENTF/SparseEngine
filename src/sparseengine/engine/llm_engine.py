@@ -372,6 +372,12 @@ class LLMEngine:
                 min_n=int(self.config.speculative_ngram_min_n),
                 max_n=int(self.config.speculative_ngram_max_n),
             )
+        elif method in {"dflash", "dflash2"}:
+            proposer = getattr(self.model_runner, "dflash_proposer", None)
+            if proposer is None:
+                raise RuntimeError(
+                    f"Speculative method {method!r} requires model_runner.dflash_proposer."
+                )
         else:
             raise ValueError(
                 f"Speculative proposer for method={method!r} is not yet initialized."
@@ -382,10 +388,11 @@ class LLMEngine:
             cache_manager=self.model_runner.cache_manager,
         )
         logger.info(
-            "Speculative decoding enabled: method={} num_draft_tokens={} max_batch_size={}.",
+            "Speculative decoding enabled: method={} num_draft_tokens={} max_batch_size={} confidence_scheduling={}.",
             method,
             int(self.config.resolved_num_speculative_tokens),
             int(self.config.speculative_max_batch_size),
+            bool(getattr(self.config, "speculative_confidence_scheduling", True)),
         )
 
     def speculative_stats(self) -> dict[str, int | float] | None:
@@ -771,9 +778,25 @@ class LLMEngine:
         )
         log_startup_capacity_decision(decision)
 
+        kv_budget_bytes = int(decision.selected_kv_budget_bytes)
+        dflash_proposer = getattr(self.model_runner, "dflash_proposer", None)
+        if dflash_proposer is not None:
+            dflash_reserve = dflash_proposer.reserved_kv_bytes(
+                max_batch_size=int(self.config.speculative_max_batch_size),
+                max_model_len=int(self.config.max_model_len),
+            )
+            adjusted_budget = max(kv_budget_bytes - dflash_reserve, kv_budget_bytes // 2)
+            logger.info(
+                "Reserving {:.2f} GiB for DFlash context KV (target KV budget {:.2f} -> {:.2f} GiB).",
+                dflash_reserve / (1024**3),
+                kv_budget_bytes / (1024**3),
+                adjusted_budget / (1024**3),
+            )
+            kv_budget_bytes = adjusted_budget
+
         production_records = self.model_runner.call(
             "build_production_cache_runtime",
-            decision.selected_kv_budget_bytes,
+            kv_budget_bytes,
         )
         validate_production_kv_records(production_records)
         self.scheduler = self._create_scheduler()
