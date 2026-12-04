@@ -145,6 +145,27 @@ class ConfidenceScheduler:
             if k >= max_surviving:
                 break
 
+        # Roofline guard: if batch compute cost outweighs expected token gain
+        # (e.g. high temperature + large batch), bypass speculation for this step.
+        if batch_size >= 4 and (best_score / float(batch_size)) < 1.05:
+            pruned = sum(len(d) for d in proposal.draft_tokens)
+            return (
+                SpeculativeProposal(
+                    draft_tokens=[[] for _ in proposal.draft_tokens],
+                    max_draft_tokens=self.available_widths[0] - 1,
+                    draft_probs=(
+                        None
+                        if proposal.draft_probs is None
+                        else [None for _ in proposal.draft_probs]
+                    ),
+                ),
+                ConfidenceScheduleDecision(
+                    selected_width=self.available_widths[0],
+                    expected_tokens_per_seq=1.0,
+                    pruned_draft_tokens=pruned,
+                ),
+            )
+
         k_eff = best_w - 1
         trimmed_drafts: list[list[int]] = []
         pruned = 0

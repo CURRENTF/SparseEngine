@@ -498,6 +498,9 @@ class ModelRunner:
             )
         self.dflash_draft_model = None
         self.dflash_proposer = None
+        self.mtp_proposer = None
+        self._capture_prefill_final_hidden = False
+        self._last_prefill_hidden: torch.Tensor | None = None
         self.verify_width_buckets: tuple[int, ...] = ()
         spec_method = str(getattr(config, "resolved_speculative_method", "") or "")
         if spec_method in {"dflash", "dflash2"}:
@@ -532,6 +535,33 @@ class ModelRunner:
                 draft_model=self.dflash_draft_model,
                 embed_tokens=self.model.model.embed_tokens,
                 lm_head=self.model.lm_head,
+                num_speculative_tokens=max_k,
+                confidence_scheduler=conf_sched,
+                device=self.device,
+            )
+        elif spec_method == "mtp":
+            from sparseengine.engine.speculative.confidence_scheduler import (
+                ConfidenceScheduler,
+            )
+            from sparseengine.engine.speculative.mtp import MTPProposer
+
+            max_k = int(config.resolved_num_speculative_tokens)
+            use_conf = bool(getattr(config, "speculative_confidence_scheduling", True))
+            if use_conf and max_k >= 2:
+                self.verify_width_buckets = tuple(
+                    sorted(set([2, min(4, max_k + 1), max_k + 1]))
+                )
+            else:
+                self.verify_width_buckets = (max_k + 1,)
+            conf_sched = ConfidenceScheduler(
+                available_widths=self.verify_width_buckets,
+                enabled=use_conf,
+                min_survival_threshold=float(
+                    getattr(config, "speculative_confidence_threshold", 0.0)
+                ),
+            )
+            self.mtp_proposer = MTPProposer(
+                model=self.model,
                 num_speculative_tokens=max_k,
                 confidence_scheduler=conf_sched,
                 device=self.device,
@@ -886,6 +916,8 @@ class ModelRunner:
             self.platform.synchronize()
         if getattr(self, "dflash_proposer", None) is not None:
             self.dflash_proposer.clear()
+        if getattr(self, "mtp_proposer", None) is not None:
+            self.mtp_proposer.clear()
         close_runtime_operators = getattr(self.model, "close_runtime_operators", None)
         if callable(close_runtime_operators):
             close_runtime_operators()
@@ -1948,6 +1980,9 @@ class ModelRunner:
             verify_speculative_batch,
         )
 
+        need_hidden = bool(return_hidden_states) or (
+            getattr(self, "mtp_proposer", None) is not None
+        )
         with profiler.record("model_run_speculative_verify"):
             committed = False
             try:
@@ -1955,7 +1990,7 @@ class ModelRunner:
                     seqs,
                     proposal,
                     use_cuda_graph=bool(self.config.decode_graph),
-                    return_hidden_states=return_hidden_states,
+                    return_hidden_states=need_hidden,
                 )
                 outcomes = None
                 if self.parallel_context.attn_tp_rank == 0:
@@ -1996,6 +2031,17 @@ class ModelRunner:
                     self.dflash_proposer.ingest_verify_features(
                         seqs,
                         verify_features,
+                        proposal.verify_width,
+                        retained_counts,
+                        accepted_inputs,
+                    )
+                if (
+                    getattr(self, "mtp_proposer", None) is not None
+                    and verify_hidden is not None
+                ):
+                    self.mtp_proposer.ingest_verify_hidden(
+                        seqs,
+                        verify_hidden,
                         proposal.verify_width,
                         retained_counts,
                         accepted_inputs,
@@ -2068,6 +2114,8 @@ class ModelRunner:
                 )
             else:
                 hidden_states = self.model(input_ids, positions)
+            if is_prefill and getattr(self, "_capture_prefill_final_hidden", False):
+                self._last_prefill_hidden = hidden_states
             logits = self.model.compute_logits(hidden_states)
         self._record_debug_logits(logits)
         return logits
@@ -2217,9 +2265,16 @@ class ModelRunner:
                 getattr(self, "dflash_proposer", None) is not None
                 and getattr(self, "cache_runtime_phase", "production") == "production"
             )
+            mtp_capture = (
+                is_prefill
+                and getattr(self, "mtp_proposer", None) is not None
+                and getattr(self, "cache_runtime_phase", "production") == "production"
+            )
             if dflash_capture:
                 ctx.capture_hidden_layer_ids = self.dflash_proposer.target_layer_ids
                 ctx.captured_hidden_states = []
+            self._capture_prefill_final_hidden = mtp_capture
+            self._last_prefill_hidden = None
             
             # 2. 准备稀疏化状态
             with profiler.record("model_sparse_prepare"):
@@ -2228,10 +2283,19 @@ class ModelRunner:
             
             # 3. 前向计算
             logits = self.run_model(input_ids, positions, is_prefill)
+            self._capture_prefill_final_hidden = False
             if dflash_capture and ctx.captured_hidden_states:
                 self.dflash_proposer.ingest_prefill_features(
                     seqs,
                     ctx.captured_hidden_states,
+                    ctx.cu_seqlens_q,
+                )
+            if mtp_capture and self._last_prefill_hidden is not None:
+                prefill_h = self._last_prefill_hidden
+                self._last_prefill_hidden = None
+                self.mtp_proposer.ingest_prefill_hidden(
+                    seqs,
+                    prefill_h,
                     ctx.cu_seqlens_q,
                 )
             

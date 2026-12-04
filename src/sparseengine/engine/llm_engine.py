@@ -378,6 +378,12 @@ class LLMEngine:
                 raise RuntimeError(
                     f"Speculative method {method!r} requires model_runner.dflash_proposer."
                 )
+        elif method == "mtp":
+            proposer = getattr(self.model_runner, "mtp_proposer", None)
+            if proposer is None:
+                raise RuntimeError(
+                    "Speculative method 'mtp' requires model_runner.mtp_proposer."
+                )
         else:
             raise ValueError(
                 f"Speculative proposer for method={method!r} is not yet initialized."
@@ -1890,8 +1896,8 @@ class LLMEngine:
             # Rank 0 会驱动所有 Rank 进程同步运行本地的 ModelRunner.run
             spec_controller = (
                 None
-                if is_prefill or self._startup_warmup_active
-                else self._speculative_controller
+                if is_prefill or getattr(self, "_startup_warmup_active", False)
+                else getattr(self, "_speculative_controller", None)
             )
             spec_proposal = (
                 spec_controller.propose_for_batch(seqs)

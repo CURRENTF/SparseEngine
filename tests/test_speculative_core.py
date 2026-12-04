@@ -513,5 +513,103 @@ class DFlashDraftModelTest(unittest.TestCase):
             normalize_speculative(bad_cfg)
 
 
+class MTPProposerTest(unittest.TestCase):
+    def test_prefix_cache_lookup_respects_shifted_alignment_and_lru(self):
+        from sparseengine.engine.speculative.mtp import _MTPPrefixCache, _MTPSeqState
+
+        cache = _MTPPrefixCache(max_entries=2, max_total_tokens=200)
+        prompt = list(range(100, 180))  # 80 tokens
+        # MTP slots store shifted tokens prompt[1:80] (79 slots).
+        buf = torch.arange(79 * 4, dtype=torch.float32).view(79, 4)
+        st = _MTPSeqState(
+            latent_buf=buf,
+            last_hidden=None,
+            token_ids=prompt[1:],
+            cached_len=79,
+            capacity=79,
+        )
+        cache.insert(st)
+
+        # Prefix hit of 64 target tokens -> matches 63 MTP slots.
+        restored = cache.lookup_prefix(prompt + [999, 998], hit_len=64, extra_room=16)
+        self.assertIsNotNone(restored)
+        assert restored is not None
+        self.assertEqual(restored.cached_len, 63)
+        self.assertEqual(restored.token_ids, prompt[1:64])
+        self.assertTrue(torch.equal(restored.latent_buf[:63], buf[:63]))
+
+        # Non-matching prefix returns None.
+        self.assertIsNone(cache.lookup_prefix([0] * 64, hit_len=64, extra_room=16))
+
+    def test_dspark_early_stop_halts_unrolling_on_low_confidence(self):
+        from sparseengine.engine.speculative.confidence_scheduler import ConfidenceScheduler
+        from sparseengine.engine.speculative.mtp import MTPProposer, _MTPSeqState
+
+        class _TinySharedHead(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.norm = torch.nn.Identity()
+
+        class _TinyMTPLayer(torch.nn.Module):
+            latent_dim = 8
+
+            def __init__(self):
+                super().__init__()
+                self.shared_head = _TinySharedHead()
+                self.calls = 0
+
+            def forward_absorbed(
+                self, *, token_embeds, prev_hidden, positions, rotary_emb, latent_bufs, seq_q_lens, seq_write_starts
+            ):
+                self.calls += 1
+                # Write deterministic latent rows and return uniform-ish hidden (low confidence).
+                for buf, q_len, w_start in zip(latent_bufs, seq_q_lens, seq_write_starts):
+                    buf[w_start : w_start + q_len].zero_()
+                return torch.zeros_like(prev_hidden)
+
+        class _TinyModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.mtp_layer = _TinyMTPLayer()
+                self.model = SimpleNamespace(
+                    embed_tokens=torch.nn.Embedding(32, 8),
+                    rotary_emb=None,
+                )
+                # Zero weights -> uniform logits -> top-1 prob = 1/8 = 0.125 across top-8.
+                self.lm_head = torch.nn.Linear(8, 32, bias=False)
+                torch.nn.init.zeros_(self.lm_head.weight)
+
+        model = _TinyModel()
+        sched = ConfidenceScheduler(available_widths=(2, 4, 5), enabled=True)
+        proposer = MTPProposer(
+            model=model,
+            num_speculative_tokens=4,
+            confidence_scheduler=sched,
+            device=torch.device("cpu"),
+            early_stop_survival_threshold=0.5,  # 0.125 < 0.5 -> stop after step 1!
+        )
+        seq = SimpleNamespace(
+            seq_id=7,
+            max_tokens=32,
+            num_completion_tokens=1,
+            is_recompute_decode=False,
+            decode_input_token=5,
+            decode_input_position=10,
+        )
+        proposer._seq_states[7] = _MTPSeqState(
+            latent_buf=torch.zeros((32, 8)),
+            last_hidden=torch.zeros(8),
+            token_ids=[1] * 9,
+            cached_len=9,
+            capacity=32,
+        )
+        proposal = proposer.propose([seq])
+        self.assertIsNotNone(proposal)
+        # Must stop after 1 unroll call instead of wasting 4 unroll calls!
+        self.assertEqual(model.mtp_layer.calls, 1)
+        assert proposal is not None
+        self.assertEqual(len(proposal.draft_tokens[0]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
