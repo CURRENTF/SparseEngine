@@ -616,7 +616,7 @@ class LLMEngine:
     ) -> int:
         if not self.config.decode_graph:
             return prompt_offset
-        startup_plan = build_decode_cuda_graph_startup_plan(self.config)
+        startup_plan = sorted(build_decode_cuda_graph_startup_plan(self.config), reverse=True)
         sequential_plan = set()
         if respect_runtime_capacity:
             plan_records = self.model_runner.call(
@@ -653,6 +653,7 @@ class LLMEngine:
         logger.debug("Startup CUDA Graph capture plan: {}.", startup_plan)
         capture_params = SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True)
         skipped_plan = []
+        verify_batches = set()
         for entry in startup_plan:
             batch_size, _ = entry
             prompt_len = 1
@@ -677,11 +678,11 @@ class LLMEngine:
                 continue
             try:
                 self.model_runner.call("capture_decode_cuda_graph_warmup", parked)
-                if (
-                    getattr(self.config, "resolved_speculative_method", "")
-                    and batch_size <= int(self.config.speculative_max_batch_size)
-                ):
-                    self.model_runner.call("capture_speculative_verify_warmup", parked)
+                if getattr(self.config, "resolved_speculative_method", ""):
+                    verify_batch = min(batch_size, int(self.config.speculative_max_batch_size))
+                    if verify_batch not in verify_batches:
+                        self.model_runner.call("capture_speculative_verify_warmup", parked[:verify_batch])
+                        verify_batches.add(verify_batch)
                 if graph_capture_diagnostics_enabled():
                     logger.info("Startup CUDA Graph batch capture complete: batch={}.", batch_size)
             finally:
@@ -790,7 +791,9 @@ class LLMEngine:
         draft_store = getattr(self.model_runner, "draft_kv_store", None)
         if draft_store is not None:
             fixed_bytes = draft_store.exact_reserved_bytes()
-            graph_headroom = 512 * 1024**2 if self.config.decode_graph else 0
+            # The main verify graph workspace is included in graph_records.
+            # Keep a small margin for uncaptured secondary graph metadata.
+            graph_headroom = 64 * 1024**2 if self.config.decode_graph else 0
             kv_budget_bytes -= fixed_bytes + graph_headroom
             if kv_budget_bytes <= 0:
                 raise ValueError("Insufficient target KV budget after reserving draft storage and graph headroom.")

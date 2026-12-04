@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 import os
 from time import perf_counter
@@ -63,6 +64,7 @@ class DecodeCudaGraphRunner:
         method: str,
         capture_sizes: list[int],
         graph_pool=None,
+        capture_stream=None,
         collective_runtime=None,
     ):
         self.runtime_state = runtime_state
@@ -80,6 +82,7 @@ class DecodeCudaGraphRunner:
         self.last_real_batch_size: int | None = None
         self.dp_batch_capacity: int | None = None
         self.graph_pool = graph_pool
+        self.capture_stream = capture_stream
         self.collective_runtime = collective_runtime
         self.capture_count = 0
         self.replay_count = 0
@@ -378,14 +381,19 @@ class DecodeCudaGraphRunner:
         with profiler.record("decode_graph_warmup"):
             self.sparse_controller.prepare_forward(seqs, is_prefill=False)
             mark("eager_forward_begin")
-            participant = graph_state.runtime_state
-            if participant is not None:
-                participant.prepare_in_graph()
-            logits = self.run_model(input_ids, positions, is_prefill=False)
-            if state.key.capture_sampling:
-                if logits is None:
-                    raise RuntimeError("decode_graph capture_sampling requires rank-0 logits.")
-                _ = logits.argmax(dim=-1)
+            stream_context = nullcontext()
+            if self.capture_stream is not None:
+                self.capture_stream.wait_stream(torch.cuda.current_stream(input_ids.device))
+                stream_context = torch.cuda.stream(self.capture_stream)
+            with stream_context:
+                participant = graph_state.runtime_state
+                if participant is not None:
+                    participant.prepare_in_graph()
+                logits = self.run_model(input_ids, positions, is_prefill=False)
+                if state.key.capture_sampling:
+                    if logits is None:
+                        raise RuntimeError("decode_graph capture_sampling requires rank-0 logits.")
+                    _ = logits.argmax(dim=-1)
         mark("eager_forward_done")
         self.platform.synchronize()
         mark("eager_synchronize_done")
@@ -404,7 +412,9 @@ class DecodeCudaGraphRunner:
             graph = torch.cuda.CUDAGraph()
             try:
                 mark("graph_forward_begin")
-                with torch.cuda.graph(graph, pool=self.graph_pool):
+                if self.capture_stream is not None:
+                    self.capture_stream.wait_stream(torch.cuda.current_stream(input_ids.device))
+                with torch.cuda.graph(graph, pool=self.graph_pool, stream=self.capture_stream):
                     participant = graph_state.runtime_state
                     if participant is not None:
                         participant.prepare_in_graph()

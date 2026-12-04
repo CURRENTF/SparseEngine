@@ -101,6 +101,7 @@ class SpeculativeVerifyGraphRunner:
         context_capacity: int,
         capture_hidden_layer_ids: tuple[int, ...] | None = None,
         graph_pool=None,
+        capture_stream=None,
     ) -> None:
         self.runtime_state = runtime_state
         self.cache_manager = runtime_state.cache_manager
@@ -120,6 +121,7 @@ class SpeculativeVerifyGraphRunner:
         )
         self._initial_graph_pool = graph_pool
         self.graph_pool = graph_pool
+        self.capture_stream = capture_stream
         self.platform = platforms.current_platform
         self._graphs: dict[VerifyGraphKey, VerifyGraphState] = {}
         self.capture_count = 0
@@ -278,7 +280,9 @@ class SpeculativeVerifyGraphRunner:
         if state.graph is None:
             # One eager warmup pass on the capture stream primes FA3 / Triton metadata
             # and avoids lazy allocator side-effects inside CUDA Graph capture.
-            stream = torch.cuda.Stream(device=device)
+            stream = self.capture_stream
+            if stream is None:
+                stream = torch.cuda.Stream(device=device)
             current = torch.cuda.current_stream(device=device)
             stream.wait_stream(current)
             with torch.cuda.stream(stream):

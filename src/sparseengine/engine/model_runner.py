@@ -708,11 +708,11 @@ class ModelRunner:
             runtime_config.decode_graph_capture_sizes,
             int(runtime_config.max_decoding_seqs),
         )
-        # Decode graph keys are captured lazily and replayed in workload order,
-        # which is not necessarily their capture order.  Do not force those
-        # independent graphs into one shared allocator pool: PyTorch only
-        # permits pool sharing when replay follows capture order.
         self.cuda_graph_pool = None
+        self.cuda_graph_capture_stream = None
+        if self.device.type == "cuda" and self.platform.supports_graph_capture():
+            self.cuda_graph_pool = torch.cuda.graph_pool_handle()
+            self.cuda_graph_capture_stream = torch.cuda.Stream(device=self.device)
         self.decode_graph_runner = DecodeCudaGraphRunner(
             runtime_state=self.runtime_state,
             cache_manager=self.cache_manager,
@@ -722,6 +722,7 @@ class ModelRunner:
             method=runtime_config.sparse_method,
             capture_sizes=decode_static_capture_sizes,
             graph_pool=self.cuda_graph_pool,
+            capture_stream=self.cuda_graph_capture_stream,
             collective_runtime=self.collective_runtime,
         )
         self.verify_graph_runner = None
@@ -761,6 +762,7 @@ class ModelRunner:
                 context_capacity=int(runtime_config.max_model_len),
                 capture_hidden_layer_ids=capture_layers,
                 graph_pool=self.cuda_graph_pool,
+                capture_stream=self.cuda_graph_capture_stream,
             )
         release_unused_device_memory(self.platform)
         after_runtime = DeviceMemorySnapshot.capture(self.platform, self.device)
@@ -842,6 +844,8 @@ class ModelRunner:
             model.sparse_controller = None
         self.decode_graph_runner = None
         self.verify_graph_runner = None
+        self.cuda_graph_pool = None
+        self.cuda_graph_capture_stream = None
         self.sparse_controller = None
         self.runtime_state = None
         self.prefix_cache_coordinator = None
@@ -1972,7 +1976,7 @@ class ModelRunner:
         widths = self.verify_width_buckets or (
             int(self.config.resolved_num_speculative_tokens) + 1,
         )
-        for width in widths:
+        for width in sorted(widths, reverse=True):
             k = int(width) - 1
             dummy_proposal = SpeculativeProposal(
                 draft_tokens=[[0] * k for _ in seqs],
