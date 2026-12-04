@@ -225,6 +225,8 @@ class StandardDecoderLayer(nn.Module):
 class StandardModel(nn.Module):
     debug_add_residual = False
 
+    supports_draft_feature_capture = True
+
     def __init__(self, config: Any, layer_cls: type[nn.Module]) -> None:
         super().__init__()
         self.config = config

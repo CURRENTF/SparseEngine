@@ -509,36 +509,10 @@ class DFlashDraftModelTest(unittest.TestCase):
 
 
 class MTPProposerTest(unittest.TestCase):
-    def test_prefix_cache_lookup_respects_shifted_alignment_and_lru(self):
-        from sparseengine.engine.speculative.mtp import _MTPPrefixCache, _MTPSeqState
-
-        cache = _MTPPrefixCache(max_entries=2, max_total_tokens=200)
-        prompt = list(range(100, 180))  # 80 tokens
-        # MTP slots store shifted tokens prompt[1:80] (79 slots).
-        buf = torch.arange(79 * 4, dtype=torch.float32).view(79, 4)
-        st = _MTPSeqState(
-            latent_buf=buf,
-            last_hidden=None,
-            token_ids=prompt[1:],
-            cached_len=79,
-            capacity=79,
-        )
-        cache.insert(st)
-
-        # Prefix hit of 64 target tokens -> matches 63 MTP slots.
-        restored = cache.lookup_prefix(prompt + [999, 998], hit_len=64, extra_room=16)
-        self.assertIsNotNone(restored)
-        assert restored is not None
-        self.assertEqual(restored.cached_len, 63)
-        self.assertEqual(restored.token_ids, prompt[1:64])
-        self.assertTrue(torch.equal(restored.latent_buf[:63], buf[:63]))
-
-        # Non-matching prefix returns None.
-        self.assertIsNone(cache.lookup_prefix([0] * 64, hit_len=64, extra_room=16))
-
     def test_dspark_early_stop_halts_unrolling_on_low_confidence(self):
         from sparseengine.engine.speculative.confidence_scheduler import ConfidenceScheduler
-        from sparseengine.engine.speculative.mtp import MTPProposer, _MTPSeqState
+        from sparseengine.engine.speculative.mtp import MTPProposer
+        from sparseengine.engine.cache_manager.draft_kv import DraftKVSpec, RingDraftKVStore
 
         class _TinySharedHead(torch.nn.Module):
             def __init__(self):
@@ -553,14 +527,16 @@ class MTPProposerTest(unittest.TestCase):
                 self.shared_head = _TinySharedHead()
                 self.calls = 0
 
-            def forward_absorbed(
-                self, *, token_embeds, prev_hidden, positions, rotary_emb, latent_bufs, seq_q_lens, seq_write_starts
-            ):
+                self.self_attn = SimpleNamespace(
+                    kv_lora_rank=8, mla_attention=SimpleNamespace(spec=SimpleNamespace(softmax_scale=1.0))
+                )
+
+            def forward_pre_attn(self, embeds, prev, positions, rotary):
                 self.calls += 1
-                # Write deterministic latent rows and return uniform-ish hidden (low confidence).
-                for buf, q_len, w_start in zip(latent_bufs, seq_q_lens, seq_write_starts):
-                    buf[w_start : w_start + q_len].zero_()
-                return torch.zeros_like(prev_hidden)
+                return prev, embeds.unsqueeze(1), embeds
+
+            def forward_post_attn(self, output, residual):
+                return output.squeeze(1) + residual
 
         class _TinyModel(torch.nn.Module):
             def __init__(self):
@@ -576,8 +552,12 @@ class MTPProposerTest(unittest.TestCase):
 
         model = _TinyModel()
         sched = ConfidenceScheduler(available_widths=(2, 4, 5), enabled=True)
+        spec = DraftKVSpec(1, 1, 0, torch.float32, is_mla=True, mla_dim=8, carry_hidden_size=8)
+        store = RingDraftKVStore(spec, 1, 16)
+        store.bind_to_cache_manager(SimpleNamespace(device=torch.device("cpu")))
         proposer = MTPProposer(
             model=model,
+            store=store,
             num_speculative_tokens=4,
             confidence_scheduler=sched,
             device=torch.device("cpu"),
@@ -591,13 +571,8 @@ class MTPProposerTest(unittest.TestCase):
             decode_input_token=5,
             decode_input_position=10,
         )
-        proposer._seq_states[7] = _MTPSeqState(
-            latent_buf=torch.zeros((32, 8)),
-            last_hidden=torch.zeros(8),
-            token_ids=[1] * 9,
-            cached_len=9,
-            capacity=32,
-        )
+        store.write_span(7, 0, torch.arange(10), [torch.zeros(10, 8)], None, None, missing_first=True)
+        store.set_previous_hidden(7, 10, torch.zeros(8))
         proposal = proposer.propose([seq])
         self.assertIsNotNone(proposal)
         # Must stop after 1 unroll call instead of wasting 4 unroll calls!
@@ -664,3 +639,32 @@ def test_dspark_yarn_long_positions_match_frequency_endpoints():
     scale = 1 + 0.1 * math.log(factor)
     torch.testing.assert_close(cos[0, [0, dim // 2 - 1]], angles.cos() * scale)
     torch.testing.assert_close(sin[0, [0, dim // 2 - 1]], angles.sin() * scale)
+
+
+def test_failed_draft_write_prevents_prefix_publication():
+    import pytest
+    from sparseengine.engine.runtime_state import RuntimeState
+
+    calls = []
+    slots = [torch.tensor([7])]
+    cache = SimpleNamespace(
+        commit_verify_step=lambda *args: slots,
+        rollback_verify_step=lambda: calls.append("reclaim"),
+        on_forward_end=lambda *args: calls.append("publish target prefix"),
+    )
+    prefix = SimpleNamespace(
+        record_verify_tokens=lambda *args: calls.append("stage mixed prefix"),
+        commit_pending_blocks=lambda *args: calls.append("publish mixed prefix"),
+        finish_step=lambda: None,
+    )
+    state = RuntimeState(SimpleNamespace(), cache, prefix_cache_coordinator=prefix)
+    state._verify_batch = ([2], 3)
+
+    def fail(committed_slots):
+        assert committed_slots is slots
+        raise RuntimeError("draft write failed")
+
+    with pytest.raises(RuntimeError, match="draft write failed"):
+        state.commit_verify_step([SimpleNamespace(seq_id=2)], [1], [[13]], write_draft=fail)
+    state.rollback_verify_step()
+    assert calls == ["reclaim"]

@@ -276,7 +276,7 @@ class RuntimeState:
     def prepare_verify_graph_in(self, **inputs):
         self.cache_manager.prepare_verify_graph_in(**inputs)
 
-    def commit_verify_step(self, seqs, retained_counts, accepted_input_tokens):
+    def commit_verify_step(self, seqs, retained_counts, accepted_input_tokens, *, write_draft=None):
         if self._verify_batch is None:
             raise RuntimeError("No pending verify transaction.")
         ids, width = self._verify_batch
@@ -286,6 +286,10 @@ class RuntimeState:
             if not 1 <= count <= width or len(tokens) != count:
                 raise ValueError("Accepted inputs must match the retained verify span.")
         slots = self.cache_manager.commit_verify_step(seqs, retained_counts, accepted_input_tokens)
+        # Request cleanup discards pending blocks on failure. Publish only once
+        # both the target and its slot-aligned draft payload are usable.
+        if write_draft is not None:
+            write_draft(slots)
         if self.recurrent_state_manager is not None:
             self.recurrent_state_manager.commit_verify(seqs, retained_counts)
         if self.prefix_cache_coordinator is not None:

@@ -961,6 +961,8 @@ class Qwen35DecoderLayer(nn.Module):
 
 
 class Qwen35Model(nn.Module):
+    supports_draft_feature_capture = True
+
     def __init__(self, config, layer_cls=Qwen35DecoderLayer) -> None:
         super().__init__()
         self.config = config

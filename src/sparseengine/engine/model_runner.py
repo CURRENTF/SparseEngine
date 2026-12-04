@@ -506,8 +506,8 @@ class ModelRunner:
         self.dflash_proposer = None
         self.mtp_proposer = None
         self._startup_warmup_active = False
-        self._capture_prefill_final_hidden = False
-        self._last_prefill_hidden: torch.Tensor | None = None
+        self._capture_final_hidden = False
+        self._last_final_hidden: torch.Tensor | None = None
         self.verify_width_buckets: tuple[int, ...] = ()
         spec_method = str(getattr(config, "resolved_speculative_method", "") or "")
         if spec_method in {"dflash", "dflash2", "dspark"}:
@@ -525,6 +525,12 @@ class ModelRunner:
                 device=self.device,
                 dtype=config.hf_config.dtype,
             )
+            backbone = self.model.model
+            layer_ids = self.dflash_draft_model.target_layer_ids
+            if (not getattr(backbone, "supports_draft_feature_capture", False)
+                    or not layer_ids or tuple(sorted(set(layer_ids))) != layer_ids
+                    or layer_ids[0] < 0 or layer_ids[-1] >= len(backbone.layers)):
+                raise ValueError(f"Target backbone cannot supply requested draft feature layers {layer_ids}.")
             max_k = int(config.resolved_num_speculative_tokens)
             self.verify_width_buckets = (
                 build_verify_width_buckets(max_k)
@@ -572,8 +578,18 @@ class ModelRunner:
                     getattr(config, "speculative_confidence_threshold", 0.0)
                 ),
             )
+            from sparseengine.engine.cache_manager.draft_kv import DraftKVSpec, create_draft_kv_store
+
+            spec = DraftKVSpec(
+                num_layers=1, num_kv_heads=1, head_dim=0, dtype=config.hf_config.dtype,
+                is_mla=True, mla_dim=self.model.mtp_layer.latent_dim, block_size=max_k + 1,
+                carry_hidden_size=config.hf_config.hidden_size,
+            )
+            self.draft_kv_store = create_draft_kv_store(config, spec)
+            config.draft_kv_bytes_per_shared_slot = self.draft_kv_store.extra_bytes_per_target_slot()
             self.mtp_proposer = MTPProposer(
                 model=self.model,
+                store=self.draft_kv_store,
                 num_speculative_tokens=max_k,
                 confidence_scheduler=conf_sched,
                 device=self.device,
@@ -2045,35 +2061,38 @@ class ModelRunner:
                         group=self.parallel_context.attn_tp.process_group,
                     )
                 retained_counts, accepted_inputs = commit_payload
-                committed_slots = self.runtime_state.commit_verify_step(
-                    seqs,
-                    retained_counts,
-                    accepted_inputs,
+
+                def write_accepted_draft(committed_slots):
+                    if (
+                        getattr(self, "dflash_proposer", None) is not None
+                        and verify_features is not None
+                    ):
+                        self.dflash_proposer.ingest_verify_features(
+                            seqs,
+                            verify_features,
+                            proposal.verify_width,
+                            retained_counts,
+                            committed_slots,
+                        )
+                    if (
+                        getattr(self, "mtp_proposer", None) is not None
+                        and verify_hidden is not None
+                    ):
+                        self.mtp_proposer.ingest_verify_hidden(
+                            seqs,
+                            verify_hidden,
+                            proposal.verify_width,
+                            retained_counts,
+                            accepted_inputs,
+                            committed_slots,
+                        )
+
+                self.runtime_state.commit_verify_step(
+                    seqs, retained_counts, accepted_inputs,
+                    write_draft=write_accepted_draft,
                 )
                 committed = True
                 self.sparse_controller.post_forward(seqs, False)
-                if (
-                    getattr(self, "dflash_proposer", None) is not None
-                    and verify_features is not None
-                ):
-                    self.dflash_proposer.ingest_verify_features(
-                        seqs,
-                        verify_features,
-                        proposal.verify_width,
-                        retained_counts,
-                        committed_slots,
-                    )
-                if (
-                    getattr(self, "mtp_proposer", None) is not None
-                    and verify_hidden is not None
-                ):
-                    self.mtp_proposer.ingest_verify_hidden(
-                        seqs,
-                        verify_hidden,
-                        proposal.verify_width,
-                        retained_counts,
-                        accepted_inputs,
-                    )
                 if return_hidden_states and verify_hidden is not None:
                     self._last_verify_hidden_states = (verify_hidden, retained_counts)
                 return outcomes if self.parallel_context.attn_tp_rank == 0 else None
@@ -2142,8 +2161,8 @@ class ModelRunner:
                 )
             else:
                 hidden_states = self.model(input_ids, positions)
-            if is_prefill and getattr(self, "_capture_prefill_final_hidden", False):
-                self._last_prefill_hidden = hidden_states
+            if getattr(self, "_capture_final_hidden", False):
+                self._last_final_hidden = hidden_states
             logits = self.model.compute_logits(hidden_states)
         self._record_debug_logits(logits)
         return logits
@@ -2259,7 +2278,8 @@ class ModelRunner:
                 and not getattr(self, "_startup_warmup_active", False)
             )
             dflash_capture = getattr(self, "dflash_proposer", None) is not None and in_production
-            if not is_prefill and not dflash_capture:
+            mtp_capture = getattr(self, "mtp_proposer", None) is not None and in_production
+            if not is_prefill and not (dflash_capture or mtp_capture):
                 try:
                     if self.config.decode_graph and not dp_eager:
                         logits, graph_token_ids = self.decode_graph_runner.run(
@@ -2298,16 +2318,11 @@ class ModelRunner:
                 self.recurrent_state_manager.prepare_decode_static(
                     seqs, token_batch=len(seqs), device=self.device
                 )
-            mtp_capture = (
-                is_prefill
-                and getattr(self, "mtp_proposer", None) is not None
-                and in_production
-            )
             if dflash_capture:
                 ctx.capture_hidden_layer_ids = self.dflash_proposer.target_layer_ids
                 ctx.captured_hidden_states = []
-            self._capture_prefill_final_hidden = mtp_capture
-            self._last_prefill_hidden = None
+            self._capture_final_hidden = mtp_capture
+            self._last_final_hidden = None
             
             # 2. 准备稀疏化状态
             with profiler.record("model_sparse_prepare"):
@@ -2316,24 +2331,25 @@ class ModelRunner:
             
             # 3. 前向计算
             logits = self.run_model(input_ids, positions, is_prefill)
-            self._capture_prefill_final_hidden = False
-            if dflash_capture and ctx.captured_hidden_states:
-                shared = self.draft_kv_store.extra_bytes_per_target_slot() > 0
-                self.dflash_proposer.ingest_features(
-                    seqs, ctx.captured_hidden_states,
-                    ctx.cu_seqlens_q.tolist() if is_prefill else list(range(len(seqs) + 1)),
-                    [seq.num_prefilled_tokens if is_prefill else seq.decode_input_position for seq in seqs],
-                    self.cache_manager.layer_batch_state.slot_mapping if shared else None,
-                )
-            if mtp_capture and self._last_prefill_hidden is not None:
-                prefill_h = self._last_prefill_hidden
-                self._last_prefill_hidden = None
-                self.mtp_proposer.ingest_prefill_hidden(
-                    seqs,
-                    prefill_h,
-                    ctx.cu_seqlens_q,
-                )
-            
+            self._capture_final_hidden = False
+            if dflash_capture or mtp_capture:
+                offsets = ctx.cu_seqlens_q.tolist() if is_prefill else list(range(len(seqs) + 1))
+                starts = [s.num_prefilled_tokens if is_prefill else s.decode_input_position for s in seqs]
+                slots = (self.cache_manager.layer_batch_state.slot_mapping
+                         if self.draft_kv_store.extra_bytes_per_target_slot() else None)
+                if dflash_capture:
+                    self.dflash_proposer.ingest_features(
+                        seqs, ctx.captured_hidden_states, offsets, starts, slots
+                    )
+                else:
+                    for seq, start, lo, hi in zip(seqs, starts, offsets, offsets[1:]):
+                        tokens = seq.token_ids[start:start + hi - lo] if is_prefill else [seq.decode_input_token]
+                        self.mtp_proposer.ingest(
+                            seq, start, tokens, self._last_final_hidden[lo:hi],
+                            slots[lo:hi] if slots is not None else None,
+                        )
+                    self._last_final_hidden = None
+
             # 4. Token 采样 (仅 Rank 0)
             with profiler.record("model_sampler"):
                 if self.parallel_context.attn_tp_rank == 0:

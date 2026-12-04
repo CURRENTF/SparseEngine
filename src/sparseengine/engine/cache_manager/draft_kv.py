@@ -18,6 +18,7 @@ class DraftKVSpec:
     mla_dim: int = 0
     block_size: int = 16
     sliding_window: int | None = None
+    carry_hidden_size: int = 0
 
     @property
     def bytes_per_slot(self) -> int:
@@ -45,7 +46,7 @@ class DraftKVStore:
     def bind_to_cache_manager(self, cache_manager):
         self.manager = cache_manager
         self.device = cache_manager.device
-        slots = self.exact_reserved_bytes() // self.spec.bytes_per_slot
+        slots = self.fixed_slots
         if self.extra_bytes_per_target_slot():
             slots += cache_manager.config.num_kvcache_slots
         dims = (self.spec.mla_dim,) if self.spec.is_mla else (self.spec.num_kv_heads, self.spec.head_dim)
@@ -53,17 +54,60 @@ class DraftKVStore:
             (self.spec.num_layers, slots, *dims), dtype=self.spec.dtype, device=self.device
         )
         self.v_cache = None if self.spec.is_mla else torch.empty_like(self.k_cache)
+        if self.spec.carry_hidden_size:
+            # A prefix hit can omit the predecessor hidden for the first newly computed token.
+            self.valid = torch.zeros(slots, dtype=torch.bool, device=self.device)
+            self.carry_hidden = self.k_cache.new_empty((self.max_batch_size, self.spec.carry_hidden_size))
+            self._reset_carry()
+
+    @property
+    def slot_bytes(self):
+        return self.spec.bytes_per_slot + int(bool(self.spec.carry_hidden_size))
+
+    def exact_reserved_bytes(self):
+        carry_bytes = self.max_batch_size * self.spec.carry_hidden_size * self.spec.dtype.itemsize
+        return self.fixed_slots * self.slot_bytes + carry_bytes
+
+    def _reset_carry(self):
+        self.carry_rows = {}
+        self.carry_free = list(reversed(range(self.max_batch_size)))
+
+    def previous_hidden(self, seq_id, position):
+        entry = self.carry_rows.get(seq_id)
+        return self.carry_hidden[entry[0]] if entry is not None and entry[1] == position else None
+
+    def set_previous_hidden(self, seq_id, position, hidden):
+        entry = self.carry_rows.get(seq_id)
+        if entry is None and not self.carry_free:
+            return
+        row = entry[0] if entry is not None else self.carry_free.pop()
+        self.carry_hidden[row].copy_(hidden)
+        self.carry_rows[seq_id] = (row, position)
+
+    def free_seq(self, seq_id):
+        if self.spec.carry_hidden_size:
+            entry = self.carry_rows.pop(seq_id, None)
+            if entry is not None:
+                self.carry_free.append(entry[0])
+
+    def reset_after_warmup(self):
+        if self.spec.carry_hidden_size:
+            self._reset_carry()
 
     def extra_bytes_per_target_slot(self):
         return 0
 
-    def write_span(self, seq_id, start, positions, k_layers, v_layers, target_slots):
+    def write_span(self, seq_id, start, positions, k_layers, v_layers, target_slots, *, missing_first=False):
         """Publish one contiguous logical span. Only accepted inputs enter this path."""
         slots = self._write_slots(seq_id, start, positions, target_slots)
         if slots is None:
             return
         size = slots.numel()
         if size:
+            if self.spec.carry_hidden_size:
+                self.valid.index_fill_(0, slots, True)
+                if missing_first and size == positions.numel():
+                    self.valid.index_fill_(0, slots[:1], False)
             for i, keys in enumerate(k_layers):
                 self.k_cache[i].index_copy_(0, slots, keys[-size:])
                 if v_layers is not None:
@@ -99,6 +143,17 @@ class DraftKVStore:
         context, scratch = self._read_slots(ids, lens, cols, block_size)
         table = torch.where(cols < lens[:, None], context, scratch)
         write = table.gather(1, lens[:, None].long() + torch.arange(block_size, device=self.device))
+        if self.spec.carry_hidden_size:
+            # Missing predecessor states leave holes in MTP's shifted latents.
+            # Compact IDs in logical order, then append writable draft positions.
+            valid = (cols < lens[:, None]) & self.valid[table.long()]
+            prefix = valid.cumsum(1)
+            counts = prefix[:, -1].contiguous()
+            dest = torch.where(valid, prefix - 1, counts[:, None] + cols - prefix)
+            table = torch.empty_like(table).scatter_(1, dest, table)
+            table.scatter_(1, counts[:, None] + torch.arange(block_size, device=self.device),
+                           write.to(table.dtype))
+            lens = counts.int()
         return DraftAttentionView(self.k_cache, self.v_cache, table.int(), lens + block_size, write.flatten().long())
 
     def can_verify_batch(self, seqs, verify_width):
@@ -108,11 +163,12 @@ class DraftKVStore:
 class SharedSlotDraftKVStore(DraftKVStore):
     binding_mode = DraftKVBindingMode.SHARED_SLOTS
 
-    def exact_reserved_bytes(self):
-        return self.max_batch_size * self.spec.block_size * self.spec.bytes_per_slot
+    @property
+    def fixed_slots(self):
+        return self.max_batch_size * self.spec.block_size
 
     def extra_bytes_per_target_slot(self):
-        return self.spec.bytes_per_slot
+        return self.slot_bytes
 
     def _write_slots(self, seq_id, start, positions, target_slots):
         if target_slots is None or target_slots.numel() != positions.numel():
@@ -134,12 +190,6 @@ class SharedSlotDraftKVStore(DraftKVStore):
         scratch = base + torch.arange(len(ids), device=self.device) * self.spec.block_size
         return context, scratch[:, None] + (cols - lens[:, None]).clamp(0, width - 1)
 
-    def free_seq(self, seq_id):
-        pass  # Target Radix pins and reclaims both payloads at the same address.
-
-    def reset_after_warmup(self):
-        pass
-
 
 class RingDraftKVStore(DraftKVStore):
     binding_mode = DraftKVBindingMode.BOUNDED_RING
@@ -152,15 +202,18 @@ class RingDraftKVStore(DraftKVStore):
         self.ring_cap = (window_size + spec.block_size + 63) // 64 * 64
         self.reset_after_warmup()
 
-    def exact_reserved_bytes(self):
-        return (1 + self.max_batch_size * self.ring_cap) * self.spec.bytes_per_slot
+    @property
+    def fixed_slots(self):
+        return 1 + self.max_batch_size * self.ring_cap
 
     def reset_after_warmup(self):
+        super().reset_after_warmup()
         self.rows = {}
         self.spans = {}
         self.free_rows = list(reversed(range(self.max_batch_size)))
 
     def free_seq(self, seq_id):
+        super().free_seq(seq_id)
         row = self.rows.pop(seq_id, None)
         if row is not None:
             self.free_rows.append(row)
@@ -204,5 +257,7 @@ def create_draft_kv_store(config, spec):
         return SharedSlotDraftKVStore(spec, config.speculative_max_batch_size)
     if mode is DraftKVBindingMode.BOUNDED_RING:
         window = config.speculative_draft_window_size or spec.sliding_window or min(2048, config.max_model_len)
+        if spec.sliding_window is not None:
+            window = min(window, spec.sliding_window)
         return RingDraftKVStore(spec, config.speculative_max_batch_size, window)
     raise ValueError(f"Cannot allocate draft KV for binding {mode}.")

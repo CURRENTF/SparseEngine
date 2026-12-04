@@ -672,6 +672,14 @@ class MlaSglFa3Provider(MlaTritonProvider):
             ),
         }
 
+    def run_draft_latent(self, q, cache, table, rows, lengths, latent_rank):
+        """Read native MTP keys and values directly from the slot-aligned slab."""
+        latent = cache[:, :latent_rank].unsqueeze(1)
+        rope = cache[:, latent_rank:].unsqueeze(1)
+        out = q.new_empty((*q.shape[:-1], latent_rank))
+        return self.fa3(q[..., latent_rank:], q[..., :latent_rank], rope, latent,
+                        table, rows, lengths, out)
+
     @torch.no_grad()
     def run(
         self,
