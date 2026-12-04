@@ -4,26 +4,15 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from sparseengine.method_registry import resolve_speculative_verify_contract
+
+_DRAFT_ARCHITECTURES = {"DFlashDraftModel": "dflash", "DFlash2DraftModel": "dflash2", "DSparkDraftModel": "dspark"}
 _VALID_SPECULATIVE_METHODS = frozenset(
-    {"", "auto", "dflash", "dflash2", "mtp", "suffix", "ngram"}
+    {"", "auto", "dflash", "dflash2", "dspark", "mtp", "suffix", "ngram"}
 )
 _MTP_SUPPORTED_MODEL_TYPES = frozenset({"glm4_moe_lite"})
-_SPARSE_METHODS_COMPATIBLE_WITH_SPECULATIVE = frozenset(
-    {
-        "",
-        "omnikv",
-        "snapkv",
-        "streamingllm",
-        "pyramidkv",
-        "h2o",
-        "kvzip",
-        "rkv",
-        "skipkv",
-    }
-)
 _DEFAULT_MTP_DRAFT_TOKENS = 3
 _DEFAULT_SUFFIX_DRAFT_TOKENS = 5
-_DEFAULT_DFLASH_DRAFT_TOKENS = 15
 
 
 def _model_supports_native_mtp(config) -> bool:
@@ -37,19 +26,6 @@ def _model_supports_native_mtp(config) -> bool:
     return num_mtp > 0
 
 
-def _read_dflash_block_size(draft_model_path: str) -> int | None:
-    cfg_path = Path(draft_model_path) / "config.json"
-    if not cfg_path.is_file():
-        return None
-    try:
-        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    dflash_cfg = raw.get("dflash_config") or {}
-    block_size = dflash_cfg.get("block_size", raw.get("block_size"))
-    return int(block_size) if block_size is not None else None
-
-
 def normalize_speculative(config) -> None:
     """Normalize and validate speculative decoding config after model/method resolution."""
     raw_method = getattr(config, "speculative_method", None)
@@ -60,15 +36,33 @@ def normalize_speculative(config) -> None:
     if method not in _VALID_SPECULATIVE_METHODS:
         raise ValueError(
             "Unsupported speculative_method="
-            f"{raw_method!r}; expected one of None, 'auto', 'dflash', 'dflash2', 'mtp', 'suffix', 'ngram'."
+            f"{raw_method!r}; expected one of None, 'auto', 'dflash', 'dflash2', 'dspark', 'mtp', 'suffix', 'ngram'."
         )
+
+    raw = {}
+    draft_window = None
+    if method in _DRAFT_ARCHITECTURES.values() or (method == "auto" and draft_model):
+        if not draft_model:
+            raise ValueError(f"speculative_method={method!r} requires speculative_draft_model.")
+        raw = json.loads((Path(draft_model) / "config.json").read_text(encoding="utf-8"))
+        architectures = raw.get("architectures", [])
+        families = {_DRAFT_ARCHITECTURES[a] for a in architectures if a in _DRAFT_ARCHITECTURES}
+        if len(families) != 1:
+            raise ValueError(f"Unsupported speculative draft architectures {architectures!r}.")
+        family = families.pop()
+        if method not in {"auto", family}:
+            raise ValueError(f"Checkpoint is {family!r}, incompatible with speculative_method={method!r}.")
+        method = family
+        layers = raw.get("layer_types") or []
+        if layers and all(layer == "sliding_attention" for layer in layers):
+            draft_window = raw.get("sliding_window")
+            if type(draft_window) is not int or draft_window <= 0:
+                raise ValueError("Sliding attention draft requires a positive sliding_window.")
 
     if method == "ngram":
         method = "suffix"
     elif method == "auto":
-        if draft_model:
-            method = "dflash"
-        elif _model_supports_native_mtp(config):
+        if _model_supports_native_mtp(config):
             method = "mtp"
         else:
             method = "suffix"
@@ -78,17 +72,6 @@ def normalize_speculative(config) -> None:
     if not method:
         config.resolved_num_speculative_tokens = 0
         return
-
-    if method in {"dflash", "dflash2"}:
-        if not draft_model:
-            raise ValueError(
-                f"speculative_method={method!r} requires speculative_draft_model "
-                "pointing to a DFlash/DFlash2 checkpoint directory."
-            )
-        if not Path(str(draft_model)).is_dir():
-            raise FileNotFoundError(
-                f"speculative_draft_model directory does not exist: {draft_model!r}."
-            )
 
     if method == "mtp" and not _model_supports_native_mtp(config):
         model_type = getattr(getattr(config, "hf_config", None), "model_type", None)
@@ -102,9 +85,10 @@ def normalize_speculative(config) -> None:
 
     raw_k = getattr(config, "num_speculative_tokens", None)
     if raw_k is None:
-        if method in {"dflash", "dflash2"}:
-            block_size = _read_dflash_block_size(str(draft_model))
-            k = (block_size - 1) if (block_size is not None and block_size >= 2) else _DEFAULT_DFLASH_DRAFT_TOKENS
+        if raw:
+            draft_config = raw.get("dspark_config") or raw.get("dflash_config") or {}
+            width = draft_config.get("block_size", raw.get("block_size", 16))
+            k = width if method == "dspark" else width - 1
         elif method == "mtp":
             k = _DEFAULT_MTP_DRAFT_TOKENS
         else:
@@ -115,6 +99,8 @@ def normalize_speculative(config) -> None:
                 f"num_speculative_tokens must be an integer in [1, 31], got {raw_k!r}."
             )
         k = int(raw_k)
+    if not 1 <= k <= 31:
+        raise ValueError(f"Draft width requires num_speculative_tokens in [1, 31], got {k}.")
     config.resolved_num_speculative_tokens = k
 
     min_n = int(getattr(config, "speculative_ngram_min_n", 2))
@@ -137,22 +123,17 @@ def normalize_speculative(config) -> None:
 
     # Validate runtime & sparse-method compatibility explicitly (fail fast).
     cache_method = str(getattr(config, "resolved_cache_sparse_method", "") or "")
-    if cache_method not in _SPARSE_METHODS_COMPATIBLE_WITH_SPECULATIVE:
-        raise ValueError(
-            "Speculative decoding is not supported with "
-            f"resolved_cache_sparse_method={cache_method!r}; supported methods: "
-            f"{sorted(_SPARSE_METHODS_COMPATIBLE_WITH_SPECULATIVE)}."
-        )
-    if cache_method == "h2o" and bool(getattr(config, "h2o_decode_eviction", False)):
-        raise ValueError(
-            "Speculative decoding with H2O currently requires h2o_decode_eviction=False "
-            "(prefill-eviction H2O is supported)."
-        )
-    if cache_method == "snapkv" and bool(getattr(config, "snapkv_decode_eviction", False)):
-        raise ValueError(
-            "Speculative decoding with SnapKV currently requires snapkv_decode_eviction=False "
-            "(prefill-eviction SnapKV is supported)."
-        )
+    window = getattr(config, "speculative_draft_window_size", None)
+    if window is not None and (type(window) is not int or window <= 0):
+        raise ValueError("speculative_draft_window_size must be a positive integer.")
+    contract = resolve_speculative_verify_contract(
+        cache_method, speculative_method=method, draft_sliding_window=draft_window,
+        explicit_draft_window=window, prefix_cache_offload=getattr(config, "enable_prefix_cache_offload", False),
+        has_linear_attention=bool(getattr(getattr(config, "runtime_layout", None), "linear_attention_layer_indices", ())),
+    )
+    config.resolved_speculative_verify_contract = contract
+    if not contract.allows_decode_eviction and getattr(config, f"{cache_method}_decode_eviction", False):
+        raise ValueError(f"Speculative verification requires {cache_method}_decode_eviction=False.")
     if getattr(config, "kv_cache_layout", "auto") == "head_slots":
         raise ValueError(
             "Speculative decoding does not support kv_cache_layout='head_slots'."

@@ -78,6 +78,67 @@ CANONICAL_SPARSE_METHODS = {
     *QUANTIZED_KV_METHODS,
 }
 
+class SpeculativeVerifySlotMode(Enum):
+    UNSUPPORTED = auto()
+    SHARED_TABLE = auto()
+    PER_LAYER_TABLE = auto()
+    COMPRESSED_RING = auto()
+
+
+class DraftKVBindingMode(Enum):
+    NONE = auto()
+    SHARED_SLOTS = auto()
+    BOUNDED_RING = auto()
+
+
+@dataclass(frozen=True)
+class SpeculativeVerifyContract:
+    slot_mode: SpeculativeVerifySlotMode
+    default_draft_kv_binding: DraftKVBindingMode
+    allows_decode_eviction: bool = False
+    supports_radix_prefix_reuse: bool = False
+
+
+_SHARED_VERIFY = SpeculativeVerifyContract(
+    SpeculativeVerifySlotMode.SHARED_TABLE, DraftKVBindingMode.SHARED_SLOTS,
+    supports_radix_prefix_reuse=True,
+)
+_PER_LAYER_VERIFY = SpeculativeVerifyContract(
+    SpeculativeVerifySlotMode.PER_LAYER_TABLE, DraftKVBindingMode.BOUNDED_RING,
+)
+_NO_VERIFY = SpeculativeVerifyContract(
+    SpeculativeVerifySlotMode.UNSUPPORTED, DraftKVBindingMode.BOUNDED_RING,
+)
+_SPECULATIVE_VERIFY_CONTRACTS = {
+    **dict.fromkeys(("", "omnikv", "fp8_kv"), _SHARED_VERIFY),
+    **dict.fromkeys(("snapkv", "streamingllm", "pyramidkv", "h2o", "kvzip", "rkv", "skipkv"), _PER_LAYER_VERIFY),
+    **dict.fromkeys(("deepseek_v4", "quest", "retroinfer", "deltakv", "adakv", "pace", "palu", "kivi", "turboquant"), _NO_VERIFY),
+}
+if set(_SPECULATIVE_VERIFY_CONTRACTS) != CANONICAL_SPARSE_METHODS:
+    raise RuntimeError("Speculative verify contracts must cover every canonical sparse method.")
+
+
+def resolve_speculative_verify_contract(
+    cache_method: str | None, *, speculative_method: str,
+    draft_sliding_window: int | None = None, explicit_draft_window: int | None = None,
+    has_linear_attention: bool = False, prefix_cache_offload: bool = False,
+) -> SpeculativeVerifyContract:
+    method = normalize_sparse_method(cache_method)
+    base = _SPECULATIVE_VERIFY_CONTRACTS.get(method)
+    if base is None or base.slot_mode is SpeculativeVerifySlotMode.UNSUPPORTED:
+        raise ValueError(f"Cache method {method!r} does not implement speculative verification.")
+    binding = base.default_draft_kv_binding
+    if speculative_method == "suffix":
+        binding = DraftKVBindingMode.NONE
+    elif draft_sliding_window is not None or explicit_draft_window is not None or prefix_cache_offload:
+        binding = DraftKVBindingMode.BOUNDED_RING
+    return replace(
+        base, default_draft_kv_binding=binding,
+        supports_radix_prefix_reuse=base.supports_radix_prefix_reuse
+        and binding is not DraftKVBindingMode.BOUNDED_RING and not has_linear_attention,
+    )
+
+
 # Methods whose physical KV lifecycle is H2O cumulative-score eviction: one
 # score vector per (layer, sequence), H2O prefill compaction and decode eviction.
 # PACE (Planner-Aware Context Engine) adds a per-request foresight bonus to

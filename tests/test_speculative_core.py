@@ -232,6 +232,29 @@ class SpeculativeConfigValidationTest(unittest.TestCase):
         self.assertEqual(cfg_glm.resolved_speculative_method, "mtp")
         self.assertGreater(cfg_glm.resolved_num_speculative_tokens, 0)
 
+    def test_checkpoint_width_binding_and_explicit_family_validation(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from sparseengine.method_registry import DraftKVBindingMode
+
+        with TemporaryDirectory() as root:
+            path = Path(root) / "config.json"
+            path.write_text(json.dumps({"architectures": ["DSparkDraftModel"], "block_size": 7}))
+            cfg = self._dummy_config(speculative_method="auto", speculative_draft_model=root)
+            normalize_speculative(cfg)
+            self.assertEqual(cfg.resolved_num_speculative_tokens + 1, 8)
+            self.assertIs(cfg.resolved_speculative_verify_contract.default_draft_kv_binding,
+                          DraftKVBindingMode.SHARED_SLOTS)
+            cfg.enable_prefix_cache_offload = True
+            normalize_speculative(cfg)
+            self.assertIs(cfg.resolved_speculative_verify_contract.default_draft_kv_binding,
+                          DraftKVBindingMode.BOUNDED_RING)
+            cfg.speculative_method = "dflash2"
+            with self.assertRaisesRegex(ValueError, "incompatible"):
+                normalize_speculative(cfg)
+
     def test_explicit_incompatible_modes_fail_fast(self):
         with self.assertRaises(ValueError):
             normalize_speculative(self._dummy_config(speculative_method="mtp"))
