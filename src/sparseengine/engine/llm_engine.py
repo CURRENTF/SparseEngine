@@ -761,6 +761,12 @@ class LLMEngine:
             "finish_startup_memory_profile",
             "cuda_graph",
         )
+        draft_graph_runner = getattr(self.model_runner, "draft_graph_runner", None)
+        draft_graphs_profiled = (
+            draft_graph_runner is not None
+            and len(draft_graph_runner.graphs) == len(draft_graph_runner.capture_sizes)
+        )
+        del draft_graph_runner
 
         decode_batch = int(self.config.max_decoding_seqs)
         logger.info("Startup profile phase=decode batch={}.", decode_batch)
@@ -791,9 +797,7 @@ class LLMEngine:
         draft_store = getattr(self.model_runner, "draft_kv_store", None)
         if draft_store is not None:
             fixed_bytes = draft_store.exact_reserved_bytes()
-            # The main verify graph workspace is included in graph_records.
-            # Keep a small margin for uncaptured secondary graph metadata.
-            graph_headroom = 64 * 1024**2 if self.config.decode_graph else 0
+            graph_headroom = 64 * 1024**2 if self.config.decode_graph and not draft_graphs_profiled else 0
             kv_budget_bytes -= fixed_bytes + graph_headroom
             if kv_budget_bytes <= 0:
                 raise ValueError("Insufficient target KV budget after reserving draft storage and graph headroom.")

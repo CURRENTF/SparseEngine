@@ -613,9 +613,9 @@ class ModelRunner:
         )
         profiling_config = copy.copy(config)
         profiling_config.startup_cache_phase = "profiling"
-        # Draft storage binds only to the production allocator. Mixed prefix profiling
-        # needs room for a recurrent snapshot in addition to the temporary KV pool.
-        profiling_config.draft_kv_bytes_per_shared_slot = 0
+        # Only DFlash-family CUDA Graph profiling needs a temporary draft store.
+        if self.dflash_proposer is None or not config.decode_graph:
+            profiling_config.draft_kv_bytes_per_shared_slot = 0
         if self.recurrent_state_manager is not None and config.resolved_prefix_cache_mode == "radix":
             profiling_config.prefix_cache_requested_max_blocks = 1
             self.profiling_kv_budget_bytes += self.recurrent_state_manager.bytes_per_row
@@ -768,6 +768,23 @@ class ModelRunner:
                 graph_pool=self.cuda_graph_pool,
                 capture_stream=self.cuda_graph_capture_stream,
             )
+        draft_graph_enabled = (
+            getattr(self, "dflash_proposer", None) is not None and runtime_config.decode_graph
+            and self.cuda_graph_capture_stream is not None
+        )
+        profiling = getattr(runtime_config, "startup_cache_phase", None) == "profiling"
+        if getattr(self, "draft_kv_store", None) is not None and (not profiling or draft_graph_enabled):
+            self.draft_kv_store.bind_to_cache_manager(self.cache_manager)
+            self.runtime_state.draft_kv_store = self.draft_kv_store
+        self.draft_graph_runner = None
+        if draft_graph_enabled:
+            from sparseengine.engine.speculative.draft_graph_runner import DraftCudaGraphRunner
+
+            self.draft_graph_runner = DraftCudaGraphRunner(
+                self.dflash_proposer, self.verify_graph_runner.capture_sizes,
+                graph_pool=self.cuda_graph_pool, capture_stream=self.cuda_graph_capture_stream,
+            )
+            self.dflash_proposer.graph_runner = self.draft_graph_runner
         release_unused_device_memory(self.platform)
         after_runtime = DeviceMemorySnapshot.capture(self.platform, self.device)
         self.cache_runtime_build_measurement = (
@@ -828,6 +845,9 @@ class ModelRunner:
         self.decode_graph_runner.clear_captured_graphs()
         if getattr(self, "verify_graph_runner", None) is not None:
             self.verify_graph_runner.clear()
+        draft_graph_runner = getattr(self, "draft_graph_runner", None)
+        if draft_graph_runner is not None:
+            draft_graph_runner.clear()
         self.dp_idle_graphs.clear()
         if self.config.decode_graph:
             self.collective_runtime.reset_for_cuda_graph_recapture()
@@ -836,6 +856,14 @@ class ModelRunner:
             self.platform,
             self.device,
         )
+        pre_runtime_release_snapshot = None
+        if draft_graph_runner is not None:
+            self.dflash_proposer.graph_runner = None
+            self.draft_graph_runner = None
+            self.draft_kv_store.release_cache_binding()
+            # Draft KV is reserved separately by the production capacity planner.
+            release_unused_device_memory(self.platform)
+            pre_runtime_release_snapshot = DeviceMemorySnapshot.capture(self.platform, self.device)
         release_model_bindings = getattr(
             self.model,
             "release_cache_runtime_bindings",
@@ -858,16 +886,17 @@ class ModelRunner:
         release_unused_device_memory(self.platform)
         self.cache_runtime_phase = "released"
         snapshot = DeviceMemorySnapshot.capture(self.platform, self.device)
-        return self._gather_startup_record(
-            {
-                "world_rank": int(self.rank),
-                "snapshot": snapshot,
-                "pre_graph_release_snapshot": pre_graph_release_snapshot,
-                "post_graph_release_snapshot": post_graph_release_snapshot,
-                "profiling_kv_budget_bytes": int(self.profiling_kv_budget_bytes),
-                "runtime_build": self.cache_runtime_build_measurement,
-            }
-        )
+        record = {
+            "world_rank": int(self.rank),
+            "snapshot": snapshot,
+            "pre_graph_release_snapshot": pre_graph_release_snapshot,
+            "post_graph_release_snapshot": post_graph_release_snapshot,
+            "profiling_kv_budget_bytes": int(self.profiling_kv_budget_bytes),
+            "runtime_build": self.cache_runtime_build_measurement,
+        }
+        if pre_runtime_release_snapshot is not None:
+            record["pre_runtime_release_snapshot"] = pre_runtime_release_snapshot
+        return self._gather_startup_record(record)
 
     def build_production_cache_runtime(self, allocation_budget_bytes: int):
         if self.cache_runtime_phase != "released":
@@ -880,9 +909,6 @@ class ModelRunner:
             self.config,
             allocation_budget_bytes=int(allocation_budget_bytes),
         )
-        if self.draft_kv_store is not None:
-            self.draft_kv_store.bind_to_cache_manager(self.cache_manager)
-            self.runtime_state.draft_kv_store = self.draft_kv_store
         self.platform.synchronize()
         self.cache_runtime_phase = "production"
         return self._gather_startup_record(
@@ -1997,6 +2023,9 @@ class ModelRunner:
             finally:
                 self.runtime_state.rollback_verify_step()
                 reset_context()
+        if self.draft_graph_runner is not None:
+            for batch in reversed(self.draft_graph_runner.capture_sizes):
+                self.draft_graph_runner.capture(batch)
 
     @torch.inference_mode()
     @cpu_timing.timed

@@ -35,16 +35,19 @@ class DraftAttentionView:
     page_table: torch.Tensor
     kv_seqlens: torch.Tensor
     write_slots: torch.Tensor
+    cu_seqlens_q: torch.Tensor | None = None
 
 
 class DraftKVStore(Protocol):
     spec: DraftKVSpec
     binding_mode: DraftKVBindingMode
     window_size: int | None
+    draft_context_capacity: int
 
     def exact_reserved_bytes(self) -> int: ...
     def extra_bytes_per_target_slot(self) -> int: ...
     def bind_to_cache_manager(self, cache_manager) -> None: ...
+    def release_cache_binding(self) -> None: ...
     def can_verify_batch(self, seqs: list[Sequence], verify_width: int) -> bool: ...
     def has_context(self, seq_id: int) -> bool: ...
     def context_len(self, seq_id: int) -> int: ...
@@ -54,6 +57,12 @@ class DraftKVStore(Protocol):
     def prepare_draft_attention_view(
         self, seqs: list[Sequence], block_size: int
     ) -> DraftAttentionView: ...
+
+    def prepare_draft_attention_view_into(
+        self, seqs, block_size, *, metadata_buf, page_table_buf, kv_seqlens_buf, write_slots_buf, cu_seqlens_q,
+    ) -> DraftAttentionView: ...
+
+    def prepare_verify_write_slots(self, seqs, retained_counts, width): ...
 
     def write_span(
         self, seq_id: int, start: int, positions: torch.Tensor,
@@ -99,6 +108,12 @@ class _DraftKVStore(DraftKVStore):
             self.valid = torch.zeros(slots, dtype=torch.bool, device=self.device)
             self.carry_hidden = self.k_cache.new_empty((self.max_batch_size, self.spec.carry_hidden_size))
             self._reset_carry()
+
+    def release_cache_binding(self):
+        self.manager = None
+        self.k_cache = self.v_cache = None
+        if self.spec.carry_hidden_size:
+            self.valid = self.carry_hidden = None
 
     @property
     def slot_bytes(self):
@@ -194,7 +209,44 @@ class _DraftKVStore(DraftKVStore):
             table.scatter_(1, counts[:, None] + torch.arange(block_size, device=self.device),
                            write.to(table.dtype))
             lens = counts.int()
-        return DraftAttentionView(self.k_cache, self.v_cache, table.int(), lens + block_size, write.flatten().long())
+        cu_q = None
+        if self.device.type == "cuda" and not self.spec.is_mla:
+            cu_q = torch.arange(0, (len(seqs) + 1) * block_size, block_size, dtype=torch.int32, device=self.device)
+        return DraftAttentionView(
+            self.k_cache, self.v_cache, table.int(), lens + block_size, write.flatten().long(), cu_q,
+        )
+
+    def prepare_draft_attention_view_into(
+        self, seqs, block_size, *, metadata_buf, page_table_buf, kv_seqlens_buf, write_slots_buf, cu_seqlens_q,
+    ):
+        from sparseengine.kernels.triton.speculative.dflash_ops import fill_draft_page_table
+
+        batch, width = page_table_buf.shape
+        if not len(seqs) <= batch <= self.max_batch_size or not 0 < block_size <= self.spec.block_size:
+            raise ValueError("Draft graph batch or block exceeds the reserved scratch capacity.")
+        rows = self._draft_view_rows(seqs)
+        if any(length + block_size > width for _, length, _ in rows):
+            raise ValueError("Draft graph page table does not cover the committed context.")
+        rows.extend([(-1, 0, 0)] * (batch - len(rows)))
+        metadata_buf.copy_(torch.tensor(rows, dtype=torch.int32, device="cpu"), non_blocking=True)
+        fill_draft_page_table(
+            metadata_buf, self._draft_target_table(), page_table_buf, kv_seqlens_buf, write_slots_buf,
+            block_size=block_size, scratch_base=self._draft_scratch_base(),
+            scratch_stride=self.spec.block_size, ring_capacity=self._draft_ring_capacity(),
+        )
+        return DraftAttentionView(
+            self.k_cache, self.v_cache, page_table_buf, kv_seqlens_buf, write_slots_buf, cu_seqlens_q,
+        )
+
+    def prepare_verify_write_slots(self, seqs, retained_counts, width):
+        from sparseengine.kernels.triton.speculative.draft_kv_write import prepare_draft_commit_slots
+
+        rows = self._draft_commit_rows(seqs, retained_counts)
+        metadata = torch.tensor(rows, dtype=torch.int32, device="cpu").to(self.device, non_blocking=True)
+        return prepare_draft_commit_slots(
+            metadata, self._draft_target_table(), width,
+            ring_capacity=self._draft_ring_capacity(), window=self.window_size or 0,
+        )
 
     def can_verify_batch(self, seqs, verify_width):
         return len(seqs) <= self.max_batch_size
@@ -230,6 +282,30 @@ class SharedSlotDraftKVStore(_DraftKVStore):
         scratch = base + torch.arange(len(ids), device=self.device) * self.spec.block_size
         return context, scratch[:, None] + (cols - lens[:, None]).clamp(0, width - 1)
 
+    @property
+    def draft_context_capacity(self):
+        return self.manager.buffer_req_to_token_slots.shape[1]
+
+    def _draft_target_table(self):
+        return self.manager.buffer_req_to_token_slots
+
+    def _draft_scratch_base(self):
+        return self.manager.config.num_kvcache_slots
+
+    def _draft_ring_capacity(self):
+        return 0
+
+    def _draft_view_rows(self, seqs):
+        rows = [self.manager.seq_id_to_row[seq.seq_id] for seq in seqs]
+        return [(row, int(self.manager.row_seq_lens[row]), 0) for row in rows]
+
+    def _draft_commit_rows(self, seqs, retained_counts):
+        rows = [self.manager.seq_id_to_row[seq.seq_id] for seq in seqs]
+        return [
+            (row, seq.decode_input_position, int(self.manager.row_seq_lens[row]) - keep, keep)
+            for row, seq, keep in zip(rows, seqs, retained_counts, strict=True)
+        ]
+
 
 class RingDraftKVStore(_DraftKVStore):
     binding_mode = DraftKVBindingMode.BOUNDED_RING
@@ -244,7 +320,8 @@ class RingDraftKVStore(_DraftKVStore):
 
     @property
     def fixed_slots(self):
-        return 1 + self.max_batch_size * self.ring_cap
+        padding_slots = 0 if self.spec.is_mla else self.max_batch_size * self.spec.block_size
+        return self._draft_scratch_base() + padding_slots
 
     def reset_after_warmup(self):
         super().reset_after_warmup()
@@ -267,15 +344,21 @@ class RingDraftKVStore(_DraftKVStore):
     def _write_slots(self, seq_id, start, positions, target_slots):
         if not positions.numel():
             return None
+        row = self._reserve_span(seq_id, start, positions.numel())
+        if row is None:
+            return None
+        return 1 + row * self.ring_cap + positions[-self.window_size:].remainder(self.ring_cap)
+
+    def _reserve_span(self, seq_id, start, count):
         if seq_id not in self.rows:
             if not self.free_rows:
                 return None  # This request continues ordinary target decoding.
             self.rows[seq_id] = self.free_rows.pop()
         floor, previous_end = self.spans.get(seq_id, (start, start))
-        end = start + positions.numel()
+        end = start + count
         floor = max(floor if previous_end == start else start, end - self.window_size)
         self.spans[seq_id] = floor, end
-        return 1 + self.rows[seq_id] * self.ring_cap + positions[-self.window_size:].remainder(self.ring_cap)
+        return self.rows[seq_id]
 
     def has_context(self, seq_id):
         return seq_id in self.spans
@@ -289,6 +372,34 @@ class RingDraftKVStore(_DraftKVStore):
         starts = torch.tensor([self.spans[sid][0] for sid in ids], device=self.device)
         slots = 1 + rows[:, None] * self.ring_cap + (starts[:, None] + cols).remainder(self.ring_cap)
         return slots, slots
+
+    @property
+    def draft_context_capacity(self):
+        return self.window_size
+
+    def _draft_target_table(self):
+        return None
+
+    def _draft_scratch_base(self):
+        return 1 + self.max_batch_size * self.ring_cap
+
+    def _draft_ring_capacity(self):
+        return self.ring_cap
+
+    def _draft_view_rows(self, seqs):
+        result = []
+        for seq in seqs:
+            start, end = self.spans[seq.seq_id]
+            result.append((self.rows[seq.seq_id], end - start, start))
+        return result
+
+    def _draft_commit_rows(self, seqs, retained_counts):
+        result = []
+        for seq, keep in zip(seqs, retained_counts, strict=True):
+            start = seq.decode_input_position
+            row = self._reserve_span(seq.seq_id, start, keep)
+            result.append((-1 if row is None else row, start, 0, keep))
+        return result
 
 
 def create_draft_kv_store(config, spec: DraftKVSpec) -> DraftKVStore:

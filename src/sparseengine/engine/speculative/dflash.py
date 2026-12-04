@@ -282,6 +282,7 @@ class _DFlashAttention(nn.Module):
             lengths = lengths.clamp_max(limit)
         attn_out = paged_attention(
             q.view(bsz, block_size, self.num_heads, self.head_dim), k_cache, v_cache, table, lengths,
+            cu_seqlens_q=view.cu_seqlens_q,
         )
         return self.o_proj(attn_out.reshape(total_q, -1))
 
@@ -293,6 +294,10 @@ def _grouped_dynamic_convolve(
     group_size: int,
 ) -> torch.Tensor:
     """Two-tap causal grouped dynamic convolution matching DFlash2DraftModel."""
+    if hidden.is_cuda:
+        from sparseengine.kernels.triton.speculative.dflash_ops import dflash_grouped_conv
+
+        return dflash_grouped_conv(hidden, dynamic, base, group_size)
     batch, length, hidden_size = hidden.shape
     groups = hidden_size // group_size
     blocks = hidden.view(batch, length, groups, group_size)
@@ -372,6 +377,16 @@ class CandidateSelector(nn.Module):
         k_top = min(self.top_k, int(logits.shape[-1]))
         unary, candidates = torch.topk(logits, k_top, dim=-1, sorted=False)
         h_proj = self.hidden_projection(hidden)  # [B, K, R]
+        if hidden.is_cuda:
+            from sparseengine.kernels.triton.speculative.dflash_ops import selector_walk_triton
+
+            previous_ids = torch.cat(
+                (anchor_ids[:, None, None].expand(-1, 1, k_top), candidates[:, :-1]), dim=1,
+            )
+            pred = self.predecessor_codebook(previous_ids) * h_proj.unsqueeze(2)
+            succ = self.successor_codebook(candidates)
+            scores = torch.matmul(pred, succ.transpose(-1, -2)) + unary.unsqueeze(2)
+            return selector_walk_triton(candidates, scores, return_confidences=return_confidences)
         predecessor = anchor_ids
         path_cols: list[torch.Tensor] = []
         conf_cols: list[torch.Tensor] = []
@@ -531,6 +546,8 @@ class DFlashDraftModel(nn.Module):
     def __init__(self, cfg: dict[str, Any], device: torch.device, dtype: torch.dtype) -> None:
         super().__init__()
         self.raw_config = dict(cfg)
+        self._all_layers_kv_weight = None
+        self._all_layers_k_norm_weight = None
         dspark = "DSparkDraftModel" in cfg.get("architectures", ())
         dflash_cfg = cfg.get("dspark_config") or cfg.get("dflash_config") or {}
         self.hidden_size = int(cfg["hidden_size"])
@@ -745,6 +762,15 @@ class DFlashDraftModel(nn.Module):
         for layer in self.layers:
             layer.self_attn.fuse_weights()
             layer.mlp.fuse_weights()
+        if all(layer.self_attn._kv_weight is not None for layer in self.layers):
+            self._all_layers_kv_weight = torch.cat(
+                [layer.self_attn._kv_weight for layer in self.layers], dim=0,
+            )
+            for layer, weight in zip(self.layers, self._all_layers_kv_weight.chunk(len(self.layers)), strict=True):
+                layer.self_attn._kv_weight = weight
+            self._all_layers_k_norm_weight = torch.stack(
+                [layer.self_attn.k_norm.weight.detach() for layer in self.layers],
+            )
 
     @torch.inference_mode()
     def draft_block_batch(
@@ -795,6 +821,7 @@ class DFlashProposer:
         )
         self.confidence_scheduler = confidence_scheduler
         self.store = store
+        self.graph_runner = None
         self._block_offsets = torch.arange(
             self.block_size, dtype=torch.long, device=device
         )
@@ -822,6 +849,19 @@ class DFlashProposer:
     @torch.inference_mode()
     def ingest_verify_features(self, seqs, captured, verify_width, retained_counts, committed_slots):
         hidden = captured if isinstance(captured, torch.Tensor) else torch.cat(captured, dim=-1)
+        model = self.draft_model
+        if hidden.is_cuda and model._all_layers_kv_weight is not None:
+            from sparseengine.kernels.triton.speculative.draft_kv_write import fused_draft_kv_write
+
+            positions, slots, counts = self.store.prepare_verify_write_slots(seqs, retained_counts, verify_width)
+            projected = model.hidden_norm(model.fc(hidden))
+            kv = F.linear(projected, model._all_layers_kv_weight)
+            fused_draft_kv_write(
+                kv, model._all_layers_k_norm_weight, model.rotary_emb.inv_freq,
+                positions, slots, counts, self.store.k_cache, self.store.v_cache,
+                eps=model.rms_norm_eps, rope_scale=model.rotary_emb.attention_factor,
+            )
+            return
         indices = [i * verify_width + j for i, n in enumerate(retained_counts) for j in range(n)]
         positions = torch.tensor(
             [seq.decode_input_position + j for seq, n in zip(seqs, retained_counts) for j in range(n)],
@@ -841,34 +881,14 @@ class DFlashProposer:
         if not eligible:
             return None
         batch = [seq for _, seq, _ in eligible]
-        size = len(batch)
-        anchors = torch.tensor([seq.decode_input_token for seq in batch], device=self.device)
-        positions = torch.tensor([seq.decode_input_position for seq in batch], device=self.device)
-        ids = torch.full((size, self.block_size), self.draft_model.mask_token_id, device=self.device)
-        ids[:, 0] = anchors
-        view = self.store.prepare_draft_attention_view(batch, self.block_size)
-        hidden = self.draft_model.draft_block_batch(
-            self.embed_tokens(ids.flatten()), (positions[:, None] + self._block_offsets).flatten(), view
-        ).reshape(size, self.block_size, -1)
         max_count = max(count for _, _, count in eligible)
-        start_col = 0 if getattr(self.draft_model, "sample_from_anchor", False) else 1
-        draft_hidden = hidden[:, start_col : start_col + max_count]
-        logits = F.linear(draft_hidden, self.lm_head.weight)
-        use_conf = self.confidence_scheduler is not None and self.confidence_scheduler.enabled
-        selector = self.draft_model.candidate_selector
-        confidence = None
-        if self.draft_model.markov_head is not None:
-            tokens, predecessors = self.draft_model.markov_head(logits, anchors)
-            if use_conf and self.draft_model.confidence_head is not None:
-                confidence = self.draft_model.confidence_head(draft_hidden, predecessors)
-        elif selector is not None:
-            tokens, confidence = selector.select_greedy(draft_hidden, logits, anchors, return_confidences=use_conf)
-        elif use_conf:
-            values, indices = logits.topk(min(8, logits.shape[-1]), dim=-1)
-            tokens = indices[..., 0]
-            confidence = values.float().softmax(-1)[..., 0]
+        if self.graph_runner is not None:
+            tokens, confidence = self.graph_runner.run(batch)
         else:
-            tokens = logits.argmax(dim=-1)
+            anchors = torch.tensor([seq.decode_input_token for seq in batch], device=self.device)
+            positions = torch.tensor([seq.decode_input_position for seq in batch], device=self.device)
+            view = self.store.prepare_draft_attention_view(batch, self.block_size)
+            tokens, confidence = self.run_draft_block(anchors, positions, view, max_count)
         drafts_batch = [[] for _ in seqs]
         confidences_batch = [[] for _ in seqs]
         paths = tokens.tolist()
@@ -888,6 +908,34 @@ class DFlashProposer:
             if not proposal.has_any_draft:
                 return None
         return proposal
+
+    def run_draft_block(self, anchors, positions, view, count):
+        size = anchors.numel()
+        ids = torch.full((size, self.block_size), self.draft_model.mask_token_id, device=self.device)
+        ids[:, 0] = anchors
+        hidden = self.draft_model.draft_block_batch(
+            self.embed_tokens(ids.flatten()), (positions[:, None] + self._block_offsets).flatten(), view,
+        ).reshape(size, self.block_size, -1)
+        start_col = 0 if self.draft_model.sample_from_anchor else 1
+        draft_hidden = hidden[:, start_col : start_col + count]
+        logits = F.linear(draft_hidden, self.lm_head.weight)
+        use_conf = self.confidence_scheduler is not None and self.confidence_scheduler.enabled
+        model = self.draft_model
+        if model.markov_head is not None:
+            tokens, predecessors = model.markov_head(logits, anchors)
+            confidence = (
+                model.confidence_head(draft_hidden, predecessors)
+                if use_conf and model.confidence_head is not None else None
+            )
+            return tokens, confidence
+        if model.candidate_selector is not None:
+            return model.candidate_selector.select_greedy(
+                draft_hidden, logits, anchors, return_confidences=use_conf,
+            )
+        if use_conf:
+            values, indices = logits.topk(min(8, logits.shape[-1]), dim=-1)
+            return indices[..., 0], values.float().softmax(-1)[..., 0]
+        return logits.argmax(dim=-1), None
 
     def on_verify_commit(
         self,
