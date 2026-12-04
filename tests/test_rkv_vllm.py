@@ -308,3 +308,21 @@ def test_recompute_discards_observations_and_reserves_uncompressed_growth():
     assert manager.row_seq_lens[0].tolist() == [8, 10]
     assert (manager._rkv_query_positions[0] == -1).all()
     assert manager.decode_window_costs(seqs[0], 32) == {"layer_0": 32, "layer_1": 32}
+
+
+def test_verify_never_consumes_a_query_needed_at_the_next_rkv_boundary(monkeypatch):
+    from sparseengine.engine.cache_manager.methods.snapkv import SnapKVCacheManager
+
+    monkeypatch.setattr(SnapKVCacheManager, "can_verify_speculative_batch", lambda *args: True)
+    manager = object.__new__(RKVCacheManager)
+    manager._rkv_query_cache_enabled = True
+    manager._rkv_observation_tokens = 3
+    interval = 11
+    manager.config = SimpleNamespace(rkv_compression_interval=interval)
+    observed = {step for end in (11, 22, 33) for step in range(end - 2, end + 1)}
+    for start in range(1, 23):
+        for width in (2, 4, 7):
+            seq = SimpleNamespace(num_completion_tokens=start)
+            assert manager.can_verify_speculative_batch([seq], width) == observed.isdisjoint(
+                range(start, start + width)
+            )

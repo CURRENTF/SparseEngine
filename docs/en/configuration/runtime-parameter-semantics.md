@@ -253,3 +253,6 @@ drafts can share target KV slot IDs. Sliding-window drafts and per-layer
 compacted targets use a bounded per-request ring. Set
 `speculative_draft_window_size` to bound draft context explicitly. A
 checkpoint's native sliding window remains its upper limit.
+
+R-KV collects the observation window before each compression boundary with
+single-token decode. Speculative blocks can run between observation windows.
