@@ -129,6 +129,7 @@ class RuntimeState:
         decode_graph_participants: tuple[object, ...] = (),
     ):
         self.config = config
+        self.draft_kv_store = None
         self.cache_manager = cache_manager
         self.recurrent_state_manager = recurrent_state_manager
         self.prefix_cache_coordinator = prefix_cache_coordinator
@@ -335,6 +336,8 @@ class RuntimeState:
                         self.recurrent_state_manager.free_seq(seq_id)
                 finally:
                     self._resident_seq_ids.discard(int(seq_id))
+                    if self.draft_kv_store is not None:
+                        self.draft_kv_store.free_seq(seq_id)
 
     def chain_admission_plan(
         self,
@@ -513,6 +516,8 @@ class RuntimeState:
 
     @torch.inference_mode()
     def reset_after_warmup(self) -> None:
+        if self.draft_kv_store is not None:
+            self.draft_kv_store.reset_after_warmup()
         self.decode_reservations.requests.clear()
         if self.prefix_cache_coordinator is not None:
             self.prefix_cache_coordinator.reset_after_warmup()

@@ -787,20 +787,14 @@ class LLMEngine:
         log_startup_capacity_decision(decision)
 
         kv_budget_bytes = int(decision.selected_kv_budget_bytes)
-        dflash_proposer = getattr(self.model_runner, "dflash_proposer", None)
-        if dflash_proposer is not None:
-            dflash_reserve = dflash_proposer.reserved_kv_bytes(
-                max_batch_size=int(self.config.speculative_max_batch_size),
-                max_model_len=int(self.config.max_model_len),
-            )
-            adjusted_budget = max(kv_budget_bytes - dflash_reserve, kv_budget_bytes // 2)
-            logger.info(
-                "Reserving {:.2f} GiB for DFlash context KV (target KV budget {:.2f} -> {:.2f} GiB).",
-                dflash_reserve / (1024**3),
-                kv_budget_bytes / (1024**3),
-                adjusted_budget / (1024**3),
-            )
-            kv_budget_bytes = adjusted_budget
+        draft_store = getattr(self.model_runner, "draft_kv_store", None)
+        if draft_store is not None:
+            fixed_bytes = draft_store.exact_reserved_bytes()
+            graph_headroom = 512 * 1024**2 if self.config.decode_graph else 0
+            kv_budget_bytes -= fixed_bytes + graph_headroom
+            if kv_budget_bytes <= 0:
+                raise ValueError("Insufficient target KV budget after reserving draft storage and graph headroom.")
+            logger.info("Reserved {} draft KV bytes and {} verify graph bytes.", fixed_bytes, graph_headroom)
 
         production_records = self.model_runner.call(
             "build_production_cache_runtime",

@@ -139,6 +139,7 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
             if isinstance(storage, HeterogeneousExplicitKVStorage)
             else num_layers * slot_bytes_per_layer
         )
+        slot_bytes += getattr(self.config, "draft_kv_bytes_per_shared_slot", 0)
         if getattr(self, "max_buffer_rows", None) is not None and hasattr(self.config, "limit_auto_max_model_len"):
             slot_bytes += torch.tensor([], dtype=torch.int32).element_size()
             row_bytes_per_token = self.max_buffer_rows * torch.tensor([], dtype=torch.int32).element_size()
@@ -1591,7 +1592,7 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
         seqs: list[Sequence],
         retained_counts: list[int],
         accepted_input_tokens: list[list[int]],
-    ) -> None:
+    ) -> list[torch.Tensor]:
         """Retain accepted KV slots, recycle rejected slots, and update prefix cache."""
         pending = getattr(self, "_pending_verify_allocation", None)
         if pending is None:
@@ -1629,6 +1630,7 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
                 else torch.cat(rejected_chunks, dim=0)
             )
             self._return_prefix_device_slots(to_free)
+        return [allocated_2d[i, :keep] for i, keep in enumerate(retained_counts)]
 
     @torch.no_grad()
     def rollback_verify_step(self) -> None:

@@ -496,6 +496,7 @@ class ModelRunner:
                 platform=self.platform,
                 state_spec=state_spec,
             )
+        self.draft_kv_store = None
         self.dflash_draft_model = None
         self.dflash_proposer = None
         self.mtp_proposer = None
@@ -532,7 +533,12 @@ class ModelRunner:
                     getattr(config, "speculative_confidence_threshold", 0.0)
                 ),
             )
+            from sparseengine.engine.cache_manager.draft_kv import create_draft_kv_store
+
+            self.draft_kv_store = create_draft_kv_store(config, self.dflash_draft_model.kv_spec())
+            config.draft_kv_bytes_per_shared_slot = self.draft_kv_store.extra_bytes_per_target_slot()
             self.dflash_proposer = DFlashProposer(
+                store=self.draft_kv_store,
                 draft_model=self.dflash_draft_model,
                 embed_tokens=self.model.model.embed_tokens,
                 lm_head=self.model.lm_head,
@@ -835,6 +841,9 @@ class ModelRunner:
             self.config,
             allocation_budget_bytes=int(allocation_budget_bytes),
         )
+        if self.draft_kv_store is not None:
+            self.draft_kv_store.bind_to_cache_manager(self.cache_manager)
+            self.runtime_state.draft_kv_store = self.draft_kv_store
         self.platform.synchronize()
         self.cache_runtime_phase = "production"
         return self._gather_startup_record(
@@ -915,8 +924,6 @@ class ModelRunner:
         if getattr(self, "verify_graph_runner", None) is not None:
             self.verify_graph_runner.clear()
             self.platform.synchronize()
-        if getattr(self, "dflash_proposer", None) is not None:
-            self.dflash_proposer.clear()
         if getattr(self, "mtp_proposer", None) is not None:
             self.mtp_proposer.clear()
         close_runtime_operators = getattr(self.model, "close_runtime_operators", None)
@@ -1237,8 +1244,6 @@ class ModelRunner:
         self._startup_warmup_active = bool(active)
 
     def reset_after_warmup(self) -> None:
-        if getattr(self, "dflash_proposer", None) is not None:
-            self.dflash_proposer.clear()
         if getattr(self, "mtp_proposer", None) is not None:
             self.mtp_proposer.clear()
         reset_after_warmup = getattr(self.runtime_state, "reset_after_warmup", None)
@@ -2025,7 +2030,7 @@ class ModelRunner:
                         group=self.parallel_context.attn_tp.process_group,
                     )
                 retained_counts, accepted_inputs = commit_payload
-                self.cache_manager.commit_verify_step(
+                committed_slots = self.cache_manager.commit_verify_step(
                     seqs,
                     retained_counts,
                     accepted_inputs,
@@ -2041,7 +2046,7 @@ class ModelRunner:
                         verify_features,
                         proposal.verify_width,
                         retained_counts,
-                        accepted_inputs,
+                        committed_slots,
                     )
                 if (
                     getattr(self, "mtp_proposer", None) is not None
@@ -2234,7 +2239,12 @@ class ModelRunner:
             )
         name = "model_run_prefill" if is_prefill else "model_run_decode"
         with profiler.record(name):
-            if not is_prefill:
+            in_production = (
+                getattr(self, "cache_runtime_phase", "production") == "production"
+                and not getattr(self, "_startup_warmup_active", False)
+            )
+            dflash_capture = getattr(self, "dflash_proposer", None) is not None and in_production
+            if not is_prefill and not dflash_capture:
                 try:
                     if self.config.decode_graph and not dp_eager:
                         logits, graph_token_ids = self.decode_graph_runner.run(
@@ -2269,15 +2279,6 @@ class ModelRunner:
             # 1. 准备前向上下文
             ctx = get_context()
             input_ids, positions = self.prepare_step(seqs, is_prefill, **step_kwargs)
-            in_production = (
-                getattr(self, "cache_runtime_phase", "production") == "production"
-                and not getattr(self, "_startup_warmup_active", False)
-            )
-            dflash_capture = (
-                is_prefill
-                and getattr(self, "dflash_proposer", None) is not None
-                and in_production
-            )
             mtp_capture = (
                 is_prefill
                 and getattr(self, "mtp_proposer", None) is not None
@@ -2298,10 +2299,12 @@ class ModelRunner:
             logits = self.run_model(input_ids, positions, is_prefill)
             self._capture_prefill_final_hidden = False
             if dflash_capture and ctx.captured_hidden_states:
-                self.dflash_proposer.ingest_prefill_features(
-                    seqs,
-                    ctx.captured_hidden_states,
-                    ctx.cu_seqlens_q,
+                shared = self.draft_kv_store.extra_bytes_per_target_slot() > 0
+                self.dflash_proposer.ingest_features(
+                    seqs, ctx.captured_hidden_states,
+                    ctx.cu_seqlens_q.tolist() if is_prefill else list(range(len(seqs) + 1)),
+                    [seq.num_prefilled_tokens if is_prefill else seq.decode_input_position for seq in seqs],
+                    self.cache_manager.layer_batch_state.slot_mapping if shared else None,
                 )
             if mtp_capture and self._last_prefill_hidden is not None:
                 prefill_h = self._last_prefill_hidden

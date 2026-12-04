@@ -351,8 +351,27 @@ class DFlashDraftModelTest(unittest.TestCase):
             },
         }
 
+    def _compare_blocks(self, model, states, embeddings, positions):
+        from sparseengine.engine.cache_manager.draft_kv import RingDraftKVStore
+
+        store = RingDraftKVStore(model.kv_spec(), len(states), 32)
+        store.bind_to_cache_manager(SimpleNamespace(device=torch.device("cpu")))
+        seqs = [SimpleNamespace(seq_id=i) for i in range(len(states))]
+        singles = []
+        for i, (keys, values) in enumerate(states):
+            count = keys[0].shape[0]
+            store.write_span(i, 0, torch.arange(count), keys, values, None)
+            pad = (0, 0, 0, 0, 0, model.block_size)
+            singles.append(model.draft_block(
+                embeddings[i], positions[i], [torch.nn.functional.pad(k, pad) for k in keys],
+                [torch.nn.functional.pad(v, pad) for v in values], count,
+            ))
+        view = store.prepare_draft_attention_view(seqs, model.block_size)
+        batched = model.draft_block_batch(torch.cat(embeddings), torch.cat(positions), view)
+        return singles, batched.view(len(states), model.block_size, -1)
+
     def test_draft_block_batch_matches_single_seq_draft_block(self):
-        from sparseengine.engine.speculative.dflash import DFlashDraftModel, _DFlashSeqKV
+        from sparseengine.engine.speculative.dflash import DFlashDraftModel
 
         torch.manual_seed(7)
         cfg = self._tiny_cfg()
@@ -367,35 +386,11 @@ class DFlashDraftModelTest(unittest.TestCase):
             raw_feat = torch.randn(c_len, 2 * 64)
             pos_ctx = torch.arange(c_len, dtype=torch.long)
             k_list, v_list = model.project_context_features(raw_feat, pos_ctx)
-            st = _DFlashSeqKV(k_layers=[], v_layers=[], token_ids=[], cached_len=0, capacity=0)
-            st.ensure_capacity(
-                c_len + block_size,
-                num_layers=2,
-                num_kv_heads=2,
-                head_dim=16,
-                dtype=torch.float32,
-                device=torch.device("cpu"),
-            )
-            for l in range(2):
-                st.k_layers[l][:c_len].copy_(k_list[l])
-                st.v_layers[l][:c_len].copy_(v_list[l])
-            st.cached_len = c_len
-            states.append(st)
+            states.append((k_list, v_list))
             noise_embs.append(torch.randn(block_size, 64))
             noise_poss.append(torch.arange(c_len, c_len + block_size, dtype=torch.long))
 
-        singles = [
-            model.draft_block(
-                noise_embs[i], noise_poss[i], states[i].k_layers, states[i].v_layers, states[i].cached_len
-            )
-            for i in range(2)
-        ]
-        batched = model.draft_block_batch(
-            torch.cat(noise_embs, dim=0),
-            torch.cat(noise_poss, dim=0),
-            states,
-        ).view(2, block_size, 64)
-
+        singles, batched = self._compare_blocks(model, states, noise_embs, noise_poss)
         for i in range(2):
             self.assertTrue(
                 torch.allclose(batched[i], singles[i], atol=1e-5, rtol=1e-5),
@@ -411,7 +406,7 @@ class DFlashDraftModelTest(unittest.TestCase):
         self.assertEqual(model.rotary_emb.inv_freq.dtype, torch.float32)
 
     def test_dflash2_conv_and_candidate_selector_batch_matches_single(self):
-        from sparseengine.engine.speculative.dflash import DFlashDraftModel, _DFlashSeqKV
+        from sparseengine.engine.speculative.dflash import DFlashDraftModel
 
         torch.manual_seed(11)
         cfg = self._tiny_cfg()
@@ -442,34 +437,11 @@ class DFlashDraftModelTest(unittest.TestCase):
             k_list, v_list = model.project_context_features(
                 torch.randn(c_len, 2 * 64), torch.arange(c_len, dtype=torch.long)
             )
-            st = _DFlashSeqKV(k_layers=[], v_layers=[], token_ids=[], cached_len=0, capacity=0)
-            st.ensure_capacity(
-                c_len + block_size,
-                num_layers=2,
-                num_kv_heads=2,
-                head_dim=16,
-                dtype=torch.float32,
-                device=torch.device("cpu"),
-            )
-            for l in range(2):
-                st.k_layers[l][:c_len].copy_(k_list[l])
-                st.v_layers[l][:c_len].copy_(v_list[l])
-            st.cached_len = c_len
-            states.append(st)
+            states.append((k_list, v_list))
             noise_embs.append(torch.randn(block_size, 64))
             noise_poss.append(torch.arange(c_len, c_len + block_size, dtype=torch.long))
 
-        singles = [
-            model.draft_block(
-                noise_embs[i], noise_poss[i], states[i].k_layers, states[i].v_layers, states[i].cached_len
-            )
-            for i in range(2)
-        ]
-        batched = model.draft_block_batch(
-            torch.cat(noise_embs, dim=0),
-            torch.cat(noise_poss, dim=0),
-            states,
-        ).view(2, block_size, 64)
+        singles, batched = self._compare_blocks(model, states, noise_embs, noise_poss)
         for i in range(2):
             self.assertTrue(
                 torch.allclose(batched[i], singles[i], atol=1e-5, rtol=1e-5),

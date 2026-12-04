@@ -1,0 +1,208 @@
+"""Draft KV storage coupled to target slots or a bounded per-request ring."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+
+from sparseengine.method_registry import DraftKVBindingMode
+
+
+@dataclass(frozen=True)
+class DraftKVSpec:
+    num_layers: int
+    num_kv_heads: int
+    head_dim: int
+    dtype: torch.dtype
+    is_mla: bool = False
+    mla_dim: int = 0
+    block_size: int = 16
+    sliding_window: int | None = None
+
+    @property
+    def bytes_per_slot(self) -> int:
+        elements = self.mla_dim if self.is_mla else 2 * self.num_kv_heads * self.head_dim
+        return self.num_layers * elements * self.dtype.itemsize
+
+
+@dataclass(frozen=True)
+class DraftAttentionView:
+    k_cache: torch.Tensor
+    v_cache: torch.Tensor | None
+    page_table: torch.Tensor
+    kv_seqlens: torch.Tensor
+    write_slots: torch.Tensor
+
+
+class DraftKVStore:
+    binding_mode: DraftKVBindingMode
+    window_size: int | None = None
+
+    def __init__(self, spec: DraftKVSpec, max_batch_size: int):
+        self.spec = spec
+        self.max_batch_size = max_batch_size
+
+    def bind_to_cache_manager(self, cache_manager):
+        self.manager = cache_manager
+        self.device = cache_manager.device
+        slots = self.exact_reserved_bytes() // self.spec.bytes_per_slot
+        if self.extra_bytes_per_target_slot():
+            slots += cache_manager.config.num_kvcache_slots
+        dims = (self.spec.mla_dim,) if self.spec.is_mla else (self.spec.num_kv_heads, self.spec.head_dim)
+        self.k_cache = torch.empty(
+            (self.spec.num_layers, slots, *dims), dtype=self.spec.dtype, device=self.device
+        )
+        self.v_cache = None if self.spec.is_mla else torch.empty_like(self.k_cache)
+
+    def extra_bytes_per_target_slot(self):
+        return 0
+
+    def write_span(self, seq_id, start, positions, k_layers, v_layers, target_slots):
+        """Publish one contiguous logical span. Only accepted inputs enter this path."""
+        slots = self._write_slots(seq_id, start, positions, target_slots)
+        if slots is None:
+            return
+        size = slots.numel()
+        if size:
+            for i, keys in enumerate(k_layers):
+                self.k_cache[i].index_copy_(0, slots, keys[-size:])
+                if v_layers is not None:
+                    self.v_cache[i].index_copy_(0, slots, v_layers[i][-size:])
+
+    def write_prefill_kv(self, seqs, k_layers, v_layers, cu_seqlens_q, positions, target_slot_mapping):
+        offsets = cu_seqlens_q.tolist()
+        for seq, lo, hi in zip(seqs, offsets, offsets[1:]):
+            self.write_span(
+                seq.seq_id, seq.num_prefilled_tokens, positions[lo:hi],
+                [k[lo:hi] for k in k_layers], [v[lo:hi] for v in v_layers] if v_layers else None,
+                target_slot_mapping[lo:hi] if target_slot_mapping is not None else None,
+            )
+
+    def write_verify_committed_kv(self, seqs, k_layers, v_layers, retained_counts, positions, committed_target_slots):
+        offset = 0
+        for i, (seq, count) in enumerate(zip(seqs, retained_counts, strict=True)):
+            part = slice(offset, offset + count)
+            self.write_span(
+                seq.seq_id, seq.decode_input_position, positions[part],
+                [k[part] for k in k_layers], [v[part] for v in v_layers] if v_layers else None,
+                committed_target_slots[i] if committed_target_slots is not None else None,
+            )
+            offset += count
+
+    def prepare_draft_attention_view(self, seqs, block_size):
+        if not 0 < len(seqs) <= self.max_batch_size or not 0 < block_size <= self.spec.block_size:
+            raise ValueError("Draft batch or block exceeds the reserved scratch capacity.")
+        ids = [seq.seq_id for seq in seqs]
+        lengths = [self.context_len(sid) for sid in ids]
+        lens = torch.tensor(lengths, device=self.device, dtype=torch.int32)
+        cols = torch.arange(max(lengths) + block_size, device=self.device, dtype=torch.int32)
+        context, scratch = self._read_slots(ids, lens, cols, block_size)
+        table = torch.where(cols < lens[:, None], context, scratch)
+        write = table.gather(1, lens[:, None].long() + torch.arange(block_size, device=self.device))
+        return DraftAttentionView(self.k_cache, self.v_cache, table.int(), lens + block_size, write.flatten().long())
+
+    def can_verify_batch(self, seqs, verify_width):
+        return len(seqs) <= self.max_batch_size
+
+
+class SharedSlotDraftKVStore(DraftKVStore):
+    binding_mode = DraftKVBindingMode.SHARED_SLOTS
+
+    def exact_reserved_bytes(self):
+        return self.max_batch_size * self.spec.block_size * self.spec.bytes_per_slot
+
+    def extra_bytes_per_target_slot(self):
+        return self.spec.bytes_per_slot
+
+    def _write_slots(self, seq_id, start, positions, target_slots):
+        if target_slots is None or target_slots.numel() != positions.numel():
+            raise ValueError("Shared-slot draft writes require one target slot per token.")
+        return target_slots.long()
+
+    def has_context(self, seq_id):
+        return self.context_len(seq_id) > 0
+
+    def context_len(self, seq_id):
+        row = self.manager.seq_id_to_row.get(seq_id)
+        return int(self.manager.row_seq_lens[row]) if row is not None else 0
+
+    def _read_slots(self, ids, lens, cols, width):
+        rows = torch.tensor([self.manager.seq_id_to_row[sid] for sid in ids], device=self.device)
+        target = self.manager.buffer_req_to_token_slots
+        context = target[rows[:, None], cols.clamp_max(target.shape[1] - 1).long()]
+        base = self.manager.config.num_kvcache_slots
+        scratch = base + torch.arange(len(ids), device=self.device) * self.spec.block_size
+        return context, scratch[:, None] + (cols - lens[:, None]).clamp(0, width - 1)
+
+    def free_seq(self, seq_id):
+        pass  # Target Radix pins and reclaims both payloads at the same address.
+
+    def reset_after_warmup(self):
+        pass
+
+
+class RingDraftKVStore(DraftKVStore):
+    binding_mode = DraftKVBindingMode.BOUNDED_RING
+
+    def __init__(self, spec, max_batch_size, window_size):
+        super().__init__(spec, max_batch_size)
+        if window_size <= 0:
+            raise ValueError("Draft ring window must be positive.")
+        self.window_size = window_size
+        self.ring_cap = (window_size + spec.block_size + 63) // 64 * 64
+        self.reset_after_warmup()
+
+    def exact_reserved_bytes(self):
+        return (1 + self.max_batch_size * self.ring_cap) * self.spec.bytes_per_slot
+
+    def reset_after_warmup(self):
+        self.rows = {}
+        self.spans = {}
+        self.free_rows = list(reversed(range(self.max_batch_size)))
+
+    def free_seq(self, seq_id):
+        row = self.rows.pop(seq_id, None)
+        if row is not None:
+            self.free_rows.append(row)
+            del self.spans[seq_id]
+
+    def can_verify_batch(self, seqs, verify_width):
+        return super().can_verify_batch(seqs, verify_width) and sum(
+            seq.seq_id not in self.rows for seq in seqs
+        ) <= len(self.free_rows)
+
+    def _write_slots(self, seq_id, start, positions, target_slots):
+        if not positions.numel():
+            return None
+        if seq_id not in self.rows:
+            if not self.free_rows:
+                return None  # This request continues ordinary target decoding.
+            self.rows[seq_id] = self.free_rows.pop()
+        floor, previous_end = self.spans.get(seq_id, (start, start))
+        end = start + positions.numel()
+        floor = max(floor if previous_end == start else start, end - self.window_size)
+        self.spans[seq_id] = floor, end
+        return 1 + self.rows[seq_id] * self.ring_cap + positions[-self.window_size:].remainder(self.ring_cap)
+
+    def has_context(self, seq_id):
+        return seq_id in self.spans
+
+    def context_len(self, seq_id):
+        floor, end = self.spans.get(seq_id, (0, 0))
+        return end - floor
+
+    def _read_slots(self, ids, lens, cols, width):
+        rows = torch.tensor([self.rows[sid] for sid in ids], device=self.device)
+        starts = torch.tensor([self.spans[sid][0] for sid in ids], device=self.device)
+        slots = 1 + rows[:, None] * self.ring_cap + (starts[:, None] + cols).remainder(self.ring_cap)
+        return slots, slots
+
+
+def create_draft_kv_store(config, spec):
+    mode = config.resolved_speculative_verify_contract.default_draft_kv_binding
+    if mode is DraftKVBindingMode.SHARED_SLOTS:
+        return SharedSlotDraftKVStore(spec, config.speculative_max_batch_size)
+    if mode is DraftKVBindingMode.BOUNDED_RING:
+        window = config.speculative_draft_window_size or spec.sliding_window or min(2048, config.max_model_len)
+        return RingDraftKVStore(spec, config.speculative_max_batch_size, window)
+    raise ValueError(f"Cannot allocate draft KV for binding {mode}.")
