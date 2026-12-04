@@ -110,7 +110,7 @@ class _DraftKVStore(DraftKVStore):
             self.carry_hidden = self.k_cache.new_empty((self.max_batch_size, self.spec.carry_hidden_size))
             self._reset_carry()
         pin_memory = self.device.type != "cpu" and platforms.current_platform.supports_pin_memory()
-        self._commit_meta_host = torch.empty((self.max_batch_size, 4), dtype=torch.int32, pin_memory=pin_memory)
+        self._commit_meta_host = torch.empty((self.max_batch_size, 4), dtype=torch.int32, device="cpu", pin_memory=pin_memory)
         self._commit_meta_gpu = torch.empty((self.max_batch_size, 4), dtype=torch.int32, device=self.device)
 
     def release_cache_binding(self):

@@ -188,8 +188,8 @@ class RecurrentStateManager(VerifyParticipant):
         self.verify_conv_indices = torch.arange(max_batch, dtype=torch.int32, device=self.device)
         self.verify_has_initial = torch.ones(max_batch, dtype=torch.bool, device=self.device)
         pin_memory = self.device.type != "cpu" and platforms.current_platform.supports_pin_memory()
-        self._verify_rows_host = torch.empty((max_batch,), dtype=torch.int32, pin_memory=pin_memory)
-        self._verify_counts_host = torch.empty((max_batch,), dtype=torch.int32, pin_memory=pin_memory)
+        self._verify_rows_host = torch.empty((max_batch,), dtype=torch.int32, device="cpu", pin_memory=pin_memory)
+        self._verify_counts_host = torch.empty((max_batch,), dtype=torch.int32, device="cpu", pin_memory=pin_memory)
         self._verify_counts_gpu = torch.empty((max_batch,), dtype=torch.int32, device=self.device)
 
     def exact_verify_stage_bytes(self) -> int:
