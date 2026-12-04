@@ -246,13 +246,21 @@ class RuntimeState:
         if self.recurrent_state_manager is not None:
             if not self.recurrent_state_manager.can_verify_batch(seqs, verify_width):
                 return False
+        mixed_reclaimable = 0
         if self.prefix_cache_coordinator is not None:
             block = self.prefix_cache_coordinator.prefix_cache_block_size
             # A mixed prefix snapshots live GDN state exactly at a completed block.
             if any(seq.decode_input_position % block + verify_width > block for seq in seqs):
                 return False
+            mixed_reclaimable = self._mixed_prefix_step_reclaimable_slots()
         if self.draft_kv_store is not None and not self.draft_kv_store.can_verify_batch(seqs, verify_width):
             return False
+        if mixed_reclaimable > 0:
+            return self.cache_manager.can_verify_speculative_batch(
+                seqs,
+                verify_width,
+                extra_reclaimable_slots=mixed_reclaimable,
+            )
         return self.cache_manager.can_verify_speculative_batch(seqs, verify_width)
 
     def begin_verify_step(self, seqs, draft_tokens_batch, *, verify_width, **inputs):

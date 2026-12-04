@@ -668,3 +668,83 @@ def test_failed_draft_write_prevents_prefix_publication():
         state.commit_verify_step([SimpleNamespace(seq_id=2)], [1], [[13]], write_draft=fail)
     state.rollback_verify_step()
     assert calls == ["reclaim"]
+
+
+def test_dspark_sample_from_anchor_aligns_query_block_and_hidden_slice():
+    """Catches off-by-1 query block length and hidden slice shift for DSpark sample_from_anchor."""
+    from sparseengine.engine.cache_manager.draft_kv import RingDraftKVStore
+    from sparseengine.engine.speculative.dflash import DFlashDraftModel, DFlashProposer
+
+    vocab_size = 32
+    gamma = 4
+    for sample_from_anchor in (True, False):
+        torch.manual_seed(42)
+        cfg = {
+            "architectures": ["DSparkDraftModel"],
+            "vocab_size": vocab_size,
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 128,
+            "dspark_config": {
+                "block_size": gamma,
+                "mask_token_id": 31,
+                "target_layer_ids": [0],
+                "markov_head_type": "vanilla",
+                "markov_rank": 4,
+                "enable_confidence_head": True,
+                "sample_from_anchor": sample_from_anchor,
+            },
+        }
+        model = DFlashDraftModel(cfg, device=torch.device("cpu"), dtype=torch.float32)
+        expected_block = gamma if sample_from_anchor else gamma + 1
+        assert model.sample_from_anchor is sample_from_anchor
+        assert model.block_size == expected_block
+
+        store = RingDraftKVStore(model.kv_spec(), 1, 16)
+        store.bind_to_cache_manager(SimpleNamespace(device=torch.device("cpu")))
+        embed = torch.nn.Embedding(vocab_size, 16)
+        lm_head = torch.nn.Linear(16, vocab_size, bias=False)
+        proposer = DFlashProposer(
+            draft_model=model,
+            store=store,
+            embed_tokens=embed,
+            lm_head=lm_head,
+            num_speculative_tokens=gamma,
+            device=torch.device("cpu"),
+        )
+        assert proposer.num_speculative_tokens == gamma
+
+        seq = SimpleNamespace(
+            seq_id=1,
+            max_tokens=32,
+            num_completion_tokens=1,
+            is_recompute_decode=False,
+            decode_input_token=7,
+            decode_input_position=3,
+        )
+        k_ctx = [torch.randn(3, 2, 8)]
+        v_ctx = [torch.randn(3, 2, 8)]
+        store.write_span(1, 0, torch.arange(3), k_ctx, v_ctx, None)
+
+        proposal = proposer.propose([seq])
+        assert proposal is not None
+        assert len(proposal.draft_tokens[0]) == gamma
+
+        # Independent oracle: run draft_block_batch directly and check start_col alignment.
+        with torch.no_grad():
+            ids = torch.full((1, expected_block), 31, dtype=torch.long)
+            ids[0, 0] = 7
+            pos = torch.arange(3, 3 + expected_block, dtype=torch.long)
+            view = store.prepare_draft_attention_view([seq], expected_block)
+            full_hidden = model.draft_block_batch(embed(ids.flatten()), pos, view).reshape(1, expected_block, 16)
+            start_col = 0 if sample_from_anchor else 1
+            expected_logits = torch.nn.functional.linear(
+                full_hidden[:, start_col : start_col + gamma], lm_head.weight
+            )
+            expected_tokens, _ = model.markov_head(expected_logits, torch.tensor([7]))
+        assert proposal.draft_tokens[0] == expected_tokens[0].tolist()

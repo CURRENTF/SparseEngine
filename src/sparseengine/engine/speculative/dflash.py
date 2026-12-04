@@ -541,9 +541,15 @@ class DFlashDraftModel(nn.Module):
         self.head_dim = int(cfg.get("head_dim", self.hidden_size // self.num_attention_heads))
         self.rms_norm_eps = float(cfg.get("rms_norm_eps", 1e-6))
         self.attention_bias = bool(cfg.get("attention_bias", False))
+        self.is_dspark = bool(dspark)
+        self.sample_from_anchor = (
+            bool(dflash_cfg.get("sample_from_anchor", cfg.get("sample_from_anchor", True)))
+            if dspark
+            else False
+        )
         self.block_size = int(dflash_cfg.get("block_size", cfg.get("block_size", 16)))
-        if dspark:
-            self.block_size += 1  # DSpark stores gamma, excluding the anchor.
+        if dspark and not self.sample_from_anchor:
+            self.block_size += 1  # Non-anchor DSpark adds one leading anchor slot beyond gamma.
         self.mask_token_id = int(dflash_cfg["mask_token_id"])
         self.target_layer_ids = tuple(int(i) for i in dflash_cfg["target_layer_ids"])
         self.max_position_embeddings = int(cfg.get("max_position_embeddings", 40960))
@@ -779,8 +785,13 @@ class DFlashProposer:
         self.lm_head = lm_head
         self.device = device
         self.block_size = int(draft_model.block_size)
+        max_draft_tokens = (
+            self.block_size
+            if getattr(draft_model, "sample_from_anchor", False)
+            else self.block_size - 1
+        )
         self.num_speculative_tokens = min(
-            int(num_speculative_tokens), self.block_size - 1
+            int(num_speculative_tokens), max_draft_tokens
         )
         self.confidence_scheduler = confidence_scheduler
         self.store = store
@@ -839,7 +850,9 @@ class DFlashProposer:
         hidden = self.draft_model.draft_block_batch(
             self.embed_tokens(ids.flatten()), (positions[:, None] + self._block_offsets).flatten(), view
         ).reshape(size, self.block_size, -1)
-        draft_hidden = hidden[:, 1:1 + max(count for _, _, count in eligible)]
+        max_count = max(count for _, _, count in eligible)
+        start_col = 0 if getattr(self.draft_model, "sample_from_anchor", False) else 1
+        draft_hidden = hidden[:, start_col : start_col + max_count]
         logits = F.linear(draft_hidden, self.lm_head.weight)
         use_conf = self.confidence_scheduler is not None and self.confidence_scheduler.enabled
         selector = self.draft_model.candidate_selector

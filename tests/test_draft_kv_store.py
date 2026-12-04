@@ -96,3 +96,91 @@ def test_mtp_prefix_slots_reuse_shifted_latents_and_reset_hidden_carry():
     )
     store.reset_after_warmup()
     assert store.previous_hidden(second.seq_id, 6) is None
+
+
+def test_verify_capacity_reclaims_saturated_radix_prefix_slots():
+    """Catches permanent speculative bypass when Radix prefix blocks fill all free slots."""
+    import numpy as np
+    from sparseengine.engine.speculative.verify_runner import VerifyGraphBuffers
+
+    manager = _make_standard_manager_for_prefix(block_size=4)
+    manager.row_logical_lens = np.zeros((2,), dtype=np.int32)
+    manager._seq_prefix_cached_cursor = {}
+    manager._num_free_slots = 12
+    manager.config.num_kvcache_slots = 12
+    manager.free_slots_stack = torch.arange(12, dtype=torch.int32)
+
+    # Cache an 8-token completed sequence so 8 slots sit in evictable Radix blocks.
+    cached = Sequence([10, 11, 12, 13, 14, 15, 16, 17])
+    cached_slots = manager._allocate(cached.seq_id, 8)
+    manager._record_prefix_materialization(cached, cached.token_ids, cached_slots)
+    manager.on_forward_end([cached], is_prefill=True)
+    manager.free_seq(cached.seq_id)
+
+    # Active sequence consumes the remaining 4 slots -> raw free slots = 0!
+    active = Sequence([1, 2, 3, 4])
+    active_slots = manager._allocate(active.seq_id, 4)
+    manager._record_prefix_materialization(active, active.token_ids, active_slots)
+    manager.on_forward_end([active], is_prefill=True)
+    active.append_token(99)
+    assert manager.num_free_slots == 0
+
+    # Unpinned cached prefix holds 8 reclaimable slots -> verify_width=4 MUST be allowed.
+    assert manager.can_verify_speculative_batch([active], verify_width=4)
+    assert not manager.can_verify_speculative_batch([active], verify_width=9)
+
+    buf = VerifyGraphBuffers.allocate(
+        batch_capacity=1, verify_width=4, device=torch.device("cpu"), pin_memory=False
+    )
+    manager.prepare_verify_graph_step(
+        [active],
+        [[5, 6, 7]],
+        verify_width=4,
+        input_ids=buf.input_ids,
+        positions=buf.positions,
+        slot_mapping=buf.slot_mapping,
+        context_lens=buf.context_lens,
+        req_indices=buf.req_indices,
+        active_mask=buf.active_mask,
+        host_input_ids=buf.host_input_ids,
+        host_positions=buf.host_positions,
+        host_context_lens=buf.host_context_lens,
+        host_req_indices=buf.host_req_indices,
+        host_active_mask=buf.host_active_mask,
+        publish_slots_outside_graph=True,
+    )
+    # Commit 2 retained slots (reject 2) -> the 2 rejected slots must return to free pool.
+    committed = manager.commit_verify_step([active], [2], [[4, 5]])
+    assert len(committed) == 1 and int(committed[0].numel()) == 2
+    assert manager.num_free_slots == 2
+    assert int(manager.row_seq_lens[manager.seq_id_to_row[active.seq_id]]) == 6
+
+    # Once remaining cached block is also evicted/consumed, pinned active block cannot be evicted.
+    manager._take_device_slots(6)  # takes 2 free + evicts remaining 4-slot cached block
+    assert manager.num_free_slots == 0
+    assert not manager.can_verify_speculative_batch([active], verify_width=4)
+
+
+def test_runtime_state_verify_capacity_counts_mixed_prefix_reclaimable_slots():
+    """Catches mixed GDN+Radix prefix coordinator saturation bypassing speculative verify."""
+    import numpy as np
+    from sparseengine.engine.runtime_state import RuntimeState
+
+    manager = _make_standard_manager_for_prefix(block_size=4)
+    manager.prefix_cache = None  # Mixed mode delegates Radix storage to coordinator.
+    manager.enable_prefix_caching = False
+    manager.row_logical_lens = np.zeros((2,), dtype=np.int32)
+    manager._num_free_slots = 4
+    manager.free_slots_stack = torch.arange(4, dtype=torch.int32)
+    seq = Sequence([1, 2, 3, 4])
+    manager._allocate(seq.seq_id, 4)
+    seq.append_token(99)
+    assert manager.num_free_slots == 0
+
+    coordinator = SimpleNamespace(
+        prefix_cache_block_size=16,
+        step_reclaimable_slots=lambda: 8,
+    )
+    state = RuntimeState(SimpleNamespace(), manager, prefix_cache_coordinator=coordinator)
+    assert state.can_verify_speculative_batch([seq], verify_width=4)
+    assert not state.can_verify_speculative_batch([seq], verify_width=9)

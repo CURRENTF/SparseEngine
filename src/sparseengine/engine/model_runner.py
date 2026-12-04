@@ -760,7 +760,7 @@ class ModelRunner:
                 verify_width=verify_width,
                 context_capacity=int(runtime_config.max_model_len),
                 capture_hidden_layer_ids=capture_layers,
-                graph_pool=None,
+                graph_pool=self.cuda_graph_pool,
             )
         release_unused_device_memory(self.platform)
         after_runtime = DeviceMemorySnapshot.capture(self.platform, self.device)

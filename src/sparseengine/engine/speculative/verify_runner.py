@@ -118,6 +118,7 @@ class SpeculativeVerifyGraphRunner:
             if capture_hidden_layer_ids
             else None
         )
+        self._initial_graph_pool = graph_pool
         self.graph_pool = graph_pool
         self.platform = platforms.current_platform
         self._graphs: dict[VerifyGraphKey, VerifyGraphState] = {}
@@ -288,6 +289,8 @@ class SpeculativeVerifyGraphRunner:
             with torch.cuda.graph(graph, pool=self.graph_pool, stream=stream):
                 logits, hidden, features = self._run_graph_body(state)
             stream.synchronize()
+            if self.graph_pool is None:
+                self.graph_pool = graph.pool()
             state.graph = graph
             state.logits = logits
             state.hidden_states = hidden
@@ -321,3 +324,4 @@ class SpeculativeVerifyGraphRunner:
             state.captured_features = None
             state.keepalive.clear()
         self._graphs.clear()
+        self.graph_pool = self._initial_graph_pool

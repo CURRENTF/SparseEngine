@@ -1405,12 +1405,20 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
         self,
         seqs: list[Sequence],
         verify_width: int,
+        *,
+        extra_reclaimable_slots: int = 0,
     ) -> bool:
         """Check whether all sequences can safely allocate ``verify_width`` slots."""
         if not seqs or verify_width <= 1:
             return False
         needed_slots = len(seqs) * int(verify_width)
-        if self._num_free_slots < needed_slots:
+        base_free = int(self._num_free_slots) + max(0, int(extra_reclaimable_slots))
+        available_slots = base_free
+        if available_slots < needed_slots:
+            available_slots = base_free + self._prefix_immediately_evictable_slots()
+        if available_slots < needed_slots:
+            available_slots = base_free + self._prefix_step_reclaimable_slots()
+        if available_slots < needed_slots:
             return False
         max_cols = int(self.buffer_req_to_token_slots.shape[1])
         for seq in seqs:
