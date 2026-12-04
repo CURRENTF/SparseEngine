@@ -190,6 +190,7 @@ class SnapKVCacheManager(CacheManager):
             tuple[int, int],
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         ] = {}
+        self._verify_layer_ids = None
         self._pending_verify_allocation = None
         self._prefill_attn_score_accumulators: dict[tuple[int, int], torch.Tensor] = {}
         self._prefill_context_lens_cpu_by_layer: dict[int, tuple[int, ...]] = {}
@@ -3822,6 +3823,10 @@ class SnapKVCacheManager(CacheManager):
         key = (int(graph_batch_size), int(verify_width))
         buffers = self._verify_static_buffers.get(key)
         if buffers is None:
+            if self._verify_layer_ids is None:
+                self._verify_layer_ids = torch.tensor(
+                    self.kv_transformer_layer_indices(), dtype=torch.int32, device=self.device
+                )
             b, w = key
             pin_memory = bool(
                 self.device.type != "cpu" and device_runtime.supports_pin_memory()
@@ -4046,23 +4051,13 @@ class SnapKVCacheManager(CacheManager):
         verify_width: int,
     ) -> None:
         del context_lens, slot_mapping
-        from sparseengine.kernels.triton.decode_graph_metadata import (
-            publish_verify_graph_slots,
-        )
+        from sparseengine.kernels.triton.sparse_decode_graph_metadata import publish_uniform_sparse_verify_graph_slots
 
-        graph_batch_size = int(req_indices.numel())
-        layer_slot_mapping, layer_context_lens, layer_req_indices, _, _ = (
-            self._get_verify_static_buffers(graph_batch_size, int(verify_width))
+        slots, lengths, rows, _, _ = self._get_verify_static_buffers(req_indices.numel(), verify_width)
+        publish_uniform_sparse_verify_graph_slots(
+            self.buffer_req_to_token_slots_tensor, self._verify_layer_ids, slots, rows, lengths,
+            active_mask, verify_width,
         )
-        for layer_id in self.kv_transformer_layer_indices():
-            publish_verify_graph_slots(
-                self.buffer_req_to_token_slots[layer_id],
-                layer_req_indices[layer_id],
-                layer_context_lens[layer_id],
-                layer_slot_mapping[layer_id],
-                active_mask,
-                verify_width=int(verify_width),
-            )
 
     @torch.no_grad()
     def commit_verify_step(

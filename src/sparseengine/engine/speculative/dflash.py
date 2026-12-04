@@ -17,6 +17,7 @@ from sparseengine.engine.speculative.protocol import (
     SpeculativeProposal,
     VerificationOutcome,
 )
+from sparseengine.operators.draft_attention import prepare_draft_attention
 from sparseengine.utils.log import logger
 
 
@@ -259,7 +260,7 @@ class _DFlashAttention(nn.Module):
         block_size: int,
         cos_noise: torch.Tensor,
         sin_noise: torch.Tensor,
-        fa3_kernel=None,
+        paged_attention,
     ) -> torch.Tensor:
         """Batched QKV/O projections with per-seq zero-copy non-causal attention."""
         bsz = view.kv_seqlens.shape[0]
@@ -281,17 +282,16 @@ class _DFlashAttention(nn.Module):
         v_cache = view.v_cache[layer_idx]
         k_cache.index_copy_(0, view.write_slots, k_noise)
         v_cache.index_copy_(0, view.write_slots, v_noise)
-        cols = torch.arange(view.page_table.shape[1], device=q.device)
-        valid = cols < view.kv_seqlens[:, None]
-        if self.sliding_window is not None:
-            valid &= cols >= (view.kv_seqlens[:, None] - block_size - self.sliding_window)
-        slots = torch.where(valid, view.page_table, view.page_table[:, :1]).long()
-        attn_out = F.scaled_dot_product_attention(
-            q.view(bsz, block_size, self.num_heads, self.head_dim).transpose(1, 2),
-            k_cache[slots].transpose(1, 2), v_cache[slots].transpose(1, 2),
-            attn_mask=valid[:, None, None, :], enable_gqa=self.num_heads != self.num_kv_heads,
-            scale=self.scaling,
-        ).transpose(1, 2)
+        table, lengths = view.page_table, view.kv_seqlens
+        if self.sliding_window is not None and table.shape[1] > self.sliding_window + block_size:
+            limit = self.sliding_window + block_size
+            starts = (lengths - limit).clamp_min(0)
+            cols = starts[:, None] + torch.arange(limit, device=q.device)
+            table = table.gather(1, cols.long())
+            lengths = lengths.clamp_max(limit)
+        attn_out = paged_attention(
+            q.view(bsz, block_size, self.num_heads, self.head_dim), k_cache, v_cache, table, lengths,
+        )
         return self.o_proj(attn_out.reshape(total_q, -1))
 
 
@@ -493,7 +493,7 @@ class _DFlashDecoderLayer(nn.Module):
         block_size: int,
         cos_noise: torch.Tensor,
         sin_noise: torch.Tensor,
-        fa3_kernel=None,
+        paged_attention,
     ) -> torch.Tensor:
         bsz = view.kv_seqlens.shape[0]
         residual = hidden_states
@@ -511,7 +511,7 @@ class _DFlashDecoderLayer(nn.Module):
             block_size,
             cos_noise,
             sin_noise,
-            fa3_kernel=fa3_kernel,
+            paged_attention=paged_attention,
         )
         if attn_dyn is not None and self.attention_conv is not None:
             hidden_states = self.attention_conv.finish(
@@ -616,24 +616,7 @@ class DFlashDraftModel(nn.Module):
         self.rotary_emb.ensure_fp32(device)
         self.eval()
 
-        # Bind Hopper FA3 kernel when available for sub-millisecond non-causal GQA.
-        self._fa3_kernel = None
-        if device.type == "cuda":
-            try:
-                from sparseengine.kernels.external.sgl.fa3 import (
-                    SglFa3DecodeKernel,
-                    sgl_fa3_device_support,
-                )
-
-                ok, _ = sgl_fa3_device_support(device.index or 0)
-                if ok:
-                    self._fa3_kernel = SglFa3DecodeKernel(
-                        device=device,
-                        max_batch_size=32,
-                        softmax_scale=self.head_dim ** -0.5,
-                    )
-            except Exception:
-                self._fa3_kernel = None
+        self.paged_attention = prepare_draft_attention(device, dtype, self.head_dim)
 
         self._cu_q_block = torch.tensor(
             [0, self.block_size], dtype=torch.int32, device=device
@@ -687,13 +670,13 @@ class DFlashDraftModel(nn.Module):
         model.rotary_emb.ensure_fp32(device)
         model.fuse_projections()
         logger.info(
-            "Loaded DFlash draft model from {}: layers={} block_size={} target_layers={} mask_token_id={} fa3={}",
+            "Loaded DFlash draft model from {}: layers={} block_size={} target_layers={} mask_token_id={} attention={}",
             root,
             model.num_hidden_layers,
             model.block_size,
             list(model.target_layer_ids),
             model.mask_token_id,
-            model._fa3_kernel is not None,
+            model.paged_attention.__name__,
         )
         return model
 
@@ -739,7 +722,7 @@ class DFlashDraftModel(nn.Module):
                 cached_len,
                 cos_noise,
                 sin_noise,
-                fa3_kernel=self._fa3_kernel,
+                fa3_kernel=None,
                 cu_q=cu_q,
                 cu_k=self._cu_k_scratch,
             )
@@ -764,7 +747,7 @@ class DFlashDraftModel(nn.Module):
         cos_noise, sin_noise = self.rotary_emb(noise_position_ids, dtype=hidden.dtype)
         for idx, layer in enumerate(self.layers):
             hidden = layer.forward_batch(
-                hidden, view, idx, block_size, cos_noise, sin_noise, fa3_kernel=self._fa3_kernel,
+                hidden, view, idx, block_size, cos_noise, sin_noise, paged_attention=self.paged_attention,
             )
         return self.norm(hidden)
 
