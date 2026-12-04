@@ -90,8 +90,7 @@ class SpeculativeVerifyGraphRunner:
     def __init__(
         self,
         *,
-        cache_manager,
-        recurrent_state_manager,
+        runtime_state,
         sparse_controller,
         run_verify_model: Callable[
             [torch.Tensor, torch.Tensor, bool],
@@ -103,8 +102,8 @@ class SpeculativeVerifyGraphRunner:
         capture_hidden_layer_ids: tuple[int, ...] | None = None,
         graph_pool=None,
     ) -> None:
-        self.cache_manager = cache_manager
-        self.recurrent_state_manager = recurrent_state_manager
+        self.runtime_state = runtime_state
+        self.cache_manager = runtime_state.cache_manager
         self.sparse_controller = sparse_controller
         self.run_verify_model = run_verify_model
         self.capture_sizes = sorted(set(int(s) for s in capture_sizes if int(s) > 0))
@@ -176,7 +175,7 @@ class SpeculativeVerifyGraphRunner:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         buf = state.buffers
         self.cache_manager.set_decode_static_max_context_len(state.context_capacity)
-        input_ids, positions = self.cache_manager.prepare_verify_graph_step(
+        input_ids, positions = self.runtime_state.begin_verify_step(
             seqs,
             draft_tokens_batch,
             verify_width=state.key.verify_width,
@@ -199,7 +198,7 @@ class SpeculativeVerifyGraphRunner:
             cu_seqlens_q=buf.cu_seqlens_q,
             cache_manager=self.cache_manager,
             seqs=seqs,
-            recurrent_state_manager=self.recurrent_state_manager,
+            recurrent_state_manager=self.runtime_state.recurrent_state_manager,
             verify_width=state.key.verify_width,
             capture_hidden_layer_ids=self.capture_hidden_layer_ids,
         )
@@ -216,7 +215,7 @@ class SpeculativeVerifyGraphRunner:
         ctx = get_context()
         if self.capture_hidden_layer_ids:
             ctx.captured_hidden_states = []
-        self.cache_manager.prepare_verify_graph_in(
+        self.runtime_state.prepare_verify_graph_in(
             req_indices=buf.req_indices,
             context_lens=buf.context_lens,
             slot_mapping=buf.slot_mapping,

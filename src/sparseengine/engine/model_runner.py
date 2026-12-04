@@ -588,6 +588,17 @@ class ModelRunner:
         )
         profiling_config = copy.copy(config)
         profiling_config.startup_cache_phase = "profiling"
+        # Draft storage binds only to the production allocator. Mixed prefix profiling
+        # needs room for a recurrent snapshot in addition to the temporary KV pool.
+        profiling_config.draft_kv_bytes_per_shared_slot = 0
+        if self.recurrent_state_manager is not None and config.resolved_prefix_cache_mode == "radix":
+            profiling_config.prefix_cache_requested_max_blocks = 1
+            self.profiling_kv_budget_bytes += self.recurrent_state_manager.bytes_per_row
+            self.profiling_kv_budget_bytes = max(
+                self.profiling_kv_budget_bytes,
+                profiling_kv_budget_bytes(config, config.prefix_cache_block_size)
+                + self.recurrent_state_manager.bytes_per_row,
+            )
         self._build_cache_runtime(
             profiling_config,
             allocation_budget_bytes=self.profiling_kv_budget_bytes,
@@ -721,8 +732,7 @@ class ModelRunner:
                 else None
             )
             self.verify_graph_runner = SpeculativeVerifyGraphRunner(
-                cache_manager=self.cache_manager,
-                recurrent_state_manager=self.recurrent_state_manager,
+                runtime_state=self.runtime_state,
                 sparse_controller=self.sparse_controller,
                 run_verify_model=self.run_verify_model,
                 capture_sizes=verify_capture_sizes,
@@ -1956,7 +1966,7 @@ class ModelRunner:
                     replay_after_capture=False,
                 )
             finally:
-                self.cache_manager.rollback_verify_step()
+                self.runtime_state.rollback_verify_step()
                 reset_context()
 
     @torch.inference_mode()
@@ -2030,13 +2040,13 @@ class ModelRunner:
                         group=self.parallel_context.attn_tp.process_group,
                     )
                 retained_counts, accepted_inputs = commit_payload
-                committed_slots = self.cache_manager.commit_verify_step(
+                committed_slots = self.runtime_state.commit_verify_step(
                     seqs,
                     retained_counts,
                     accepted_inputs,
                 )
                 committed = True
-                self._post_sparse_forward(seqs, is_prefill=False)
+                self.sparse_controller.post_forward(seqs, False)
                 if (
                     getattr(self, "dflash_proposer", None) is not None
                     and verify_features is not None
@@ -2064,7 +2074,7 @@ class ModelRunner:
                 return outcomes if self.parallel_context.attn_tp_rank == 0 else None
             finally:
                 if not committed:
-                    self.cache_manager.rollback_verify_step()
+                    self.runtime_state.rollback_verify_step()
                 reset_context()
 
     def _forward_dp_idle(self) -> None:

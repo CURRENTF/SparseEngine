@@ -130,6 +130,7 @@ class RuntimeState:
     ):
         self.config = config
         self.draft_kv_store = None
+        self._verify_batch = None
         self.cache_manager = cache_manager
         self.recurrent_state_manager = recurrent_state_manager
         self.prefix_cache_coordinator = prefix_cache_coordinator
@@ -230,15 +231,82 @@ class RuntimeState:
             to_boundary = block_size
         return int(min(remaining, to_boundary))
 
-    def _evict_mixed_prefix_for_step(self, seqs: list[Sequence], is_prefill: bool) -> None:
+    def _evict_mixed_prefix_for_step(self, seqs: list[Sequence], is_prefill: bool, width: int = 1) -> None:
         if self.prefix_cache_coordinator is None:
             return
-        needed = self._step_required_slots(seqs, is_prefill)
+        needed = self._step_required_slots(seqs, is_prefill) * width
         if needed <= 0:
             return
         free = int(getattr(self.cache_manager, "num_free_slots"))
         if free < needed:
             self.prefix_cache_coordinator.evict_for_slots(needed - free)
+
+    def can_verify_speculative_batch(self, seqs, verify_width):
+        if self.recurrent_state_manager is not None:
+            if not self.recurrent_state_manager.can_verify_batch(seqs, verify_width):
+                return False
+        if self.prefix_cache_coordinator is not None:
+            block = self.prefix_cache_coordinator.prefix_cache_block_size
+            # A mixed prefix snapshots live GDN state exactly at a completed block.
+            if any(seq.decode_input_position % block + verify_width > block for seq in seqs):
+                return False
+        if self.draft_kv_store is not None and not self.draft_kv_store.can_verify_batch(seqs, verify_width):
+            return False
+        return self.cache_manager.can_verify_speculative_batch(seqs, verify_width)
+
+    def begin_verify_step(self, seqs, draft_tokens_batch, *, verify_width, **inputs):
+        if self._verify_batch is not None:
+            raise RuntimeError("Previous verify transaction is still active.")
+        self._verify_batch = ([seq.seq_id for seq in seqs], verify_width)
+        try:
+            self._evict_mixed_prefix_for_step(seqs, False, verify_width)
+            result = self.cache_manager.prepare_verify_graph_step(
+                seqs, draft_tokens_batch, verify_width=verify_width, **inputs
+            )
+            if self.recurrent_state_manager is not None:
+                self.recurrent_state_manager.begin_verify(
+                    seqs, verify_width=verify_width, graph_batch_size=inputs["req_indices"].numel(),
+                    device=inputs["req_indices"].device,
+                )
+            return result
+        except BaseException:
+            self.rollback_verify_step()
+            raise
+
+    def prepare_verify_graph_in(self, **inputs):
+        self.cache_manager.prepare_verify_graph_in(**inputs)
+
+    def commit_verify_step(self, seqs, retained_counts, accepted_input_tokens):
+        if self._verify_batch is None:
+            raise RuntimeError("No pending verify transaction.")
+        ids, width = self._verify_batch
+        if ids != [seq.seq_id for seq in seqs] or len(retained_counts) != len(ids):
+            raise ValueError("Verify commit batch changed.")
+        for count, tokens in zip(retained_counts, accepted_input_tokens, strict=True):
+            if not 1 <= count <= width or len(tokens) != count:
+                raise ValueError("Accepted inputs must match the retained verify span.")
+        slots = self.cache_manager.commit_verify_step(seqs, retained_counts, accepted_input_tokens)
+        if self.recurrent_state_manager is not None:
+            self.recurrent_state_manager.commit_verify(seqs, retained_counts)
+        if self.prefix_cache_coordinator is not None:
+            try:
+                self.prefix_cache_coordinator.record_verify_tokens(seqs, accepted_input_tokens)
+                self.prefix_cache_coordinator.commit_pending_blocks(seqs)
+            finally:
+                self.prefix_cache_coordinator.finish_step()
+        self.cache_manager.on_forward_end(seqs, False)
+        self._verify_batch = None
+        return slots
+
+    def rollback_verify_step(self):
+        if self._verify_batch is None:
+            return
+        try:
+            self.cache_manager.rollback_verify_step()
+        finally:
+            self._verify_batch = None
+            if self.recurrent_state_manager is not None:
+                self.recurrent_state_manager.rollback_verify()
 
     def prepare_step(self, seqs: list[Sequence], is_prefill: bool):
         if is_prefill and self.prefix_cache_coordinator is not None:

@@ -18,11 +18,11 @@ class SpeculativeController:
         *,
         proposer: DraftProposer,
         max_batch_size: int,
-        cache_manager,
+        runtime_state,
     ) -> None:
         self.proposer = proposer
         self.max_batch_size = int(max_batch_size)
-        self.cache_manager = cache_manager
+        self.runtime_state = runtime_state
         self.stats = SpeculativeStats()
 
     @property
@@ -42,7 +42,7 @@ class SpeculativeController:
             ):
                 self.stats.bypass_steps += 1
                 return None
-        if not self.cache_manager.can_verify_speculative_batch(seqs, self.verify_width):
+        if not self.runtime_state.can_verify_speculative_batch(seqs, self.verify_width):
             self.stats.bypass_steps += 1
             return None
         proposal = self.proposer.propose(seqs)

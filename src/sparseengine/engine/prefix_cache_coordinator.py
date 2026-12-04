@@ -330,6 +330,12 @@ class PrefixCacheCoordinator(RadixPrefixRuntime):
             else:
                 self._record_tokens(seq, [seq.decode_input_token])
 
+    def record_verify_tokens(self, seqs, accepted_inputs):
+        if self.prefix_cache is not None:
+            for seq, tokens in zip(seqs, accepted_inputs, strict=True):
+                if seq.seq_id not in self.capacity_limited_seq_ids:
+                    self._record_tokens(seq, tokens)
+
     def finish_step(self) -> None:
         self._prefix_offload_step_h2d_operations.clear()
 

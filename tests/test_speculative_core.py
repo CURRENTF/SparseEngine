@@ -608,3 +608,22 @@ class MTPProposerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_verify_begin_failure_releases_all_participants():
+    import pytest
+    from sparseengine.engine.runtime_state import RuntimeState
+
+    calls = []
+    def fail(*args, **kwargs):
+        raise RuntimeError("recurrent staging failed")
+    manager = SimpleNamespace(
+        prepare_verify_graph_step=lambda *args, **kwargs: calls.append("allocate"),
+        rollback_verify_step=lambda: calls.append("reclaim"),
+    )
+    recurrent = SimpleNamespace(begin_verify=fail, rollback_verify=lambda: calls.append("release"))
+    state = RuntimeState(SimpleNamespace(), manager, recurrent)
+    with pytest.raises(RuntimeError, match="staging failed"):
+        state.begin_verify_step([SimpleNamespace(seq_id=4)], [[3]], verify_width=2, req_indices=torch.tensor([0]))
+    state.rollback_verify_step()
+    assert calls == ["allocate", "reclaim", "release"]

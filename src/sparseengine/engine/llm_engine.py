@@ -393,7 +393,7 @@ class LLMEngine:
         self._speculative_controller = SpeculativeController(
             proposer=proposer,
             max_batch_size=int(self.config.speculative_max_batch_size),
-            cache_manager=self.model_runner.cache_manager,
+            runtime_state=self.model_runner.runtime_state,
         )
         logger.info(
             "Speculative decoding enabled: method={} num_draft_tokens={} max_batch_size={} confidence_scheduling={}.",
