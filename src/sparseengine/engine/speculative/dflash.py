@@ -858,21 +858,38 @@ class _DFlashSeqKV:
     ) -> None:
         if needed <= self.capacity and self.k_layers:
             return
-        new_cap = max(needed, max(self.capacity * 2, 1024))
-        new_k = [
-            torch.empty((new_cap, num_kv_heads, head_dim), dtype=dtype, device=device)
-            for _ in range(num_layers)
-        ]
-        new_v = [
-            torch.empty((new_cap, num_kv_heads, head_dim), dtype=dtype, device=device)
-            for _ in range(num_layers)
-        ]
-        if self.cached_len > 0 and self.k_layers:
-            for l in range(num_layers):
-                new_k[l][: self.cached_len].copy_(self.k_layers[l][: self.cached_len])
-                new_v[l][: self.cached_len].copy_(self.v_layers[l][: self.cached_len])
-        self.k_layers = new_k
-        self.v_layers = new_v
+        if needed <= 4096:
+            new_cap = max(1024, self.capacity * 2)
+            while new_cap < needed:
+                new_cap *= 2
+            new_cap = min(new_cap, 4096) if needed <= 4096 else new_cap
+        else:
+            # Grow in bounded 2048-token chunks at long contexts instead of 2x doubling
+            # (which would over-allocate 32K -> 64K per sequence under high concurrency).
+            step = 2048
+            new_cap = ((needed + step - 1) // step) * step
+
+        had_existing = bool(self.k_layers)
+        if not had_existing:
+            self.k_layers = []
+            self.v_layers = []
+        # Reallocate one layer at a time so transient peak memory is 1 layer, not all layers.
+        for l in range(num_layers):
+            nk = torch.empty((new_cap, num_kv_heads, head_dim), dtype=dtype, device=device)
+            if had_existing:
+                if self.cached_len > 0:
+                    nk[: self.cached_len].copy_(self.k_layers[l][: self.cached_len])
+                self.k_layers[l] = nk
+            else:
+                self.k_layers.append(nk)
+
+            nv = torch.empty((new_cap, num_kv_heads, head_dim), dtype=dtype, device=device)
+            if had_existing:
+                if self.cached_len > 0:
+                    nv[: self.cached_len].copy_(self.v_layers[l][: self.cached_len])
+                self.v_layers[l] = nv
+            else:
+                self.v_layers.append(nv)
         self.capacity = new_cap
 
 
@@ -945,6 +962,15 @@ class _DFlashPrefixKVCache:
         if key in self._entries:
             self._entries.move_to_end(key)
             return
+        # Evict BEFORE cloning so resident prefix-cache memory never spikes above budget.
+        while self._entries and (
+            len(self._entries) >= self._max_entries
+            or self._total_tokens + state.cached_len > self._max_total_tokens
+        ):
+            _, evicted = self._entries.popitem(last=False)
+            self._total_tokens -= evicted.cached_len
+            evicted.k_layers.clear()
+            evicted.v_layers.clear()
         self._entries[key] = _DFlashSeqKV(
             k_layers=[k[: state.cached_len].clone() for k in state.k_layers],
             v_layers=[v[: state.cached_len].clone() for v in state.v_layers],
@@ -953,12 +979,6 @@ class _DFlashPrefixKVCache:
             capacity=state.cached_len,
         )
         self._total_tokens += state.cached_len
-        while self._entries and (
-            len(self._entries) > self._max_entries
-            or self._total_tokens > self._max_total_tokens
-        ):
-            _, evicted = self._entries.popitem(last=False)
-            self._total_tokens -= evicted.cached_len
 
 
 class DFlashProposer:
@@ -1012,9 +1032,9 @@ class DFlashProposer:
             * bytes_per_elem
         )
         prefix_tokens = int(self._prefix_cache._max_total_tokens)
-        active_tokens = int(max_batch_size) * min(int(max_model_len), 8192)
-        # Include 1.5x slack for geometric buffer growth + verify CUDA Graph pools.
-        return int((prefix_tokens + active_tokens) * bytes_per_token * 1.5)
+        active_tokens = int(max_batch_size) * int(max_model_len)
+        # Bounded 2048-token chunked growth needs ~15% slack plus 512 MiB for verify CUDA Graphs.
+        return int((prefix_tokens + active_tokens) * bytes_per_token * 1.15) + (512 * 1024 * 1024)
 
     def _append_kv_inplace(
         self,
@@ -1051,8 +1071,9 @@ class DFlashProposer:
         """Update per-sequence DFlash context KV from newly prefilled target hidden states."""
         if not seqs or not captured_layers:
             return
-        concat_hidden = torch.cat(captured_layers, dim=-1)  # [total_q, num_taps * H]
         cu = cu_seqlens_q.tolist()
+        proj_chunk = 4096
+        kv_dtype = captured_layers[0].dtype
         for idx, seq in enumerate(seqs):
             start_q = int(cu[idx])
             end_q = int(cu[idx + 1])
@@ -1076,15 +1097,30 @@ class DFlashProposer:
                 self._seq_kv[seq_id] = state
 
             chunk_start_pos = int(seq.num_prefilled_tokens)
-            pos_ids = torch.arange(
-                chunk_start_pos,
-                chunk_start_pos + chunk_len,
-                dtype=torch.long,
+            # Pre-size once for the whole sequence chunk to avoid repeated reallocations.
+            state.ensure_capacity(
+                state.cached_len + chunk_len + self.block_size,
+                num_layers=self.draft_model.num_hidden_layers,
+                num_kv_heads=self.draft_model.num_key_value_heads,
+                head_dim=self.draft_model.head_dim,
+                dtype=kv_dtype,
                 device=self.device,
             )
-            seq_feat = concat_hidden[start_q:end_q]
-            k_new, v_new = self.draft_model.project_context_features(seq_feat, pos_ids)
-            self._append_kv_inplace(state, k_new, v_new)
+            # Project in bounded 4K-token slices to avoid allocating a giant
+            # [max_batched_tokens, num_taps * H] concatenated tensor on 32K prefills.
+            for off in range(0, chunk_len, proj_chunk):
+                sub_end = min(off + proj_chunk, chunk_len)
+                q0 = start_q + off
+                q1 = start_q + sub_end
+                seq_feat = torch.cat([layer[q0:q1] for layer in captured_layers], dim=-1)
+                pos_ids = torch.arange(
+                    chunk_start_pos + off,
+                    chunk_start_pos + sub_end,
+                    dtype=torch.long,
+                    device=self.device,
+                )
+                k_new, v_new = self.draft_model.project_context_features(seq_feat, pos_ids)
+                self._append_kv_inplace(state, k_new, v_new)
             chunk_tokens = list(seq.token_ids[chunk_start_pos : chunk_start_pos + chunk_len])
             if len(state.token_ids) == chunk_start_pos:
                 state.token_ids.extend(chunk_tokens)
@@ -1309,8 +1345,11 @@ class DFlashProposer:
 
     def on_sequence_finished(self, seq_id: int) -> None:
         state = self._seq_kv.pop(int(seq_id), None)
-        if state is not None and state.cached_len >= 64:
-            self._prefix_cache.insert(state)
+        if state is not None:
+            if state.cached_len >= 64:
+                self._prefix_cache.insert(state)
+            state.k_layers.clear()
+            state.v_layers.clear()
 
     def clear(self) -> None:
         self._seq_kv.clear()
