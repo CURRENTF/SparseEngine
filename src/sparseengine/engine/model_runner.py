@@ -496,6 +496,11 @@ class ModelRunner:
                 platform=self.platform,
                 state_spec=state_spec,
             )
+            if config.resolved_speculative_method:
+                self.recurrent_state_manager.init_verify_buffers(
+                    self.model.model.layers, min(config.speculative_max_batch_size, config.max_decoding_seqs),
+                    config.resolved_num_speculative_tokens + 1,
+                )
         self.draft_kv_store = None
         self.dflash_draft_model = None
         self.dflash_proposer = None

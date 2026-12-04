@@ -754,6 +754,31 @@ class Qwen35LinearAttention(nn.Module):
         self._store_batch_states(context, recurrent_state_manager, conv_states, last_recurrent_state)
         return core_attn_out, z
 
+    def _verify_gdn(self, mixed_qkv, z, b, a, context, manager):
+        width = context.verify_width
+        total = mixed_qkv.shape[0]
+        batch = total // width
+        buffers, rows, cu, work, stage = manager.get_verify_layer_buffers(context.now_layer_idx, batch, width)
+        stage["mixed_qkv"][:total].copy_(mixed_qkv)
+        stage["a"][:total].copy_(a)
+        stage["b"][:total].copy_(b)
+        torch.index_select(buffers["conv_state"], 0, rows, out=work)
+        post = self.gated_delta_rule_op.run_prefill_conv(
+            mixed_qkv=mixed_qkv, weight=self.conv1d.weight, bias=self.conv1d.bias,
+            query_start_loc=cu, cache_indices=manager.verify_conv_indices[:batch],
+            has_initial_state=manager.verify_has_initial[:batch], conv_states=work, activation=self.activation,
+        )
+        q, k, v = post.split((self.tp_key_dim, self.tp_key_dim, self.tp_value_dim), dim=-1)
+        for name, tensor in (("q", q), ("k", k), ("v", v)):
+            dest = stage[name][:total]
+            dest.copy_(tensor.view_as(dest))
+        output = self.gated_delta_rule_op.run_verify(
+            q=stage["q"][:total].unsqueeze(0), k=stage["k"][:total].unsqueeze(0),
+            v=stage["v"][:total].unsqueeze(0), a=a, b=b, A_log=self.A_log, dt_bias=self.dt_bias,
+            initial_state=buffers["recurrent_state"], state_indices=rows, cu_seqlens=cu,
+        )
+        return output, z
+
     def _decode_gdn(self, mixed_qkv: torch.Tensor, z: torch.Tensor, b: torch.Tensor, a: torch.Tensor, context, recurrent_state_manager):
         if self.gated_delta_rule_op is None:
             raise RuntimeError(
@@ -819,6 +844,8 @@ class Qwen35LinearAttention(nn.Module):
         mixed_qkv, z, b, a = self._project_qkvzba(hidden_states)
         if context.is_prefill:
             core_attn_out, z = self._prefill_gdn(mixed_qkv, z, b, a, context, recurrent_state_manager)
+        elif context.verify_width > 1:
+            core_attn_out, z = self._verify_gdn(mixed_qkv, z, b, a, context, recurrent_state_manager)
         else:
             if mixed_qkv.shape[0] < len(context.seqs):
                 raise RuntimeError(

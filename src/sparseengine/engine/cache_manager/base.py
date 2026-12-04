@@ -885,8 +885,12 @@ class CacheManager(ABC):
         config.prefix_kv_bytes_per_block = int(kv_bytes_per_block)
         config.prefix_kv_block_capacity = int(joint_capacity.block_capacity)
         config.kv_allocatable_bytes = int(joint_capacity.kv_allocatable_bytes)
+        kv_budget = joint_capacity.kv_allocatable_bytes
+        if getattr(config, "startup_cache_phase", None) == "profiling":
+            # The temporary runtime caps snapshot count independently of its active KV rows.
+            kv_budget += joint_capacity.unallocated_bytes
         return (
-            int(joint_capacity.kv_allocatable_bytes),
+            int(kv_budget),
             joint_capacity,
             int(kv_bytes_per_block),
         )

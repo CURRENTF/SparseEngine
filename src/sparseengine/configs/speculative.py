@@ -155,6 +155,6 @@ def normalize_speculative(config) -> None:
     if runtime_layout is not None and getattr(
         runtime_layout, "linear_attention_layer_indices", ()
     ):
-        raise ValueError(
-            "Speculative decoding does not yet support hybrid linear-attention models."
-        )
+        model_cfg = getattr(config, "outer_hf_config", None) or config.hf_config
+        if model_cfg.model_type not in {"qwen3_5", "qwen3_5_moe"}:
+            raise ValueError(f"Hybrid model {model_cfg.model_type!r} has no recurrent verify participant.")
