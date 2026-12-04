@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections import deque
-from itertools import accumulate
 from dataclasses import dataclass, field
 
 import torch
@@ -10,6 +9,10 @@ from sparseengine.config import Config
 from sparseengine.distributed import ParallelContext
 from sparseengine.engine.sequence import Sequence
 from sparseengine.engine.speculative.verify_participant import VerifyParticipant
+from sparseengine.kernels.triton.qwen3_5.gdn_verify_commit import (
+    commit_gdn_conv_window,
+    reconstruct_gdn_ssm_from_tuples,
+)
 from sparseengine.platforms import device_runtime
 
 
@@ -134,16 +137,18 @@ class RecurrentStateManager(VerifyParticipant):
             allocator_peak_before = int(
                 platform.get_allocator_stats(self.device).peak_allocated_bytes
             )
-        self.layer_buffers: dict[int, dict[str, torch.Tensor]] = {
-            layer_idx: {
-                tensor_spec.name: torch.zeros(
-                    (capacity.total_rows, *tensor_spec.shape),
-                    dtype=tensor_spec.dtype,
-                    device=self.device,
-                )
-                for tensor_spec in state_spec.tensor_specs
-            }
-            for layer_idx in recurrent_layers
+        self.layer_idx_to_local = {layer_idx: local for local, layer_idx in enumerate(recurrent_layers)}
+        self.all_layer_buffers = {
+            spec.name: torch.zeros(
+                (len(recurrent_layers), capacity.total_rows, *spec.shape),
+                dtype=spec.dtype,
+                device=self.device,
+            )
+            for spec in state_spec.tensor_specs
+        }
+        self.layer_buffers = {
+            layer_idx: {name: slab[local] for name, slab in self.all_layer_buffers.items()}
+            for layer_idx, local in self.layer_idx_to_local.items()
         }
         allocator_peak_after = allocator_peak_before
         if platform is not None:
@@ -169,24 +174,27 @@ class RecurrentStateManager(VerifyParticipant):
         self.verify_max_width = max_width
         self.verify_rows = torch.full((max_batch,), self.scratch_row, dtype=torch.int32, device=self.device)
         self.verify_cu = {}
-        self.verify_meta = {}
-        self.verify_stage = {}
         self.verify_batch = None
-        for idx, buffers in self.layer_buffers.items():
-            layer = layers[idx].linear_attn
-            self.verify_meta[idx] = (layer.gated_delta_rule_op, layer.A_log, layer.dt_bias)
-            conv = buffers["conv_state"]
-            self.verify_stage[idx] = {
-                name: conv.new_empty((max_batch * max_width, *shape))
-                for name, shape in (
-                    ("mixed_qkv", (layer.conv_dim,)), ("q", (layer.num_k_heads, layer.head_k_dim)),
-                    ("k", (layer.num_k_heads, layer.head_k_dim)), ("v", (layer.num_v_heads, layer.head_v_dim)),
-                    ("a", (layer.num_v_heads,)), ("b", (layer.num_v_heads,)),
-                )
-            }
-        self.verify_work_conv = conv.new_empty((max_batch, *conv.shape[1:]))
+        conv = self.all_layer_buffers["conv_state"]
+        _, _, value_heads, key_dim, value_dim = self.all_layer_buffers["recurrent_state"].shape
+        key_heads = layers[next(iter(self.layer_idx_to_local))].linear_attn.num_k_heads
+        prefix = (len(self.layer_idx_to_local), max_batch, max_width)
+        self.verify_u = conv.new_empty((*prefix, value_heads, value_dim), dtype=torch.float32)
+        self.verify_k = conv.new_empty((*prefix, key_heads, key_dim), dtype=torch.float32)
+        self.verify_g = conv.new_empty((*prefix, value_heads), dtype=torch.float32)
+        self.verify_raw_conv = conv.new_empty((*prefix, conv.shape[-2]))
+        self.verify_work_conv = conv.new_empty((max_batch, *conv.shape[2:]))
         self.verify_conv_indices = torch.arange(max_batch, dtype=torch.int32, device=self.device)
         self.verify_has_initial = torch.ones(max_batch, dtype=torch.bool, device=self.device)
+
+    def exact_verify_stage_bytes(self) -> int:
+        if not hasattr(self, "verify_rows"):
+            return 0
+        tensors = (
+            self.verify_u, self.verify_k, self.verify_g, self.verify_raw_conv, self.verify_work_conv,
+            self.verify_rows, self.verify_conv_indices, self.verify_has_initial, *self.verify_cu.values(),
+        )
+        return sum(t.numel() * t.element_size() for t in tensors)
 
     def can_verify_batch(self, seqs, width):
         return (len(seqs) <= self.verify_rows.numel() and width <= self.verify_max_width
@@ -210,37 +218,37 @@ class RecurrentStateManager(VerifyParticipant):
         self.verify_batch = ([seq.seq_id for seq in seqs], verify_width)
 
     def get_verify_layer_buffers(self, idx, batch, width):
-        return (self.layer_buffers[idx], self.verify_rows[:batch], self.verify_cu[batch, width],
-                self.verify_work_conv[:batch], self.verify_stage[idx])
+        local = self.layer_idx_to_local[idx]
+        return (
+            self.layer_buffers[idx], self.verify_rows[:batch], self.verify_cu[batch, width],
+            self.verify_work_conv[:batch], self.verify_raw_conv[local, :batch, :width],
+            (self.verify_u[local], self.verify_k[local], self.verify_g[local]),
+        )
 
     def commit_verify(self, seqs, retained_counts):
+        if self.verify_batch is None:
+            raise RuntimeError("No pending recurrent verify transaction.")
         ids, width = self.verify_batch
         if ids != [seq.seq_id for seq in seqs] or len(ids) != len(retained_counts):
             raise ValueError("Recurrent verify commit batch changed.")
-        if not all(1 <= keep <= width for keep in retained_counts):
-            raise ValueError("Invalid recurrent verify retained count.")
-        batch = len(seqs)
-        rows = self.verify_rows[:batch]
-        counts = torch.tensor(retained_counts, device=self.device)
-        cu = torch.tensor([0, *accumulate(retained_counts)], device=self.device)
-        idx = torch.tensor([i * width + j for i, keep in enumerate(retained_counts) for j in range(keep)],
-                           device=self.device)
-        for layer_idx, stage in self.verify_stage.items():
-            buffers = self.layer_buffers[layer_idx]
-            conv = buffers["conv_state"]
-            old = conv.index_select(0, rows)
-            raw = stage["mixed_qkv"][:batch * width].view(batch, width, -1).transpose(1, 2)
-            # conv_state retains K-1 raw inputs in chronological order.
-            cols = counts[:, None] + torch.arange(conv.shape[-1], device=self.device)
-            conv.index_copy_(0, rows.long(), torch.cat((old, raw), dim=-1).gather(
-                2, cols[:, None].expand(-1, old.shape[1], -1)))
-            op, A_log, dt_bias = self.verify_meta[layer_idx]
-            op.run_verify(
-                q=stage["q"][idx].unsqueeze(0), k=stage["k"][idx].unsqueeze(0),
-                v=stage["v"][idx].unsqueeze(0), a=stage["a"][idx], b=stage["b"][idx],
-                A_log=A_log, dt_bias=dt_bias, initial_state=buffers["recurrent_state"],
-                state_indices=rows, cu_seqlens=cu, store_final_state=True,
-            )
+        if isinstance(retained_counts, torch.Tensor) and retained_counts.is_cuda:
+            if (retained_counts.device != self.verify_rows.device or retained_counts.dtype != torch.int32
+                    or retained_counts.ndim != 1 or not retained_counts.is_contiguous()):
+                raise ValueError("Device verify retained counts must be contiguous int32 [batch].")
+            counts = retained_counts
+        else:
+            if not all(1 <= keep <= width for keep in retained_counts):
+                raise ValueError("Invalid recurrent verify retained count.")
+            counts = torch.as_tensor(retained_counts, dtype=torch.int32, device="cpu")
+            counts = counts.to(self.device, non_blocking=True)
+        rows = self.verify_rows[:len(ids)]
+        commit_gdn_conv_window(
+            self.all_layer_buffers["conv_state"], self.verify_raw_conv, rows, rows, counts, width=width,
+        )
+        reconstruct_gdn_ssm_from_tuples(
+            self.all_layer_buffers["recurrent_state"], rows, rows, counts,
+            self.verify_u, self.verify_k, self.verify_g, width=width, steps_are_counts=True,
+        )
         self.verify_batch = None
 
     def rollback_verify(self):

@@ -44,6 +44,9 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     dt_bias,  # [HV] per-head dt bias
     a_raw,  # [B*T, HV] raw alpha values (before softplus)
     b_raw,  # [B*T, HV] raw beta values (before sigmoid)
+    u_out,
+    k_out,
+    g_out,
     scale,
     N: tl.int64,  # num of sequences
     T: tl.int64,  # num of tokens
@@ -79,6 +82,8 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     IS_KDA: tl.constexpr,
     HAS_SEPARATE_WRITE_INDICES: tl.constexpr,  # NEW: whether to use separate write indices
     FUSE_GATING: tl.constexpr,  # whether to compute g/beta inline from raw values
+    CACHE_U_TUPLES: tl.constexpr,
+    TUPLE_WIDTH: tl.constexpr,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -180,6 +185,14 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
         # [BV]
         b_v -= tl.sum(b_h * b_k[:, None], 0)
         b_v *= b_beta
+        if CACHE_U_TUPLES:
+            # Staging keeps its capacity stride even when this graph uses a smaller width.
+            token = i_n * TUPLE_WIDTH + i_t
+            tl.store(u_out + (token * HV + i_hv) * V + o_v, b_v, mask=mask_v)
+            if i_v == 0:
+                tl.store(g_out + token * HV + i_hv, b_g)
+                if i_hv % (HV // H) == 0:
+                    tl.store(k_out + (token * H + i_h) * K + o_k, b_k, mask=mask_k)
         # [BK, BV]
         b_h += b_k[:, None] * b_v[None, :]
         # [BV]
@@ -280,6 +293,7 @@ def fused_recurrent_gated_delta_rule_fwd(
     out: torch.Tensor | None = None,
     store_final_state: bool = True,
     store_only_last_state: bool = False,
+    cache_u_tuples: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
@@ -343,6 +357,7 @@ def fused_recurrent_gated_delta_rule_fwd(
         stride_write_indices_seq, stride_write_indices_tok = ssm_state_write_indices.stride()
 
     grid = (NK, NV, N * HV)
+    u_out, k_out, g_out = cache_u_tuples if cache_u_tuples is not None else (None, None, None)
     fused_recurrent_gated_delta_rule_fwd_kernel[grid](
         q=q,
         k=k,
@@ -360,6 +375,9 @@ def fused_recurrent_gated_delta_rule_fwd(
         dt_bias=dt_bias,
         a_raw=a_raw,
         b_raw=b_raw,
+        u_out=u_out,
+        k_out=k_out,
+        g_out=g_out,
         scale=scale,
         N=N,
         T=T,
@@ -390,6 +408,8 @@ def fused_recurrent_gated_delta_rule_fwd(
         STORE_ONLY_LAST_STATE=store_only_last_state,
         IS_KDA=False,
         FUSE_GATING=fuse_gating,
+        CACHE_U_TUPLES=cache_u_tuples is not None,
+        TUPLE_WIDTH=u_out.shape[1] if u_out is not None else 0,
         num_warps=num_warps,
         num_stages=num_stages,
     )
@@ -421,6 +441,7 @@ class FusedRecurrentFunction(torch.autograd.Function):
         out: torch.Tensor | None = None,
         store_final_state: bool = True,
         store_only_last_state: bool = False,
+        cache_u_tuples: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ):
         # q/k/v/a_raw/b_raw may be non-contiguous column views of one projection
         # output; the kernel handles them via per-token strides (no copies).
@@ -444,6 +465,7 @@ class FusedRecurrentFunction(torch.autograd.Function):
             b_raw=b_raw,
             out=out,
             store_final_state=store_final_state, store_only_last_state=store_only_last_state,
+            cache_u_tuples=cache_u_tuples,
         )
 
         return o, final_state
@@ -471,6 +493,7 @@ def fused_recurrent_gated_delta_rule(
     out: torch.Tensor | None = None,
     store_final_state: bool = True,
     store_only_last_state: bool = False,
+    cache_u_tuples: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""
     Args:
@@ -552,6 +575,6 @@ def fused_recurrent_gated_delta_rule(
         dt_bias,
         a_raw,
         b_raw,
-        out, store_final_state, store_only_last_state,
+        out, store_final_state, store_only_last_state, cache_u_tuples,
     )
     return o, final_state

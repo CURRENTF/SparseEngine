@@ -164,6 +164,7 @@ class GatedDeltaRuleProvider:
         b: torch.Tensor,
         cu_seqlens: torch.Tensor | None = None,
         store_final_state: bool = True,
+        cache_u_tuples: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         del spec
         output, _ = fused_recurrent_gated_delta_rule(
@@ -180,6 +181,7 @@ class GatedDeltaRuleProvider:
             dt_bias=dt_bias,
             a_raw=a,
             b_raw=b,
+            cache_u_tuples=cache_u_tuples,
         )
         return output
 
@@ -420,8 +422,10 @@ class PreparedGatedDeltaRuleOp:
             raise RuntimeError("GDN operator is closed.")
         return self.provider.run_decode(self.spec, **kwargs)
 
-    def run_verify(self, *, cu_seqlens, store_final_state=False, **kwargs):
-        return self.run_decode(cu_seqlens=cu_seqlens, store_final_state=store_final_state, **kwargs)
+    def run_verify(self, *, cu_seqlens, cache_u_tuples, **kwargs):
+        return self.run_decode(
+            cu_seqlens=cu_seqlens, store_final_state=False, cache_u_tuples=cache_u_tuples, **kwargs,
+        )
 
     def run_gating(self, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
         if self._closed:

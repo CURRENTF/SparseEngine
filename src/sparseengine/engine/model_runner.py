@@ -501,6 +501,10 @@ class ModelRunner:
                     self.model.model.layers, min(config.speculative_max_batch_size, config.max_decoding_seqs),
                     config.resolved_num_speculative_tokens + 1,
                 )
+                logger.debug(
+                    "Persistent GDN verify staging: {} bytes.",
+                    self.recurrent_state_manager.exact_verify_stage_bytes(),
+                )
         self.draft_kv_store = None
         self.dflash_draft_model = None
         self.dflash_proposer = None

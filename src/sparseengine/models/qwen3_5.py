@@ -756,12 +756,11 @@ class Qwen35LinearAttention(nn.Module):
 
     def _verify_gdn(self, mixed_qkv, z, b, a, context, manager):
         width = context.verify_width
-        total = mixed_qkv.shape[0]
-        batch = total // width
-        buffers, rows, cu, work, stage = manager.get_verify_layer_buffers(context.now_layer_idx, batch, width)
-        stage["mixed_qkv"][:total].copy_(mixed_qkv)
-        stage["a"][:total].copy_(a)
-        stage["b"][:total].copy_(b)
+        batch = mixed_qkv.shape[0] // width
+        buffers, rows, cu, work, raw_conv, tuples = manager.get_verify_layer_buffers(
+            context.now_layer_idx, batch, width,
+        )
+        raw_conv.copy_(mixed_qkv.unflatten(0, (batch, width)))
         torch.index_select(buffers["conv_state"], 0, rows, out=work)
         post = self.gated_delta_rule_op.run_prefill_conv(
             mixed_qkv=mixed_qkv, weight=self.conv1d.weight, bias=self.conv1d.bias,
@@ -769,13 +768,13 @@ class Qwen35LinearAttention(nn.Module):
             has_initial_state=manager.verify_has_initial[:batch], conv_states=work, activation=self.activation,
         )
         q, k, v = post.split((self.tp_key_dim, self.tp_key_dim, self.tp_value_dim), dim=-1)
-        for name, tensor in (("q", q), ("k", k), ("v", v)):
-            dest = stage[name][:total]
-            dest.copy_(tensor.view_as(dest))
         output = self.gated_delta_rule_op.run_verify(
-            q=stage["q"][:total].unsqueeze(0), k=stage["k"][:total].unsqueeze(0),
-            v=stage["v"][:total].unsqueeze(0), a=a, b=b, A_log=self.A_log, dt_bias=self.dt_bias,
+            q=q.view(1, -1, self.num_k_heads, self.head_k_dim),
+            k=k.view(1, -1, self.num_k_heads, self.head_k_dim),
+            v=v.view(1, -1, self.num_v_heads, self.head_v_dim),
+            a=a, b=b, A_log=self.A_log, dt_bias=self.dt_bias,
             initial_state=buffers["recurrent_state"], state_indices=rows, cu_seqlens=cu,
+            cache_u_tuples=tuples,
         )
         return output, z
 
