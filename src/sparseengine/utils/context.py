@@ -4,8 +4,6 @@ class Context:
         self.is_prefill = False
         self.cu_seqlens_q = None
         self.verify_width = 1
-        self.verify_projection_rows = 0
-        self.verify_decode_attention = False
         self.capture_hidden_layer_ids = None
         self.captured_hidden_states = None
         self.now_layer_idx = 0
@@ -44,8 +42,6 @@ def set_context(
     _CONTEXT.is_prefill = is_prefill
     _CONTEXT.cu_seqlens_q = cu_seqlens_q
     _CONTEXT.verify_width = int(verify_width)
-    _CONTEXT.verify_projection_rows = 0
-    _CONTEXT.verify_decode_attention = False
     _CONTEXT.capture_hidden_layer_ids = capture_hidden_layer_ids
     _CONTEXT.captured_hidden_states = [] if capture_hidden_layer_ids else None
     _CONTEXT.now_layer_idx = 0

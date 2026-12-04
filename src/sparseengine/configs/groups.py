@@ -203,7 +203,6 @@ class SpeculativeConfig:
 
     speculative_method: str | None = None
     resolved_speculative_method: str = field(default="", init=False)
-    speculative_verify_math_mode: str = "decode"
     speculative_draft_window_size: int | None = None
     resolved_speculative_verify_contract: SpeculativeVerifyContract | None = field(default=None, init=False)
     draft_kv_bytes_per_shared_slot: int = field(default=0, init=False)

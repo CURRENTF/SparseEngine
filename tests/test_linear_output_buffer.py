@@ -152,20 +152,3 @@ def test_chunked_projection_preserves_gradients():
     torch.testing.assert_close(actual, expected)
     for actual_grad, expected_grad in zip(actual_grads, expected_grads):
         torch.testing.assert_close(actual_grad, expected_grad)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_verify_bf16_projection_matches_individual_decode_steps(monkeypatch):
-    from sparseengine.utils.context import get_context
-
-    torch.manual_seed(35)
-    batch, width, dim = 4, 8, 4096
-    weights = torch.randn(dim, dim, device="cuda", dtype=torch.bfloat16)
-    x = torch.randn(batch, width, dim, device="cuda", dtype=torch.bfloat16)
-    expected = torch.stack([F.linear(x[:, t].contiguous(), weights) for t in range(width)], 1)
-    layer = _ProjectionStub(weight=weights, bias=None, quantized=False)
-    monkeypatch.setattr(get_context(), "verify_projection_rows", batch)
-    out = torch.empty_like(x).flatten(0, 1)
-    result = ColumnParallelLinear.forward(layer, x.flatten(0, 1), out=out)
-    assert result.data_ptr() == out.data_ptr()
-    assert torch.equal(result.view_as(expected), expected)

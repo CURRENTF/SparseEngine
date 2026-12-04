@@ -592,10 +592,7 @@ class Glm4MoeLiteSparseMoeBlock(nn.Module):
         if debug_enabled:
             self.debug_last_input = hidden_states.detach().clone()
         if not debug_enabled:
-            context = get_context()
-            return self.moe_execution(
-                hidden_states, is_prefill=context.is_prefill, decode_query_width=getattr(context, "verify_width", 1)
-            )
+            return self.moe_execution(hidden_states, is_prefill=get_context().is_prefill)
         if int(hidden_states.shape[0]) <= self.mlp_chunk_size:
             router_logits, topk_weights, topk_ids = self.gate(hidden_states)
             routed = self.experts(hidden_states, topk_ids, topk_weights)

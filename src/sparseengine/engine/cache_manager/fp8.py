@@ -1,9 +1,6 @@
 """FP8 token storage using the Standard allocator and prefix/pruning lifecycle."""
 
-import torch
-
 from sparseengine.kernels.triton.fp8_kv_store import fp8_store_tokens
-from sparseengine.utils.context import get_context
 
 from .base import ExplicitKVWrite
 from .quantized import QuantizedCacheManager, allocate_quantized_storage, materialize_prefill_history
@@ -48,20 +45,6 @@ class FP8CacheManager(StandardCacheManager):
         self._write_plan = []
         return result
 
-    def can_verify_speculative_batch(self, seqs, verify_width):
-        if not super().can_verify_speculative_batch(seqs, verify_width):
-            return False
-        # In a single raw-tail interval tentative writes cannot overlap any
-        # committed raw token, even if every draft is rejected.
-        return all(
-            int(self.row_seq_lens[self.seq_id_to_row[s.seq_id]]) % self.page_size + verify_width <= self.page_size
-            for s in seqs
-        ) and not self._prefix_offload_enabled()
-
-    def prepare_verify_graph_step(self, *args, **kwargs):
-        self._prefill_active = False
-        return super().prepare_verify_graph_step(*args, **kwargs)
-
     def store_attention_payload(self, layer_idx, payload):
         if not isinstance(payload, ExplicitKVWrite):
             raise TypeError("FP8 cache requires ExplicitKVWrite.")
@@ -74,13 +57,8 @@ class FP8CacheManager(StandardCacheManager):
         layer = self.attention_cache_storage.layer_payload(self.kv_layer_index(layer_idx))
         if not self._prefill_active:
             state = self.layer_batch_state
-            rows, lengths = state.req_indices, state.context_lens
-            width = get_context().verify_width
-            if width > 1:
-                rows = rows.repeat_interleave(width)
-                steps = torch.arange(1 - width, 1, dtype=lengths.dtype, device=lengths.device)
-                lengths = (lengths[:, None] + steps).flatten()
-            fp8_store_tokens(key, value, layer, state.slot_mapping, rows=rows, lengths=lengths)
+            fp8_store_tokens(key, value, layer, state.slot_mapping,
+                             rows=state.req_indices, lengths=state.context_lens)
         else:
             # Model KV storage precedes Attention.forward's prefill hook. The
             # history materializer already reads restored prefix bytes/scales.

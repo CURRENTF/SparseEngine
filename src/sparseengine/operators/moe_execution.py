@@ -65,12 +65,10 @@ class MoeExecutionPlan:
             return tuple(torch.cat(items, dim=0) for items in zip(*parts))
         return torch.cat(parts, dim=0)
 
-    def __call__(self, hidden_states, *, is_prefill: bool, decode_query_width: int = 1):
+    def __call__(self, hidden_states, *, is_prefill: bool):
         fused = self.fuse_prefill if is_prefill else self.fuse_decode
-        # Packed and separate shared-expert reductions round differently in BF16.
-        # Verify each request using the same reduction as its single-token decode.
-        routing_batch = hidden_states.shape[0] // decode_query_width
-        if fused and (self.fusion_token_limit is None or routing_batch <= self.fusion_token_limit):
+        if fused and (self.fusion_token_limit is None
+                      or hidden_states.shape[0] <= self.fusion_token_limit):
             return self.communication.combine(self._chunked(self.fused, hidden_states))
         # Decode graph captures this fork/join, including its cross-stream
         # dependencies. Prefill retains serial execution: large GEMMs compete

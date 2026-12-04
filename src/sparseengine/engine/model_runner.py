@@ -2000,20 +2000,8 @@ class ModelRunner:
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         with profiler.record("model_run_verify"):
             ctx = get_context()
-            ctx.verify_decode_attention = (
-                self.config.speculative_verify_math_mode == "decode"
-                and bool(self.config.runtime_layout.linear_attention_layer_indices)
-            )
-            if (self.config.speculative_verify_math_mode == "decode"
-                    and self.config.hf_config.dtype == torch.bfloat16
-                    and not self.config.quantization_config.enabled):
-                ctx.verify_projection_rows = input_ids.numel() // ctx.verify_width
-            try:
-                hidden_states = self.model(input_ids, positions)
-                logits = self.model.compute_logits(hidden_states)
-            finally:
-                ctx.verify_projection_rows = 0
-                ctx.verify_decode_attention = False
+            hidden_states = self.model(input_ids, positions)
+            logits = self.model.compute_logits(hidden_states)
             captured = (
                 torch.cat(ctx.captured_hidden_states, dim=-1)
                 if ctx.captured_hidden_states

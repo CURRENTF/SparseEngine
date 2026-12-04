@@ -239,13 +239,8 @@ results because the token-selection semantics changed.
 
 ## Speculative target verification
 
-The default `speculative_verify_math_mode="decode"` groups unquantized BF16
-target projections by the ordinary decode batch size. On hybrid recurrent
-targets it also evaluates each full-attention query with the ordinary decode
-shape. Quantized projections use their prepared provider. The `"packed"`
-setting batches verification tokens together for higher throughput. Changing
-GEMM or attention reduction order can change a greedy token near a decision
-boundary.
+The target verifies the whole draft block in one forward pass. FA3 reads
+the cached KV prefix and applies a causal mask to the draft block.
 
 Use `speculative_method="auto"` with `speculative_draft_model` to select the
 DFlash, DFlash2 or DSpark family declared by the checkpoint. Full-attention
@@ -254,5 +249,7 @@ compacted targets use a bounded per-request ring. Set
 `speculative_draft_window_size` to bound draft context explicitly. A
 checkpoint's native sliding window remains its upper limit.
 
-R-KV collects the observation window before each compression boundary with
-single-token decode. Speculative blocks can run between observation windows.
+Speculation requires a target attention provider that supports multi-token
+verification. FP8 KV storage and the score-producing OmniKV and SkipKV
+paths currently lack such a provider. R-KV supports verification only when
+decode-time compression cannot occur within the configured context range.

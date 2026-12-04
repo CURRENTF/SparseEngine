@@ -533,30 +533,17 @@ class SglFa3PagedDecodeAttentionProvider(DecodeAttentionProvider):
                 raise RuntimeError(
                     "SGL FA3 paged decode speculative verify requires cu_seqlens_q in Context."
                 )
-            if getattr(context, "verify_decode_attention", False):
-                # Preserve the native decode query shape and split-KV reduction.
-                # Verification has already stored all causal columns in the KV table.
-                batch = meta.req_indices.numel()
-                columns = q.view(batch, verify_width, *q.shape[1:])
-                outputs = output.view_as(columns)
-                column_lse = []
-                for i in range(verify_width):
-                    query = columns[:, i].contiguous()
-                    result = self._kernel.run_explicit(
-                        query, k_cache, v_cache, meta.active_slots, meta.req_indices,
-                        meta.context_lens - (verify_width - 1 - i), torch.empty_like(query),
-                        return_softmax_lse=return_softmax_lse,
-                    )
-                    if return_softmax_lse:
-                        result, lse = result
-                        column_lse.append(lse)
-                    outputs[:, i].copy_(result)
-                if return_softmax_lse:
-                    return output, torch.stack(column_lse, dim=-1).flatten(1)
-                return output
             return self._kernel.run_explicit_varlen(
-                q, k_cache, v_cache, meta.active_slots, meta.req_indices, meta.context_lens, output,
-                cu_seqlens_q=cu_seqlens_q, max_seqlen_q=verify_width, validation_scope=validation_scope,
+                q,
+                k_cache,
+                v_cache,
+                meta.active_slots,
+                meta.req_indices,
+                meta.context_lens,
+                output,
+                cu_seqlens_q=cu_seqlens_q,
+                max_seqlen_q=verify_width,
+                validation_scope=validation_scope,
                 return_softmax_lse=return_softmax_lse,
             )
         return self._kernel.run_explicit(
@@ -1744,7 +1731,6 @@ class QuantizedPagesDecodeAttentionProvider(DecodeAttentionProvider):
     def _bind_decode(self, spec):
         from sparseengine.kernels.triton.quantized_kv import quantized_decode
 
-        self.supports_speculative_verify = spec.kv_storage_format == "fp8_kv"
         self._decode = quantized_decode
         self._grouped_fp8 = spec.kv_storage_format == "fp8_kv" and spec.num_query_heads > spec.num_kv_heads
         if self._grouped_fp8:
@@ -1778,21 +1764,6 @@ class QuantizedPagesDecodeAttentionProvider(DecodeAttentionProvider):
             raise TypeError("Quantized decode payload does not match the prepared storage contract.")
         if view.meta.attn_score is not None:
             raise ValueError("Quantized decode does not produce attention scores.")
-        width = get_context().verify_width
-        if width > 1:
-            batch = view.meta.req_indices.numel()
-            queries = q.reshape(batch, width, *q.shape[1:])
-            output = torch.empty_like(queries)
-            for column in range(width):
-                lengths = view.meta.context_lens - (width - 1 - column)
-                meta = replace(view.meta, context_lens=lengths)
-                output[:, column].copy_(self._run_queries(
-                    spec, queries[:, column].contiguous(), replace(view, meta=meta), payload
-                ))
-            return output.reshape_as(q)
-        return self._run_queries(spec, q, view, payload)
-
-    def _run_queries(self, spec, q, view, payload):
         batch, heads, dim = q.shape
         if (heads, dim) != (spec.num_query_heads, spec.head_dim) or q.dtype != spec.activation_dtype:
             raise ValueError("Quantized decode query differs from its prepared shape/dtype.")

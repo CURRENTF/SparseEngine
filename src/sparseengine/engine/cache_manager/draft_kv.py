@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Protocol
 
 import torch
 
+from sparseengine.engine.sequence import Sequence
 from sparseengine.method_registry import DraftKVBindingMode
 
 
@@ -35,7 +37,45 @@ class DraftAttentionView:
     write_slots: torch.Tensor
 
 
-class DraftKVStore:
+class DraftKVStore(Protocol):
+    spec: DraftKVSpec
+    binding_mode: DraftKVBindingMode
+    window_size: int | None
+
+    def exact_reserved_bytes(self) -> int: ...
+    def extra_bytes_per_target_slot(self) -> int: ...
+    def bind_to_cache_manager(self, cache_manager) -> None: ...
+    def can_verify_batch(self, seqs: list[Sequence], verify_width: int) -> bool: ...
+    def has_context(self, seq_id: int) -> bool: ...
+    def context_len(self, seq_id: int) -> int: ...
+    def free_seq(self, seq_id: int) -> None: ...
+    def reset_after_warmup(self) -> None: ...
+
+    def prepare_draft_attention_view(
+        self, seqs: list[Sequence], block_size: int
+    ) -> DraftAttentionView: ...
+
+    def write_span(
+        self, seq_id: int, start: int, positions: torch.Tensor,
+        k_layers: list[torch.Tensor], v_layers: list[torch.Tensor] | None,
+        target_slots: torch.Tensor | None, *, missing_first: bool = False,
+    ) -> None: ...
+
+    def write_prefill_kv(
+        self, seqs: list[Sequence], k_layers: list[torch.Tensor], v_layers: list[torch.Tensor] | None,
+        cu_seqlens_q: torch.Tensor, positions: torch.Tensor, target_slot_mapping: torch.Tensor | None,
+    ) -> None: ...
+
+    def write_verify_committed_kv(
+        self, seqs: list[Sequence], k_layers: list[torch.Tensor], v_layers: list[torch.Tensor] | None,
+        retained_counts: list[int], positions: torch.Tensor, committed_target_slots: list[torch.Tensor] | None,
+    ) -> None: ...
+
+    def previous_hidden(self, seq_id: int, position: int) -> torch.Tensor | None: ...
+    def set_previous_hidden(self, seq_id: int, position: int, hidden: torch.Tensor) -> None: ...
+
+
+class _DraftKVStore(DraftKVStore):
     binding_mode: DraftKVBindingMode
     window_size: int | None = None
 
@@ -160,7 +200,7 @@ class DraftKVStore:
         return len(seqs) <= self.max_batch_size
 
 
-class SharedSlotDraftKVStore(DraftKVStore):
+class SharedSlotDraftKVStore(_DraftKVStore):
     binding_mode = DraftKVBindingMode.SHARED_SLOTS
 
     @property
@@ -191,7 +231,7 @@ class SharedSlotDraftKVStore(DraftKVStore):
         return context, scratch[:, None] + (cols - lens[:, None]).clamp(0, width - 1)
 
 
-class RingDraftKVStore(DraftKVStore):
+class RingDraftKVStore(_DraftKVStore):
     binding_mode = DraftKVBindingMode.BOUNDED_RING
 
     def __init__(self, spec, max_batch_size, window_size):
@@ -251,7 +291,7 @@ class RingDraftKVStore(DraftKVStore):
         return slots, slots
 
 
-def create_draft_kv_store(config, spec):
+def create_draft_kv_store(config, spec: DraftKVSpec) -> DraftKVStore:
     mode = config.resolved_speculative_verify_contract.default_draft_kv_binding
     if mode is DraftKVBindingMode.SHARED_SLOTS:
         return SharedSlotDraftKVStore(spec, config.speculative_max_batch_size)

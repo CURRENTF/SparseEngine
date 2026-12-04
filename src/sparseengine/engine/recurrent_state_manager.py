@@ -9,6 +9,7 @@ import torch
 from sparseengine.config import Config
 from sparseengine.distributed import ParallelContext
 from sparseengine.engine.sequence import Sequence
+from sparseengine.engine.speculative.verify_participant import VerifyParticipant
 from sparseengine.platforms import device_runtime
 
 
@@ -87,7 +88,7 @@ class RecurrentCapacity:
     supported_active_sequences: int
 
 
-class RecurrentStateManager:
+class RecurrentStateManager(VerifyParticipant):
     """Preallocated per-sequence rows for a model-declared recurrent schema."""
 
     def __init__(

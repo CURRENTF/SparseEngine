@@ -28,6 +28,58 @@ def test_paged_draft_attention_matches_noncausal_gqa_reference():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_packed_target_verify_matches_incremental_causal_prefill(monkeypatch):
+    from sparseengine.engine.cache_manager.base import DecodeComputeView, ExplicitKVPayload, PagedDecodeViewMeta
+    from sparseengine.kernels.external.sgl.fa3 import sgl_fa3_device_support
+    from sparseengine.operators.decode_attention import DecodeAttentionOpSpec, SglFa3PagedDecodeAttentionProvider
+    from sparseengine.utils.context import get_context
+
+    if torch.cuda.get_device_capability(0) != (9, 0) or not sgl_fa3_device_support(0)[0]:
+        pytest.skip("requires Hopper FA3")
+
+    torch.manual_seed(71)
+    device = torch.device("cuda:0")
+    dtype = torch.bfloat16
+    width, dim = 4, 128
+    prefix_lengths = (0, 11, 23)
+    rows = torch.tensor([2, 0, 1], dtype=torch.int32, device=device)
+    table = torch.randperm(81, device=device).int().view(3, 27)
+    k, v = torch.randn(2, 81, 2, dim, dtype=dtype, device=device)
+    queries = torch.randn(3, width, 8, dim, dtype=dtype, device=device)
+    lengths = torch.tensor(prefix_lengths, dtype=torch.int32, device=device) + width
+    view = DecodeComputeView(
+        payload=ExplicitKVPayload(k, v),
+        meta=PagedDecodeViewMeta(
+            page_table=table,
+            req_indices=rows,
+            context_lens=lengths,
+            page_counts=lengths,
+            last_page_lens=torch.ones_like(lengths),
+            page_size=1,
+        ),
+    )
+    spec = DecodeAttentionOpSpec(
+        num_query_heads=8, num_kv_heads=2, head_dim=dim,
+        softmax_scale=dim ** -0.5, activation_dtype=dtype, max_batch_size=3,
+    )
+    provider = SglFa3PagedDecodeAttentionProvider()
+    provider.prepare(spec, device_index=0)
+    ctx = get_context()
+    monkeypatch.setattr(ctx, "verify_width", width)
+    cu_seqlens = torch.arange(len(prefix_lengths) + 1, dtype=torch.int32, device=device) * width
+    monkeypatch.setattr(ctx, "cu_seqlens_q", cu_seqlens)
+    actual = provider.run(spec, queries.flatten(0, 1), view).view_as(queries)
+    for i, (row, prefix) in enumerate(zip(rows.tolist(), prefix_lengths)):
+        for j in range(width):
+            slots = table[row, :prefix + j + 1].long()
+            keys = k[slots].float().repeat_interleave(4, dim=1)
+            values = v[slots].float().repeat_interleave(4, dim=1)
+            logits = torch.einsum("hd,shd->hs", queries[i, j].float(), keys) * spec.softmax_scale
+            expected = torch.einsum("hs,shd->hd", logits.softmax(-1), values)
+            torch.testing.assert_close(actual[i, j].float(), expected, rtol=.01, atol=.008)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_sparse_verify_publication_preserves_padding_and_layer_mapping():
     from sparseengine.kernels.triton.sparse_decode_graph_metadata import publish_uniform_sparse_verify_graph_slots
 

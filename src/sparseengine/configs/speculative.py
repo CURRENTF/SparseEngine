@@ -73,9 +73,6 @@ def normalize_speculative(config) -> None:
         config.resolved_num_speculative_tokens = 0
         return
 
-    if getattr(config, "speculative_verify_math_mode", "decode") not in {"decode", "packed"}:
-        raise ValueError("speculative_verify_math_mode must be 'decode' or 'packed'.")
-
     if method == "mtp" and not _model_supports_native_mtp(config):
         model_type = getattr(getattr(config, "hf_config", None), "model_type", None)
         num_mtp = getattr(

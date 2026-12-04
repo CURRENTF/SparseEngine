@@ -6,9 +6,8 @@ from sparseengine.config import Config
 from sparseengine.distributed import ParallelContext
 from sparseengine.engine.sequence import Sequence
 from sparseengine.operators.rkv_similarity import prepare_rkv_similarity_provider
-from sparseengine.utils.context import get_context
-
 from .rkv_scoring import rkv_head_scores, rkv_score_tiles
+
 from .snapkv import SnapKVCacheManager
 
 
@@ -23,6 +22,11 @@ class RKVCacheManager(SnapKVCacheManager):
         allocation_budget_bytes: int | None = None,
     ):
         self._rkv_query_cache_enabled = self._query_cache_needed_for_config(config)
+        if self._rkv_query_cache_enabled and getattr(config, "resolved_speculative_method", ""):
+            raise ValueError(
+                "R-KV speculative verification requires a context range without "
+                "decode-time compression. Transactional query observation is not implemented."
+            )
         super().__init__(
             config,
             parallel_context,
@@ -164,18 +168,6 @@ class RKVCacheManager(SnapKVCacheManager):
         rows_tensor = torch.tensor(rows, dtype=torch.long, device=self.device)
         positions.index_fill_(0, rows_tensor, -1)
 
-    def can_verify_speculative_batch(self, seqs, verify_width):
-        if not super().can_verify_speculative_batch(seqs, verify_width):
-            return False
-        if not self._is_rkv_query_cache_enabled():
-            return True
-        # The final observation window in each compression interval is collected
-        # by single-token decode. Earlier queries cannot enter that ranking.
-        interval = self.config.rkv_compression_interval
-        unobserved = interval - self._rkv_observation_tokens
-        return all((seq.num_completion_tokens - 1) % interval + verify_width <= unobserved
-                   for seq in seqs)
-
     def decode_window_costs(self, seq: Sequence, tokens: int) -> dict[str, int]:
         if seq.is_recompute_replay:
             # Recompute is not genuine decode and cannot release slots at a
@@ -272,7 +264,7 @@ class RKVCacheManager(SnapKVCacheManager):
 
     @torch.no_grad()
     def record_decode_query(self, layer_idx: int, q: torch.Tensor):
-        if not self._is_rkv_query_cache_enabled() or q.numel() == 0 or get_context().verify_width > 1:
+        if not self._is_rkv_query_cache_enabled() or q.numel() == 0:
             return
         cache, positions_cache = self._rkv_layer_query_cache(layer_idx)
         state = self.get_layer_batch_states(layer_idx)

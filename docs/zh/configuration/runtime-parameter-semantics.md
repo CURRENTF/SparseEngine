@@ -219,14 +219,13 @@ R-KV 要求 `rkv_similarity_threshold=0.5` 和 `rkv_recent_similar_keep=1`。
 
 ## 投机解码的目标模型验证
 
-默认的 `speculative_verify_math_mode="decode"` 按普通解码的 batch 大小执行未量化
-BF16 目标模型的线性投影。对于带循环状态的混合模型，全注意力层也按普通解码的查询
-形状执行。量化投影沿用其算子。`"packed"` 将验证 token 合并计算，可提高吞吐。
-GEMM 或注意力归约顺序的变化可能改变接近决策边界时贪心选出的 token。
+目标模型在一次前向中验证整个草稿块。FA3 读取已有的分页 KV 前缀，并对草稿块
+应用因果掩码。
 
 设置 `speculative_method="auto"` 和 `speculative_draft_model`，可根据检查点选择
-DFlash、DFlash2 或 DSpark。全注意力草稿可以与目标 KV 共享槽位；滑动窗口草稿和
+DFlash、DFlash2 或 DSpark。全注意力草稿可以与目标 KV 共享槽位。滑动窗口草稿和
 逐层压缩 KV 的目标模型使用有界的请求级环形缓存。`speculative_draft_window_size`
 可显式限制草稿上下文。滑动窗口检查点自身的窗口大小是上限。
 
-R-KV 在每次压缩前通过单 token 解码采集观察窗口内的查询，两次观察窗口之间可执行投机验证。
+投机解码要求目标注意力算子支持多 token 验证。FP8 KV 存储以及需要输出注意力分数的
+OmniKV、SkipKV 路径目前缺少对应算子。R-KV 仅在配置的上下文范围内不会触发解码压缩时支持验证。
