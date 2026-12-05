@@ -101,11 +101,13 @@ def profile_prefill_history(runner):
     model = runner.model.model
     previous = runner.cache_manager, runner.sparse_controller, runner.runtime_state
     previous_controller = model.sparse_controller
+    previous_profile_spec = bool(getattr(runner, "_profile_speculative_capture", False))
     profiler = StartupMemoryProfiler(runner.platform, runner.device)
     try:
         runner.cache_manager, runner.sparse_controller, runner.runtime_state = (
             manager, controller, runtime,
         )
+        runner._profile_speculative_capture = True
         model.sparse_controller = controller
         controller.set_modules(model.layers)
         logger.info(
@@ -125,6 +127,7 @@ def profile_prefill_history(runner):
         )
         return result
     finally:
+        runner._profile_speculative_capture = previous_profile_spec
         runner.cache_manager, runner.sparse_controller, runner.runtime_state = previous
         model.sparse_controller = previous_controller
         reset_context()

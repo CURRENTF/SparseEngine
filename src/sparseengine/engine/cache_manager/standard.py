@@ -171,6 +171,16 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
                 self.config.prefix_cache_max_blocks,
                 self.config.num_kvcache_slots // getattr(self.config, "prefix_cache_block_size", 16),
             )
+            recurrent_bytes_per_block = int(
+                getattr(self.config, "prefix_recurrent_bytes_per_block", 0) or 0
+            )
+            if recurrent_bytes_per_block > 0 and getattr(
+                self.config, "prefix_recurrent_capacity_bytes", 0
+            ):
+                self.config.prefix_recurrent_capacity_bytes = min(
+                    int(self.config.prefix_recurrent_capacity_bytes),
+                    int(self.config.prefix_cache_max_blocks) * recurrent_bytes_per_block,
+                )
 
         self.attention_cache_storage.allocate(
             num_layers=num_layers,

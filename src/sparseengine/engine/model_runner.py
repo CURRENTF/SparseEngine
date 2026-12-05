@@ -658,8 +658,6 @@ class ModelRunner:
             self.parallel_context,
             allocation_budget_bytes=int(allocation_budget_bytes),
         )
-        release_unused_device_memory(self.platform)
-        after_manager = DeviceMemorySnapshot.capture(self.platform, self.device)
         prefix_cache_mode = str(
             getattr(runtime_config, "resolved_prefix_cache_mode", "disabled")
         )
@@ -672,6 +670,8 @@ class ModelRunner:
             if self.recurrent_state_manager is not None and prefix_cache_mode == "radix"
             else None
         )
+        release_unused_device_memory(self.platform)
+        after_manager = DeviceMemorySnapshot.capture(self.platform, self.device)
         self.chain_cache_coordinator = (
             ChainCacheCoordinator(runtime_config, self.cache_manager)
             if prefix_cache_mode == "chain"
@@ -874,6 +874,8 @@ class ModelRunner:
         self.cuda_graph_capture_stream = None
         self.sparse_controller = None
         self.runtime_state = None
+        if self.recurrent_state_manager is not None:
+            self.recurrent_state_manager.release_prefix_snapshot_pool()
         self.prefix_cache_coordinator = None
         self.chain_cache_coordinator = None
         self.cache_manager = None
@@ -1024,6 +1026,8 @@ class ModelRunner:
             self.platform.synchronize()
         if getattr(self, "mtp_proposer", None) is not None:
             self.mtp_proposer.clear()
+        if getattr(self, "recurrent_state_manager", None) is not None:
+            self.recurrent_state_manager.release_prefix_snapshot_pool(force=True)
         close_runtime_operators = getattr(self.model, "close_runtime_operators", None)
         if callable(close_runtime_operators):
             close_runtime_operators()
@@ -2479,8 +2483,13 @@ class ModelRunner:
                 getattr(self, "cache_runtime_phase", "production") == "production"
                 and not getattr(self, "_startup_warmup_active", False)
             )
-            dflash_capture = getattr(self, "dflash_proposer", None) is not None and in_production
-            mtp_capture = getattr(self, "mtp_proposer", None) is not None and in_production
+            profile_spec_capture = bool(getattr(self, "_profile_speculative_capture", False))
+            dflash_capture = getattr(self, "dflash_proposer", None) is not None and (
+                in_production or profile_spec_capture
+            )
+            mtp_capture = getattr(self, "mtp_proposer", None) is not None and (
+                in_production or profile_spec_capture
+            )
             if not is_prefill and not (dflash_capture or mtp_capture):
                 try:
                     if self.config.decode_graph and not dp_eager:
@@ -2535,22 +2544,38 @@ class ModelRunner:
             logits = self.run_model(input_ids, positions, is_prefill)
             self._capture_final_hidden = False
             if dflash_capture or mtp_capture:
-                offsets = ctx.cu_seqlens_q.tolist() if is_prefill else list(range(len(seqs) + 1))
-                starts = [s.num_prefilled_tokens if is_prefill else s.decode_input_position for s in seqs]
-                slots = (self.cache_manager.layer_batch_state.slot_mapping
-                         if self.draft_kv_store.extra_bytes_per_target_slot() else None)
-                if dflash_capture:
-                    self.dflash_proposer.ingest_features(
-                        seqs, ctx.captured_hidden_states, offsets, starts, slots
-                    )
-                else:
-                    for seq, start, lo, hi in zip(seqs, starts, offsets, offsets[1:]):
-                        tokens = seq.token_ids[start:start + hi - lo] if is_prefill else [seq.decode_input_token]
-                        self.mtp_proposer.ingest(
-                            seq, start, tokens, self._last_final_hidden[lo:hi],
-                            slots[lo:hi] if slots is not None else None,
-                        )
+                if profile_spec_capture:
+                    if dflash_capture and ctx.captured_hidden_states:
+                        chunk = min(4096, int(ctx.captured_hidden_states[0].shape[0]))
+                        if chunk > 0:
+                            sample_pos = torch.arange(chunk, device=self.device)
+                            sample_feat = torch.cat(
+                                [layer[:chunk] for layer in ctx.captured_hidden_states], dim=-1
+                            )
+                            self.dflash_proposer.draft_model.project_context_features(
+                                sample_feat, sample_pos
+                            )
+                            del sample_feat, sample_pos
+                        ctx.captured_hidden_states.clear()
                     self._last_final_hidden = None
+                else:
+                    offsets = ctx.cu_seqlens_q.tolist() if is_prefill else list(range(len(seqs) + 1))
+                    starts = [s.num_prefilled_tokens if is_prefill else s.decode_input_position for s in seqs]
+                    slots = (self.cache_manager.layer_batch_state.slot_mapping
+                             if self.draft_kv_store.extra_bytes_per_target_slot() else None)
+                    if dflash_capture:
+                        self.dflash_proposer.ingest_features(
+                            seqs, ctx.captured_hidden_states, offsets, starts, slots
+                        )
+                        ctx.captured_hidden_states.clear()
+                    else:
+                        for seq, start, lo, hi in zip(seqs, starts, offsets, offsets[1:]):
+                            tokens = seq.token_ids[start:start + hi - lo] if is_prefill else [seq.decode_input_token]
+                            self.mtp_proposer.ingest(
+                                seq, start, tokens, self._last_final_hidden[lo:hi],
+                                slots[lo:hi] if slots is not None else None,
+                            )
+                        self._last_final_hidden = None
 
             # 4. Token 采样 (仅 Rank 0)
             with profiler.record("model_sampler"):

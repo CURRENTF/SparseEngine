@@ -328,6 +328,9 @@ class Qwen35FullAttention(nn.Module):
         o = self.attn(q, k, v).flatten(1, -1)
         if not context.is_prefill and self.decode_attention_gate is not None:
             o = self.decode_attention_gate(o, gate)
+        elif not torch.is_grad_enabled():
+            gate.sigmoid_()
+            o.mul_(gate)
         else:
             o = o * torch.sigmoid(gate)
         return self._o_proj_chunked(o, hidden_states)

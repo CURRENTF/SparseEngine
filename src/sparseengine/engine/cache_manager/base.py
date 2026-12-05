@@ -909,7 +909,10 @@ class CacheManager(ABC):
             raise RuntimeError(
                 "Mixed prefix capacity requires a positive prefix_cache_block_size."
             )
-        return int(block_size * self.num_kv_layers * int(slot_bytes_per_layer))
+        slot_bytes = self.num_kv_layers * int(slot_bytes_per_layer) + int(
+            getattr(self.config, "draft_kv_bytes_per_shared_slot", 0) or 0
+        )
+        return int(block_size * slot_bytes)
 
     def prepare_step(self, seqs: list[Sequence], is_prefill: bool):
         if is_prefill:

@@ -21,6 +21,7 @@ from sparseengine.platforms import device_runtime
 class RecurrentPrefixPayload:
     token_count: int
     layer_states: dict[int, dict[str, torch.Tensor]] = field(default_factory=dict)
+    pool_slot: int | None = None
 
 
 @dataclass(frozen=True)
@@ -160,6 +161,11 @@ class RecurrentStateManager(VerifyParticipant):
         self.pending_prefix_payloads: dict[
             int, tuple[RecurrentPrefixPayload, dict[int, object]]
         ] = {}
+        self.prefix_snapshot_pool: dict[str, torch.Tensor] | None = None
+        self.prefix_snapshot_capacity: int = 0
+        self.prefix_snapshot_pool_bytes: int = 0
+        self.free_prefix_snapshot_slots: deque[int] = deque()
+        self._allocated_prefix_snapshot_slots: set[int] = set()
         config.recurrent_state_pool_bytes = int(self.pool_bytes)
         config.recurrent_state_bytes_per_row = int(self.bytes_per_row)
         config.recurrent_state_row_capacity = int(self.row_capacity)
@@ -266,8 +272,81 @@ class RecurrentStateManager(VerifyParticipant):
         )
         self.verify_batch = None
 
+    @property
+    def has_prefix_snapshot_pool(self) -> bool:
+        return self.prefix_snapshot_pool is not None
+
+    def init_prefix_snapshot_pool(self, capacity_blocks: int) -> None:
+        capacity_blocks = int(capacity_blocks)
+        if capacity_blocks <= 0:
+            raise ValueError(
+                f"Recurrent prefix snapshot pool capacity must be positive, got {capacity_blocks}."
+            )
+        if self.prefix_snapshot_pool is not None:
+            if self._allocated_prefix_snapshot_slots:
+                raise RuntimeError(
+                    "Cannot reinitialize recurrent prefix snapshot pool while slots are allocated: "
+                    f"allocated={len(self._allocated_prefix_snapshot_slots)}."
+                )
+            self.release_prefix_snapshot_pool()
+        num_layers = len(self.layer_idx_to_local)
+        # Contiguous [capacity, num_layers, *shape] slabs match the layer-strided
+        # pointer layout expected by commit_gdn_conv_window / reconstruct_gdn_ssm_from_tuples
+        # and eliminate runtime CUDA allocator fragmentation across prefix churn.
+        self.prefix_snapshot_pool = {
+            spec.name: torch.empty(
+                (capacity_blocks, num_layers, *spec.shape),
+                dtype=spec.dtype,
+                device=self.device,
+            )
+            for spec in self.state_spec.tensor_specs
+        }
+        self.prefix_snapshot_capacity = capacity_blocks
+        self.prefix_snapshot_pool_bytes = int(capacity_blocks * self.bytes_per_row)
+        self.free_prefix_snapshot_slots = deque(range(capacity_blocks))
+        self._allocated_prefix_snapshot_slots = set()
+
+    def release_prefix_snapshot_pool(self, *, force: bool = False) -> None:
+        if not force and self._allocated_prefix_snapshot_slots:
+            raise RuntimeError(
+                "Cannot release recurrent prefix snapshot pool while slots are allocated: "
+                f"allocated={len(self._allocated_prefix_snapshot_slots)}."
+            )
+        self.prefix_snapshot_pool = None
+        self.prefix_snapshot_capacity = 0
+        self.prefix_snapshot_pool_bytes = 0
+        self.free_prefix_snapshot_slots.clear()
+        self._allocated_prefix_snapshot_slots.clear()
+
+    def _acquire_prefix_snapshot_slot(self) -> tuple[int, dict[int, dict[str, torch.Tensor]]]:
+        if self.prefix_snapshot_pool is None:
+            raise RuntimeError("Recurrent prefix snapshot pool is not initialized.")
+        if not self.free_prefix_snapshot_slots:
+            raise RuntimeError(
+                "Recurrent prefix snapshot pool exhausted: "
+                f"capacity={self.prefix_snapshot_capacity} "
+                f"allocated={len(self._allocated_prefix_snapshot_slots)}."
+            )
+        slot = int(self.free_prefix_snapshot_slots.popleft())
+        self._allocated_prefix_snapshot_slots.add(slot)
+        states = {
+            idx: {name: pool[slot, local] for name, pool in self.prefix_snapshot_pool.items()}
+            for idx, local in self.layer_idx_to_local.items()
+        }
+        return slot, states
+
+    def allocate_prefix_snapshot_into(self, payload: RecurrentPrefixPayload) -> None:
+        if payload.layer_states or payload.pool_slot is not None:
+            raise RuntimeError("Recurrent prefix payload already owns device snapshot storage.")
+        slot, states = self._acquire_prefix_snapshot_slot()
+        payload.pool_slot = slot
+        payload.layer_states = states
+
     def allocate_verify_snapshot(self, token_count):
-        # Each Radix block owns its storage so eviction releases exactly its accounted bytes.
+        if self.prefix_snapshot_pool is not None:
+            slot, states = self._acquire_prefix_snapshot_slot()
+            return RecurrentPrefixPayload(token_count=int(token_count), layer_states=states, pool_slot=slot)
+        # Standalone fallback when RecurrentStateManager is constructed without a coordinator pool.
         slabs = {name: pool.new_empty((pool.size(0), *pool.shape[2:]))
                  for name, pool in self.all_layer_buffers.items()}
         states = {
@@ -438,6 +517,11 @@ class RecurrentStateManager(VerifyParticipant):
         self.free_rows.append(int(row))
 
     def reset_after_warmup(self) -> None:
+        if self._allocated_prefix_snapshot_slots:
+            raise RuntimeError(
+                "Recurrent prefix snapshot slots leaked across warmup reset: "
+                f"allocated={len(self._allocated_prefix_snapshot_slots)}."
+            )
         self.pending_prefix_payloads.clear()
         self.seq_id_to_row.clear()
         self.row_to_seq_id = [None] * self.row_capacity
@@ -575,6 +659,15 @@ class RecurrentStateManager(VerifyParticipant):
         row = self.seq_id_to_row.get(int(seq.seq_id))
         if row is None:
             raise RuntimeError(f"Cannot snapshot recurrent state for unknown seq_id={seq.seq_id}.")
+        if self.prefix_snapshot_pool is not None:
+            slot, payload_states = self._acquire_prefix_snapshot_slot()
+            for name, pool in self.prefix_snapshot_pool.items():
+                pool[slot].copy_(self.all_layer_buffers[name][:, row])
+            return RecurrentPrefixPayload(
+                token_count=token_count,
+                layer_states=payload_states,
+                pool_slot=slot,
+            )
         payload_states: dict[int, dict[str, torch.Tensor]] = {}
         for layer_idx, buffers in self.layer_buffers.items():
             if self.runtime_layout is not None and not self.runtime_layout.is_linear_attention(layer_idx):
@@ -615,6 +708,16 @@ class RecurrentStateManager(VerifyParticipant):
                 {int(layer_idx): event for layer_idx, event in readiness_events.items()},
             )
             return
+        if payload.pool_slot is not None and self.prefix_snapshot_pool is not None:
+            slot = int(payload.pool_slot)
+            if slot not in self._allocated_prefix_snapshot_slots:
+                raise RuntimeError(
+                    f"Cannot attach unallocated recurrent prefix snapshot slot={slot}."
+                )
+            row = self._allocate_row(int(seq.seq_id))
+            for name, pool in self.prefix_snapshot_pool.items():
+                self.all_layer_buffers[name][:, row].copy_(pool[slot])
+            return
         for layer_idx, state in payload.layer_states.items():
             self.set_layer_state(int(seq.seq_id), int(layer_idx), state)
 
@@ -641,7 +744,18 @@ class RecurrentStateManager(VerifyParticipant):
             self.pending_prefix_payloads.pop(int(seq_id), None)
 
     def free_prefix_recurrent_payload(self, payload: RecurrentPrefixPayload | None) -> None:
-        del payload
+        if payload is None:
+            return
+        slot = payload.pool_slot
+        if slot is not None:
+            if self.prefix_snapshot_pool is None or slot not in self._allocated_prefix_snapshot_slots:
+                raise RuntimeError(
+                    f"Cannot free unallocated recurrent prefix snapshot slot={slot}."
+                )
+            self._allocated_prefix_snapshot_slots.remove(slot)
+            self.free_prefix_snapshot_slots.append(int(slot))
+            payload.pool_slot = None
+        payload.layer_states = {}
 
     def prefix_recurrent_snapshot_nbytes(self) -> int:
         return int(self.bytes_per_row)

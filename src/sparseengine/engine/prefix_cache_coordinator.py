@@ -57,6 +57,7 @@ class PrefixCacheCoordinator(RadixPrefixRuntime):
         self.max_recurrent_bytes = int(config.prefix_recurrent_capacity_bytes)
         self._init_prefix_index()
         self._init_prefix_cache_runtime()
+        self._init_recurrent_snapshot_pool()
         self.pending_duplicate_refs: dict[int, list[bytes]] = {}
         self.pending_block_ids: set[bytes] = set()
         self.pending_recurrent_bytes = 0
@@ -65,6 +66,19 @@ class PrefixCacheCoordinator(RadixPrefixRuntime):
         self.skipped_capacity_blocks = 0
         if bool(getattr(config, "enable_prefix_cache_offload", False)):
             self._init_offload()
+
+    def _init_recurrent_snapshot_pool(self) -> None:
+        if self.prefix_cache is None:
+            return
+        init_pool = getattr(self.recurrent_state_manager, "init_prefix_snapshot_pool", None)
+        bytes_per_row = int(getattr(self.recurrent_state_manager, "bytes_per_row", 0) or 0)
+        if not callable(init_pool) or bytes_per_row <= 0:
+            return
+        capacity_blocks = self.max_recurrent_bytes // bytes_per_row
+        if self.prefix_cache.max_blocks is not None:
+            capacity_blocks = min(capacity_blocks, int(self.prefix_cache.max_blocks))
+        if capacity_blocks > 0:
+            init_pool(capacity_blocks)
 
     def _init_offload(self) -> None:
         if self.prefix_cache is None:
@@ -131,6 +145,7 @@ class PrefixCacheCoordinator(RadixPrefixRuntime):
                 int(layer_idx) for layer_idx in self.config.runtime_layout.kv_idx_to_layer_idx
             ),
             device_metadata_cache=self.cache_manager.metadata_cache if is_quest else None,
+            recurrent_state_manager=self.recurrent_state_manager,
         )
 
     def stats(self) -> dict[str, int]:
@@ -657,7 +672,10 @@ class PrefixCacheCoordinator(RadixPrefixRuntime):
                     host_blocks.append(block)
                 recurrent = payload.recurrent_payload
                 if isinstance(recurrent, RecurrentPrefixPayload):
-                    recurrent.layer_states = {}
+                    if recurrent.pool_slot is not None:
+                        self.recurrent_state_manager.free_prefix_recurrent_payload(recurrent)
+                    else:
+                        recurrent.layer_states = {}
             if host_blocks:
                 controller = self.prefix_offload_controller
                 assert controller is not None
