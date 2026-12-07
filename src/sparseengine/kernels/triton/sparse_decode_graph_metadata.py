@@ -146,4 +146,35 @@ def publish_uniform_sparse_decode_graph_slots(
     )
 
 
-__all__ = ["publish_uniform_sparse_decode_graph_slots"]
+__all__ = ["publish_uniform_sparse_decode_graph_slots", "publish_uniform_sparse_verify_graph_slots"]
+
+
+@triton.jit
+def _publish_verify_slots(table, layers, slots, rows, lengths, active, row_stride: tl.constexpr,
+                          layer_stride: tl.constexpr, B: tl.constexpr, W: tl.constexpr, BLOCK: tl.constexpr):
+    physical_layer = tl.program_id(0)
+    layer = tl.load(layers + physical_layer)
+    token = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    batch = token // W
+    mask = (batch < B) & tl.load(active + batch, mask=batch < B, other=False)
+    row = tl.load(rows + layer * B + batch, mask=mask, other=0)
+    end = tl.load(lengths + layer * B + batch, mask=mask, other=W)
+    slot = tl.load(slots + layer * B * W + token, mask=mask, other=-1)
+    loc = physical_layer * layer_stride + row * row_stride + end - W + token % W
+    tl.store(table + loc, slot, mask=mask)
+
+
+def publish_uniform_sparse_verify_graph_slots(table, layers, slots, rows, lengths, active, verify_width):
+    """Publish all KV layers, including nonuniform compressed lengths and padded rows."""
+    batch = active.numel()
+    if table.device.type == "cpu":
+        from .decode_graph_metadata import publish_verify_graph_slots
+
+        for kv_idx, layer in enumerate(layers.tolist()):
+            publish_verify_graph_slots(table[kv_idx], rows[layer], lengths[layer], slots[layer],
+                                       active, verify_width=verify_width)
+        return
+    _publish_verify_slots[(layers.numel(), triton.cdiv(batch * verify_width, 128))](
+        table, layers, slots, rows, lengths, active, table.stride(1), table.stride(0),
+        batch, verify_width, 128,
+    )

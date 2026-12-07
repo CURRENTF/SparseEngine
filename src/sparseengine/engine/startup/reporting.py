@@ -83,9 +83,12 @@ def build_startup_capacity_decision(
                 - graph_bytes,
             )
         )
+        pre_runtime_release = phases["persistent"][rank].get(
+            "pre_runtime_release_snapshot", post_graph_release,
+        )
         temporary_runtime_bytes = max(
             0,
-            int(snapshot.free_bytes) - int(post_graph_release.free_bytes),
+            int(snapshot.free_bytes) - int(pre_runtime_release.free_bytes),
         )
         runtime_persistent_bytes = max(
             0,

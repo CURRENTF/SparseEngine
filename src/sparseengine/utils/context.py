@@ -3,6 +3,9 @@ class Context:
         self.attention_validation_scope = object()
         self.is_prefill = False
         self.cu_seqlens_q = None
+        self.verify_width = 1
+        self.capture_hidden_layer_ids = None
+        self.captured_hidden_states = None
         self.now_layer_idx = 0
         self.cache_manager = None
         self.recurrent_state_manager = None
@@ -31,11 +34,16 @@ def set_context(
     recurrent_state_manager=None,
     *,
     moe_token_metadata=(None, None),
+    verify_width: int = 1,
+    capture_hidden_layer_ids=None,
 ):
     """Start a forward step, retaining allocated decode workspace until reset."""
     _CONTEXT.attention_validation_scope = object()
     _CONTEXT.is_prefill = is_prefill
     _CONTEXT.cu_seqlens_q = cu_seqlens_q
+    _CONTEXT.verify_width = int(verify_width)
+    _CONTEXT.capture_hidden_layer_ids = capture_hidden_layer_ids
+    _CONTEXT.captured_hidden_states = [] if capture_hidden_layer_ids else None
     _CONTEXT.now_layer_idx = 0
     _CONTEXT.cache_manager = cache_manager
     _CONTEXT.recurrent_state_manager = recurrent_state_manager

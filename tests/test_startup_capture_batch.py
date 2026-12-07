@@ -94,6 +94,28 @@ def test_capture_uses_short_seeds_for_full_context_capacity():
     assert not engine.scheduler.waiting and not engine.scheduler.decoding
 
 
+def test_startup_captures_largest_verify_batch_even_when_decode_bucket_is_larger():
+    engine, live, costs, events = _engine()
+    engine.config.decode_graph_capture_sizes = [1, 2, 4]
+    engine.config.resolved_speculative_method = "dflash"
+    engine.config.speculative_max_batch_size = 2
+    call = engine.model_runner.call
+
+    def capture(method, *args):
+        if method == "capture_speculative_verify_warmup":
+            events.append(("capture_verify", "unified", len(args[0])))
+        else:
+            return call(method, *args)
+
+    engine.model_runner.call = capture
+    assert engine._capture_startup_decode_graphs(0, respect_runtime_capacity=True) == 7
+    assert [(event[0], event[2]) for event in events if event[0].startswith("capture")] == [
+        ("capture", 4), ("capture_verify", 2), ("capture", 2),
+        ("capture", 1), ("capture_verify", 1),
+    ]
+    assert not live and not costs
+
+
 def test_capture_reaches_full_batch_after_prefill_compaction():
     engine, live, costs, events = _engine()
     parked, offset = engine._prepare_startup_capture_batch(

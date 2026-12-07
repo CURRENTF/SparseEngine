@@ -429,7 +429,7 @@ def test_bound_decode_calls_fused_raw_gating_kernel_without_dispatch():
         )
 
     assert actual is output
-    assert kernel.call_args.kwargs == {
+    expected = {
         "q": q,
         "k": k,
         "v": v,
@@ -442,6 +442,7 @@ def test_bound_decode_calls_fused_raw_gating_kernel_without_dispatch():
         "a_raw": a,
         "b_raw": b,
     }
+    assert all(kernel.call_args.kwargs[key] is value for key, value in expected.items())
 
 
 def test_triton_prefill_provider_expands_qk_to_value_heads():

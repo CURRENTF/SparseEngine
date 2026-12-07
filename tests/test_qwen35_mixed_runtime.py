@@ -2897,3 +2897,180 @@ def test_decode_window_failure_preempts_and_releases_lease_before_replay():
     assert seqs[1] in scheduler.waiting
     runtime.free_seq(seqs[0].seq_id)
     assert runtime.decode_reservations.outstanding() == {}
+
+
+def test_recurrent_prefix_snapshot_pool_reuses_fixed_storage_and_fails_fast():
+    """Catches dynamic recurrent snapshot allocation/fragmentation, slot leaks, and double-free."""
+    config = SimpleNamespace(
+        max_num_seqs_in_gpu=4,
+        prefix_cache_block_size=4,
+        runtime_layout=SimpleNamespace(
+            linear_attention_layer_indices=(0, 2),
+            is_linear_attention=lambda idx: idx in (0, 2),
+        ),
+    )
+    spec = RecurrentStateSpec(
+        name="qwen3_5",
+        tensor_specs=(
+            RecurrentTensorSpec("conv_state", (4, 3), torch.float16),
+            RecurrentTensorSpec("recurrent_state", (2, 3, 3), torch.float32),
+        ),
+    )
+    manager = RecurrentStateManager(
+        config,
+        _single_process_parallel_context(),
+        device=torch.device("cpu"),
+        state_spec=spec,
+    )
+    manager.init_prefix_snapshot_pool(capacity_blocks=2)
+    assert manager.has_prefix_snapshot_pool
+    assert manager.prefix_snapshot_pool_bytes == 2 * manager.bytes_per_row
+
+    pool_ranges = {
+        name: (slab.data_ptr(), slab.data_ptr() + slab.numel() * slab.element_size())
+        for name, slab in manager.prefix_snapshot_pool.items()
+    }
+    seq_a = SimpleNamespace(seq_id=11)
+    seq_b = SimpleNamespace(seq_id=12)
+    conv_0 = torch.arange(12, dtype=torch.float16).reshape(4, 3)
+    conv_2 = (torch.arange(12, dtype=torch.float16) + 100).reshape(4, 3)
+    rec_0 = torch.arange(18, dtype=torch.float32).reshape(2, 3, 3)
+    rec_2 = (torch.arange(18, dtype=torch.float32) + 50).reshape(2, 3, 3)
+    manager.set_layer_state(seq_a.seq_id, 0, {"conv_state": conv_0, "recurrent_state": rec_0})
+    manager.set_layer_state(seq_a.seq_id, 2, {"conv_state": conv_2, "recurrent_state": rec_2})
+
+    snap_a = manager.build_prefix_recurrent_payload(seq_a, token_count=4)
+    snap_v = manager.allocate_verify_snapshot(token_count=8)
+    assert snap_a.pool_slot is not None and snap_v.pool_slot is not None
+    assert snap_a.pool_slot != snap_v.pool_slot
+
+    # Every pooled view must reside inside the fixed preallocated slab and keep layers contiguous.
+    for payload in (snap_a, snap_v):
+        for name, (base, end) in pool_ranges.items():
+            t0 = payload.layer_states[0][name]
+            t2 = payload.layer_states[2][name]
+            assert base <= t0.data_ptr() < end
+            assert t2.data_ptr() - t0.data_ptr() == t0.numel() * t0.element_size()
+
+    # Pool exhaustion must fail fast rather than falling back to unpooled allocation.
+    with pytest.raises(RuntimeError, match="exhausted"):
+        manager.build_prefix_recurrent_payload(seq_a, token_count=4)
+    with pytest.raises(RuntimeError, match="exhausted"):
+        manager.allocate_verify_snapshot(token_count=12)
+
+    # Pooled attach copies exact state into another sequence row.
+    manager.attach_prefix_recurrent_payload(seq_b, snap_a)
+    restored_0 = manager.get_layer_state(seq_b.seq_id, 0)
+    restored_2 = manager.get_layer_state(seq_b.seq_id, 2)
+    assert torch.equal(restored_0["conv_state"], conv_0)
+    assert torch.equal(restored_0["recurrent_state"], rec_0)
+    assert torch.equal(restored_2["conv_state"], conv_2)
+    assert torch.equal(restored_2["recurrent_state"], rec_2)
+
+    # Warmup reset must reject leaked snapshot slots.
+    with pytest.raises(RuntimeError, match="leaked"):
+        manager.reset_after_warmup()
+
+    slot_a = snap_a.pool_slot
+    manager.free_prefix_recurrent_payload(snap_a)
+    with pytest.raises(RuntimeError, match="unallocated"):
+        manager.attach_prefix_recurrent_payload(seq_b, RecurrentPrefixPayload(4, {}, pool_slot=slot_a))
+    with pytest.raises(RuntimeError, match="unallocated"):
+        manager.free_prefix_recurrent_payload(RecurrentPrefixPayload(4, {}, pool_slot=slot_a))
+
+    # Reallocation reuses the freed slot in-place without growing storage.
+    reused = manager.build_prefix_recurrent_payload(seq_a, token_count=4)
+    assert reused.pool_slot == slot_a
+    manager.free_prefix_recurrent_payload(reused)
+    manager.free_prefix_recurrent_payload(snap_v)
+    manager.reset_after_warmup()
+    assert len(manager.free_prefix_snapshot_slots) == 2
+    manager.release_prefix_snapshot_pool()
+    assert not manager.has_prefix_snapshot_pool
+
+
+def test_mixed_prefix_coordinator_churn_preserves_snapshot_pool_slots():
+    """Catches recurrent snapshot pool slot leaks across Radix insertion, eviction, and reset."""
+    spec = RecurrentStateSpec(
+        name="qwen3_5",
+        tensor_specs=(
+            RecurrentTensorSpec("conv_state", (2, 2), torch.float16),
+            RecurrentTensorSpec("recurrent_state", (1, 2, 2), torch.float32),
+        ),
+    )
+    layout = SimpleNamespace(
+        linear_attention_layer_indices=(0,),
+        is_linear_attention=lambda idx: idx == 0,
+    )
+    config = SimpleNamespace(
+        max_num_seqs_in_gpu=4,
+        enable_prefix_caching=True,
+        prefix_cache_block_size=4,
+        prefix_cache_max_blocks=2,
+        prefix_recurrent_capacity_bytes=2 * spec.bytes_for_layers(1),
+        model="test",
+        hf_config=SimpleNamespace(model_type="test", dtype=torch.float16),
+        tensor_parallel_size=1,
+        sparse_method="",
+        prefix_cache_salt="",
+        runtime_layout=layout,
+    )
+    recurrent_manager = RecurrentStateManager(
+        config,
+        _single_process_parallel_context(),
+        device=torch.device("cpu"),
+        state_spec=spec,
+    )
+    cache_manager = SimpleNamespace(
+        build_prefix_kv_payload=lambda seq, start, end: (seq.seq_id, start, end),
+        prefix_kv_payload_nbytes=lambda _payload: 16,
+        mark_materialized_prefix_kv_payload=lambda _seq, _payload: None,
+        free_prefix_kv_payload=lambda _payload: None,
+    )
+    coordinator = PrefixCacheCoordinator(config, cache_manager, recurrent_manager)
+    assert recurrent_manager.has_prefix_snapshot_pool
+    assert recurrent_manager.prefix_snapshot_capacity == 2
+
+    # Churn 6 distinct blocks through a 2-block pool (4 evictions).
+    for idx in range(6):
+        seq = Sequence([idx * 10 + j for j in range(4)], SamplingParams(max_tokens=1))
+        seq.current_chunk_size = 4
+        recurrent_manager.set_layer_state(
+            seq.seq_id,
+            0,
+            {
+                "conv_state": torch.full((2, 2), float(idx), dtype=torch.float16),
+                "recurrent_state": torch.full((1, 2, 2), float(idx), dtype=torch.float32),
+            },
+        )
+        coordinator.record_step_tokens([seq], is_prefill=True)
+        coordinator.commit_pending_blocks([seq])
+        coordinator.release_seq(seq.seq_id)
+        recurrent_manager.free_seq(seq.seq_id)
+
+    assert len(coordinator.prefix_cache.blocks) == 2
+    assert len(recurrent_manager.free_prefix_snapshot_slots) == 0
+    coordinator.reset_after_warmup()
+    recurrent_manager.reset_after_warmup()
+    assert len(recurrent_manager.free_prefix_snapshot_slots) == 2
+
+
+def test_joint_prefix_budget_includes_shared_draft_kv_slots():
+    """Catches under-allocating KV slots and over-reserving recurrent snapshots with shared-slot draft KV."""
+    manager = _budget_test_manager(
+        free_bytes=8_000_000,
+        peak_bytes=1_000_000,
+        current_bytes=1_000_000,
+        prefix_on=True,
+    )
+    manager.config.draft_kv_bytes_per_shared_slot = 20
+
+    kv_allocatable_bytes, slot_bytes_per_layer = manager._get_available_slots_info()
+
+    # slot_bytes = 2 layers * 40 B + 20 B draft = 100 B/slot -> 4 tokens/block = 400 B KV/block.
+    assert slot_bytes_per_layer == 40
+    assert manager.config.prefix_kv_bytes_per_block == 400
+    block_cap = manager.config.prefix_kv_block_capacity
+    assert block_cap == manager.config.prefix_cache_max_blocks
+    assert manager.config.prefix_recurrent_capacity_bytes == block_cap * 400
+    assert kv_allocatable_bytes == block_cap * 400

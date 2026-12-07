@@ -243,7 +243,9 @@ class MLAAttention:
         )
         context = get_context()
         valid_batch_size = (
-            int(q_nope_absorbed.shape[0]) if context.seqs is None else len(context.seqs)
+            int(view.meta.req_indices.numel())
+            if context.seqs is None
+            else len(context.seqs)
         )
         return self.provider.run(
             q_nope_absorbed,

@@ -11,6 +11,8 @@ from sparseengine.config import Config
 from sparseengine.distributed import ParallelContext
 from sparseengine.engine.decode_graph_contract import CacheDecodeGraphState
 from sparseengine.engine.sequence import Sequence
+from sparseengine.engine.speculative.protocol import GpuSpeculativeProposal
+from sparseengine.engine.speculative.verify_inputs import pack_verify_inputs
 from sparseengine.engine.prefill import (
     PREFILL_EXECUTION_CHUNKED,
     PREFILL_EXECUTION_FULL,
@@ -186,6 +188,12 @@ class SnapKVCacheManager(CacheManager):
         self._decode_static_buffers: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self._decode_static_index_buffers: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self._decode_static_state_binding_key: tuple[int, int, int, int] | None = None
+        self._verify_static_buffers: dict[
+            tuple[int, int],
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        ] = {}
+        self._verify_layer_ids = None
+        self._pending_verify_allocation = None
         self._prefill_attn_score_accumulators: dict[tuple[int, int], torch.Tensor] = {}
         self._prefill_context_lens_cpu_by_layer: dict[int, tuple[int, ...]] = {}
         self._prefill_score_metadata_cache: dict[
@@ -1053,13 +1061,18 @@ class SnapKVCacheManager(CacheManager):
         cache, positions_cache = self._decode_query_cache_layer(layer_idx)
         state = self.get_layer_batch_states(layer_idx)
         rows = state.req_indices.to(torch.long)
+        verify_width = int(getattr(get_context(), "verify_width", 1))
+        if verify_width > 1:
+            q = q[0::verify_width]
+            positions = state.context_lens.to(torch.long) - verify_width
+        else:
+            positions = state.context_lens.to(torch.long) - 1
         active_mask = self._decode_query_active_mask
         if active_mask is not None:
             rows = torch.where(
                 active_mask[:q.shape[0]], rows,
                 torch.full_like(rows, int(self.max_buffer_rows)),
             )
-        positions = state.context_lens.to(torch.long) - 1
         cols = positions.remainder(self._decode_query_window)
         cache[rows, cols] = q
         positions_cache[rows, cols] = positions.to(torch.int32)
@@ -3803,3 +3816,286 @@ class SnapKVCacheManager(CacheManager):
             req_indices.copy_(layers_req_indices[first_layer])
 
             return input_ids, positions, None
+
+    def _get_verify_static_buffers(
+        self,
+        graph_batch_size: int,
+        verify_width: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        key = (int(graph_batch_size), int(verify_width))
+        buffers = self._verify_static_buffers.get(key)
+        if buffers is None:
+            if self._verify_layer_ids is None:
+                self._verify_layer_ids = torch.tensor(
+                    self.kv_transformer_layer_indices(), dtype=torch.int32, device=self.device
+                )
+            b, w = key
+            pin_memory = bool(
+                self.device.type != "cpu" and device_runtime.supports_pin_memory()
+            )
+            buffers = (
+                torch.empty((self.num_layers, b * w), dtype=torch.int32, device=self.device),
+                torch.empty((self.num_layers, b), dtype=torch.int32, device=self.device),
+                torch.empty((self.num_layers, b), dtype=torch.int32, device=self.device),
+                torch.empty((self.num_layers, b), dtype=torch.int32, pin_memory=pin_memory),
+                torch.empty((self.num_layers, b), dtype=torch.int32, pin_memory=pin_memory),
+            )
+            self._verify_static_buffers[key] = buffers
+        return buffers
+
+    def can_verify_speculative_batch(
+        self,
+        seqs: list[Sequence],
+        verify_width: int,
+        *,
+        reserved_decode_slots: int = 0,
+    ) -> bool:
+        """Check per-layer free KV slots and row capacities for speculative verify."""
+        if not seqs or verify_width <= 1:
+            return False
+        needed = len(seqs) * int(verify_width) + int(reserved_decode_slots)
+        for layer_id in self.kv_transformer_layer_indices():
+            if self._num_free_slots[layer_id] < needed:
+                return False
+        return all(self.verify_row_capacity(seq) >= verify_width for seq in seqs)
+
+    def verify_row_capacity(self, seq: Sequence) -> int:
+        capacity = self.max_model_len
+        for layer_id in self.kv_transformer_layer_indices():
+            buf = self.buffer_req_to_token_slots[layer_id]
+            row = self.seq_id_to_row[layer_id].get(seq.seq_id)
+            if buf is None or row is None:
+                return 0
+            capacity = min(capacity, int(buf.shape[1]) - int(self.row_seq_lens[layer_id][row]))
+        return capacity
+
+    @torch.no_grad()
+    def prepare_verify_graph_step(
+        self,
+        seqs: list[Sequence],
+        draft_tokens_batch: list[list[int]] | GpuSpeculativeProposal,
+        *,
+        verify_width: int,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        context_lens: torch.Tensor,
+        req_indices: torch.Tensor,
+        active_mask: torch.Tensor,
+        host_input_ids: torch.Tensor,
+        host_positions: torch.Tensor,
+        host_context_lens: torch.Tensor,
+        host_req_indices: torch.Tensor,
+        host_active_mask: torch.Tensor,
+        context_capacity: int | None = None,
+        publish_slots_outside_graph: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Stage per-layer speculative slots for SnapKV/StreamingLLM/H2O/PyramidKV."""
+        if getattr(self, "_pending_verify_allocation", None) is not None:
+            raise RuntimeError(
+                "Previous sparse speculative verify step was neither committed nor rolled back."
+            )
+        real_batch_size = len(seqs)
+        verify_width = int(verify_width)
+        graph_batch_size = int(req_indices.numel())
+        if real_batch_size <= 0 or real_batch_size > graph_batch_size:
+            raise ValueError(
+                f"Invalid verify batch size: real={real_batch_size} graph={graph_batch_size}."
+            )
+        if len(draft_tokens_batch) != real_batch_size:
+            raise ValueError("draft_tokens_batch length must match seqs length.")
+        if int(input_ids.numel()) != graph_batch_size * verify_width:
+            raise ValueError(
+                "Verify input_ids length must equal graph_batch_size * verify_width."
+            )
+
+        self._decode_static_state_binding_key = None
+        layer_ids = list(self.kv_transformer_layer_indices())
+        seq_ids = [seq.seq_id for seq in seqs]
+        needed = real_batch_size * verify_width
+        (
+            layer_slot_mapping,
+            layer_context_lens,
+            layer_req_indices,
+            host_layer_context_lens,
+            host_layer_req_indices,
+        ) = self._get_verify_static_buffers(graph_batch_size, verify_width)
+
+        # Validate per-layer capacity before mutating any state.
+        per_layer_rows: dict[int, np.ndarray] = {}
+        per_layer_old_lens: dict[int, np.ndarray] = {}
+        per_layer_new_lens: dict[int, np.ndarray] = {}
+        for layer_id in layer_ids:
+            if self._num_free_slots[layer_id] < needed:
+                raise RuntimeError(
+                    f"Out of sparse KV slots for verify on layer {layer_id}: "
+                    f"need={needed} free={self._num_free_slots[layer_id]}."
+                )
+            rows = np.asarray(
+                [self.seq_id_to_row[layer_id][sid] for sid in seq_ids], dtype=np.int32
+            )
+            old_lens = self.row_seq_lens[layer_id][rows].copy()
+            new_lens = old_lens + verify_width
+            max_cols = int(self.buffer_req_to_token_slots[layer_id].shape[1])
+            if np.any(new_lens > max_cols):
+                raise ValueError(
+                    f"Speculative verify exceeds sparse row capacity on layer {layer_id}."
+                )
+            if context_capacity is not None and int(new_lens.max()) > int(context_capacity):
+                raise ValueError(
+                    f"Speculative verify exceeded graph context capacity on layer {layer_id}: "
+                    f"requested={int(new_lens.max())} captured={int(context_capacity)}."
+                )
+            per_layer_rows[layer_id] = rows
+            per_layer_old_lens[layer_id] = old_lens
+            per_layer_new_lens[layer_id] = new_lens
+
+        # Allocate per-layer verify slots and populate static per-layer buffers.
+        per_layer_alloc_2d: dict[int, torch.Tensor] = {}
+        self._pending_verify_allocation = (
+            per_layer_alloc_2d.keys(),
+            per_layer_rows,
+            per_layer_old_lens,
+            per_layer_alloc_2d,
+            verify_width,
+        )
+
+        host_ctx_np = host_layer_context_lens.numpy()
+        host_req_np = host_layer_req_indices.numpy()
+        for layer_id in layer_ids:
+            ptr = self._num_free_slots[layer_id]
+            new_slots = self.free_slots_stack[layer_id][ptr - needed : ptr].clone()
+            self._num_free_slots[layer_id] = ptr - needed
+            rows = per_layer_rows[layer_id]
+            new_lens = per_layer_new_lens[layer_id]
+            self.row_seq_lens[layer_id][rows] = new_lens
+            per_layer_alloc_2d[layer_id] = new_slots.view(real_batch_size, verify_width)
+
+            layer_slot_mapping[layer_id, :needed].copy_(new_slots)
+            if graph_batch_size > real_batch_size:
+                layer_slot_mapping[layer_id, needed:].fill_(-1)
+            host_ctx_np[layer_id, :real_batch_size] = new_lens.astype(np.int32, copy=False)
+            host_req_np[layer_id, :real_batch_size] = rows
+            if graph_batch_size > real_batch_size:
+                host_ctx_np[layer_id, real_batch_size:] = int(new_lens[0])
+                host_req_np[layer_id, real_batch_size:] = int(rows[0])
+
+        pack_verify_inputs(
+            seqs, draft_tokens_batch, verify_width, input_ids, positions, host_input_ids, host_positions,
+        )
+
+        first_layer = layer_ids[0]
+        ctx_np = host_context_lens.numpy()
+        req_np = host_req_indices.numpy()
+        mask_np = host_active_mask.numpy()
+        ctx_np[:graph_batch_size] = host_ctx_np[first_layer, :graph_batch_size]
+        req_np[:graph_batch_size] = host_req_np[first_layer, :graph_batch_size]
+        mask_np[:real_batch_size] = True
+        if graph_batch_size > real_batch_size:
+            mask_np[real_batch_size:] = False
+
+        non_blocking = bool(host_input_ids.is_pinned())
+        layer_context_lens.copy_(host_layer_context_lens, non_blocking=non_blocking)
+        layer_req_indices.copy_(host_layer_req_indices, non_blocking=non_blocking)
+        context_lens.copy_(host_context_lens, non_blocking=non_blocking)
+        req_indices.copy_(host_req_indices, non_blocking=non_blocking)
+        active_mask.copy_(host_active_mask, non_blocking=non_blocking)
+        slot_mapping.copy_(layer_slot_mapping[first_layer])
+        self._decode_query_active_mask = active_mask
+
+        if publish_slots_outside_graph:
+            self.prepare_verify_graph_in(
+                req_indices=req_indices,
+                context_lens=context_lens,
+                slot_mapping=slot_mapping,
+                active_mask=active_mask,
+                verify_width=verify_width,
+            )
+
+        for layer_id in layer_ids:
+            state = self.layer_batch_states[layer_id]
+            state.slot_mapping = layer_slot_mapping[layer_id]
+            state.context_lens = layer_context_lens[layer_id]
+            state.req_indices = layer_req_indices[layer_id]
+            state.max_context_len = (
+                int(context_capacity)
+                if context_capacity is not None
+                else int(per_layer_new_lens[layer_id].max())
+            )
+        return input_ids, positions
+
+    def prepare_verify_graph_in(
+        self,
+        *,
+        req_indices: torch.Tensor,
+        context_lens: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        active_mask: torch.Tensor,
+        verify_width: int,
+    ) -> None:
+        del context_lens, slot_mapping
+        from sparseengine.kernels.triton.sparse_decode_graph_metadata import publish_uniform_sparse_verify_graph_slots
+
+        slots, lengths, rows, _, _ = self._get_verify_static_buffers(req_indices.numel(), verify_width)
+        publish_uniform_sparse_verify_graph_slots(
+            self.buffer_req_to_token_slots_tensor, self._verify_layer_ids, slots, rows, lengths,
+            active_mask, verify_width,
+        )
+
+    @torch.no_grad()
+    def commit_verify_step(
+        self,
+        seqs: list[Sequence],
+        retained_counts: list[int],
+        accepted_input_tokens: list[list[int]],
+    ) -> None:
+        """Retain accepted per-layer sparse KV slots and recycle rejected slots."""
+        del accepted_input_tokens
+        pending = getattr(self, "_pending_verify_allocation", None)
+        if pending is None:
+            raise RuntimeError("commit_verify_step called with no pending sparse verify allocation.")
+        layer_ids, layer_rows, layer_old_lens, allocated, width = pending
+        if len(retained_counts) != len(seqs) or not all(1 <= k <= width for k in retained_counts):
+            raise ValueError("Invalid retained counts for the sparse verify allocation.")
+        rejected = [i * width + j for i, keep in enumerate(retained_counts) for j in range(keep, width)]
+        indices = torch.tensor(rejected, device=self.device, dtype=torch.long) if rejected else None
+        for layer in layer_ids:
+            rows, old_lens = layer_rows[layer], layer_old_lens[layer]
+            if indices is not None:
+                ptr = self._num_free_slots[layer]
+                # These entries only become free once every layer is ready.
+                torch.index_select(allocated[layer].flatten(), 0, indices,
+                                   out=self.free_slots_stack[layer][ptr:ptr + len(rejected)])
+                table = self.buffer_req_to_token_slots[layer]
+                for row, start, keep in zip(rows, old_lens, retained_counts):
+                    if keep < width:
+                        table[row, start + keep:start + width] = 0
+            self.row_seq_lens[layer][rows] = old_lens + retained_counts
+        for layer in layer_ids:
+            self._num_free_slots[layer] += len(rejected)
+        self._pending_verify_allocation = None
+
+    @torch.no_grad()
+    def rollback_verify_step(self) -> None:
+        """Fully roll back a pending per-layer sparse speculative verify allocation."""
+        pending = getattr(self, "_pending_verify_allocation", None)
+        if pending is None:
+            return
+        self._pending_verify_allocation = None
+        layer_ids, per_layer_rows, per_layer_old_lens, per_layer_alloc_2d, verify_width = pending
+        for layer_id in layer_ids:
+            rows = per_layer_rows[layer_id]
+            old_lens = per_layer_old_lens[layer_id]
+            alloc_2d = per_layer_alloc_2d[layer_id]
+            row_lens = self.row_seq_lens[layer_id]
+            slot_table = self.buffer_req_to_token_slots[layer_id]
+            for i in range(len(rows)):
+                row = int(rows[i])
+                old_len = int(old_lens[i])
+                row_lens[row] = old_len
+                slot_table[row, old_len : old_len + verify_width] = 0
+            flat = alloc_2d.reshape(-1)
+            n_free = int(flat.numel())
+            ptr = self._num_free_slots[layer_id]
+            self.free_slots_stack[layer_id][ptr : ptr + n_free].copy_(flat)
+            self._num_free_slots[layer_id] = ptr + n_free

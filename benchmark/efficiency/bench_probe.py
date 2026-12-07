@@ -38,6 +38,7 @@ from benchmark.efficiency.metrics import (
     percentile as _percentile,
     request_metrics,
     request_summary,
+    speculative_acceptance_metrics,
     request_timeline_metrics as _request_phase_metrics_from_timestamps,
     tpot_concurrency_proxy_tps as _tpot_concurrency_proxy_tps,
 )
@@ -795,7 +796,8 @@ def run_sparseengine_probe(
                         for request in warmup_trace[offset:offset + width]:
                             waiting_for_first.add(int(llm.add_request(
                                 request.prompt_token_ids,
-                                SamplingParams(temperature=0.0, top_p=1.0, top_k=1,
+                                SamplingParams(temperature=args.temperature, top_p=args.top_p,
+                                               top_k=1 if args.temperature <= 1e-10 else 0,
                                                ignore_eos=True, max_tokens=request.output_len,
                                                presence_penalty=args.presence_penalty,
                                                repetition_penalty=args.repetition_penalty),
@@ -837,6 +839,8 @@ def run_sparseengine_probe(
                         prefix_prime = _prime_shared_prompt(args, llm, trace)
                         state_before = llm.debug_sparse_state_summaries()[0]
                         graph_before = state_before["decode_graph"]
+                        spec_stats = getattr(llm, "speculative_stats", None)
+                        spec_before = spec_stats() if spec_stats else None
                         t_start = time.perf_counter()
 
                         seq_to_request: dict[int, Any] = {}
@@ -859,7 +863,8 @@ def run_sparseengine_probe(
                                 arrival = t_start if wave_size else time.perf_counter()
                                 seq_id = int(llm.add_request(
                                     request.prompt_token_ids,
-                                    SamplingParams(temperature=0.0, top_p=1.0, top_k=1,
+                                    SamplingParams(temperature=args.temperature, top_p=args.top_p,
+                                                   top_k=1 if args.temperature <= 1e-10 else 0,
                                                    ignore_eos=True, max_tokens=request.output_len,
                                                    presence_penalty=args.presence_penalty,
                                                    repetition_penalty=args.repetition_penalty),
@@ -912,6 +917,13 @@ def run_sparseengine_probe(
                             raise RuntimeError("Wave workload ended before all requests were admitted")
 
                         elapsed_s = time.perf_counter() - t_start
+                        spec_after = spec_stats() if spec_stats else None
+                        spec_counts = {
+                            key: spec_after[key] - spec_before[key]
+                            for key in ("verified_sequences", "total_emitted_tokens",
+                                        "total_proposed_tokens", "total_accepted_draft_tokens",
+                                        "bypass_steps")
+                        } if spec_after is not None else {}
                         state_after = llm.debug_sparse_state_summaries()[0]
                         graph_after = state_after["decode_graph"]
                         compression = (context_compaction_evidence(state_before, state_after,
@@ -974,6 +986,8 @@ def run_sparseengine_probe(
                             "status": "success",
                             "elapsed_s": elapsed_s,
                             "prefix_prime": prefix_prime,
+                            "speculative_counts": spec_counts,
+                            **speculative_acceptance_metrics([spec_counts] if spec_counts else []),
                             "context_compaction": compression,
                             "ttft_ms": ttft_ms,
                             "batch_max_ttft_ms": max(row["ttft_ms"] for row in request_results),
@@ -1055,6 +1069,7 @@ def run_sparseengine_probe(
                     "concurrency": bs,
                     "request_count": bs,
                     **request_stats,
+                    **speculative_acceptance_metrics([r["speculative_counts"] for r in iter_records if r["speculative_counts"]]),
                     "batch_max_ttft_ms_mean": statistics.fmean(r["batch_max_ttft_ms"] for r in iter_records),
                     "tpot_timing_scope": REQUEST_TPOT_SCOPE,
                     "tpot_concurrency_proxy_tps": _tpot_concurrency_proxy_tps(
@@ -1151,9 +1166,9 @@ def run_sparseengine_churn(
                             llm.add_request(
                                 request.prompt_token_ids,
                                 SamplingParams(
-                                    temperature=0.0,
-                                    top_p=1.0,
-                                    top_k=1,
+                                    temperature=args.temperature,
+                                    top_p=args.top_p,
+                                    top_k=1 if args.temperature <= 1e-10 else 0,
                                     ignore_eos=True,
                                     max_tokens=request.output_len,
                                     presence_penalty=args.presence_penalty,
@@ -1196,9 +1211,9 @@ def run_sparseengine_churn(
                                     llm.add_request(
                                         request.prompt_token_ids,
                                         SamplingParams(
-                                            temperature=0.0,
-                                            top_p=1.0,
-                                            top_k=1,
+                                            temperature=args.temperature,
+                                            top_p=args.top_p,
+                                            top_k=1 if args.temperature <= 1e-10 else 0,
                                             ignore_eos=True,
                                             max_tokens=request.output_len,
                                             presence_penalty=args.presence_penalty,
@@ -1973,6 +1988,10 @@ def parse_args():
         help="fixed measures one variable-length batch; churn oversubscribes the scheduler.",
     )
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--temperature", type=float, default=0.0,
+                        help="Native request sampling temperature, also used during warmup.")
+    parser.add_argument("--top-p", type=float, default=1.0,
+                        help="Native request nucleus cutoff, also used during warmup.")
     parser.add_argument("--presence-penalty", type=float, default=0.,
                         help="Native SparseEngine request presence penalty; also applied during warmup.")
     parser.add_argument("--repetition-penalty", type=float, default=1.,
@@ -2063,12 +2082,18 @@ def parse_args():
         help="nvidia-smi activity sampling interval for each measured case.",
     )
     args = parser.parse_args()
+    if not math.isfinite(args.temperature) or args.temperature < 0:
+        parser.error("--temperature must be finite and nonnegative")
+    if not math.isfinite(args.top_p) or not 0 < args.top_p <= 1:
+        parser.error("--top-p must be in (0, 1]")
     if not math.isfinite(args.presence_penalty) or not -2 <= args.presence_penalty <= 2:
         parser.error("--presence-penalty must be finite and in [-2, 2]")
     if not math.isfinite(args.repetition_penalty) or args.repetition_penalty <= 0:
         parser.error("--repetition-penalty must be finite and positive")
     if args.engine != "sparseengine" and (args.presence_penalty != 0 or args.repetition_penalty != 1):
         parser.error("Sampling penalty probes currently require --engine sparseengine")
+    if (args.engine != "sparseengine" or args.decode_only_steps) and (args.temperature != 0 or args.top_p != 1):
+        parser.error("Stochastic sampling requires a native request-mode probe")
     return args
 
 

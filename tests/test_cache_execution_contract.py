@@ -69,10 +69,11 @@ def test_terminal_cleanup_attempts_every_owner_after_post_detach_failure():
     runtime.cache_manager = SimpleNamespace(free_seq=detached_then_failed)
     runtime.prefix_cache_coordinator = SimpleNamespace(release_seq=lambda sid: calls.append(('prefix', sid)))
     runtime.recurrent_state_manager = SimpleNamespace(free_seq=lambda sid: calls.append(('recurrent', sid)))
+    runtime.draft_kv_store = SimpleNamespace(free_seq=lambda sid: calls.append(('draft', sid)))
     runtime._resident_seq_ids = {71}
     with pytest.raises(RuntimeError, match='host offload'):
         runtime.free_seq(71)
-    assert calls == [('window', 71), ('cache', 71), ('prefix', 71), ('recurrent', 71)]
+    assert calls == [('window', 71), ('cache', 71), ('prefix', 71), ('recurrent', 71), ('draft', 71)]
     assert not runtime._resident_seq_ids
 
 

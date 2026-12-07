@@ -344,10 +344,12 @@ class LLMEngine:
         # must not consume persistent ChainCache identities across warmup
         # batches or CUDA Graph families.
         self._startup_warmup_active = True
+        self.model_runner.call("set_startup_warmup_active", True)
         try:
             self._warmup()
         finally:
             self._startup_warmup_active = False
+            self.model_runner.call("set_startup_warmup_active", False)
         self.model_runner.call("arm_runtime_compilation_guard")
         if profiler_reset_after_warmup():
             profiler.reset()
@@ -355,6 +357,11 @@ class LLMEngine:
         if config.async_scheduling:
             from sparseengine.engine.async_scheduling.scheduler import AsyncScheduler
             self._async_scheduler = AsyncScheduler(self)
+
+    def speculative_stats(self) -> dict[str, int | float] | None:
+        if not getattr(self.config, "resolved_speculative_method", ""):
+            return None
+        return self.model_runner.call("get_speculative_stats")
 
     @staticmethod
     def _build_delimiter_token_ids(tokenizer) -> list[int]:
@@ -564,7 +571,7 @@ class LLMEngine:
     ) -> int:
         if not self.config.decode_graph:
             return prompt_offset
-        startup_plan = build_decode_cuda_graph_startup_plan(self.config)
+        startup_plan = sorted(build_decode_cuda_graph_startup_plan(self.config), reverse=True)
         sequential_plan = set()
         if respect_runtime_capacity:
             plan_records = self.model_runner.call(
@@ -601,6 +608,7 @@ class LLMEngine:
         logger.debug("Startup CUDA Graph capture plan: {}.", startup_plan)
         capture_params = SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True)
         skipped_plan = []
+        verify_batches = set()
         for entry in startup_plan:
             batch_size, _ = entry
             prompt_len = 1
@@ -625,6 +633,11 @@ class LLMEngine:
                 continue
             try:
                 self.model_runner.call("capture_decode_cuda_graph_warmup", parked)
+                if getattr(self.config, "resolved_speculative_method", ""):
+                    verify_batch = min(batch_size, int(self.config.speculative_max_batch_size))
+                    if verify_batch not in verify_batches:
+                        self.model_runner.call("capture_speculative_verify_warmup", parked[:verify_batch])
+                        verify_batches.add(verify_batch)
                 if graph_capture_diagnostics_enabled():
                     logger.info("Startup CUDA Graph batch capture complete: batch={}.", batch_size)
             finally:
@@ -729,9 +742,21 @@ class LLMEngine:
         )
         log_startup_capacity_decision(decision)
 
+        kv_budget_bytes = int(decision.selected_kv_budget_bytes)
+        draft_store = getattr(self.model_runner, "draft_kv_store", None)
+        if draft_store is not None:
+            fixed_bytes = draft_store.exact_reserved_bytes()
+            # Reserve a small production rebuild margin (~160 MiB observed across
+            # decode+verify+draft graph capture and post-capture warmup on 27B FP8).
+            graph_headroom = 256 * 1024**2 if self.config.decode_graph else 0
+            kv_budget_bytes -= fixed_bytes + graph_headroom
+            if kv_budget_bytes <= 0:
+                raise ValueError("Insufficient target KV budget after reserving draft storage and graph headroom.")
+            logger.info("Reserved {} draft KV bytes and {} verify graph bytes.", fixed_bytes, graph_headroom)
+
         production_records = self.model_runner.call(
             "build_production_cache_runtime",
-            decision.selected_kv_budget_bytes,
+            kv_budget_bytes,
         )
         validate_production_kv_records(production_records)
         self.scheduler = self._create_scheduler()
@@ -1818,78 +1843,128 @@ class LLMEngine:
                 
             # 3. 跨进程广播并执行推理：
             # Rank 0 会驱动所有 Rank 进程同步运行本地的 ModelRunner.run
-            with profiler.record("model_run_call"):
-                try:
-                    token_ids, logprob_outputs = self.model_runner.call(
-                        "run", seqs, is_prefill
-                    )
-                except Exception:
-                    if is_prefill:
-                        # Prefills leave waiting during selection. Restore
-                        # ownership until cleanup succeeds, including the first
-                        # chunk whose num_prefilled_tokens is still zero.
-                        self.scheduler.waiting.extendleft(reversed(seqs))
-                    reclaimed_seq_ids = []
-                    for seq in seqs:
-                        chain_seq = self._active_chain_sequences.get(int(seq.seq_id))
-                        try:
-                            if chain_seq is None:
+            outcomes = None
+            step_decode_tokens = len(seqs)
+            if (
+                not is_prefill and not getattr(self, "_startup_warmup_active", False)
+                and getattr(getattr(self, "config", None), "resolved_speculative_method", "")
+            ):
+                with profiler.record("model_run_call"):
+                    try:
+                        outcomes = self.model_runner.call("run_speculative_step", seqs)
+                    except Exception:
+                        reclaimed_seq_ids = []
+                        for seq in seqs:
+                            try:
                                 self._release_slots_transaction(
                                     int(seq.seq_id), finish=False
                                 )
-                            else:
-                                self.model_runner.call(
-                                    "chain_invalidate",
-                                    str(chain_seq.chain_id),
-                                    int(chain_seq.seq_id),
+                            except Exception:
+                                logger.exception(
+                                    "Failed to reclaim seq_id={} after speculative verify failure.",
+                                    seq.seq_id,
                                 )
-                        except Exception:
-                            logger.exception(
-                                "Failed to reclaim seq_id={} after model failure.",
-                                seq.seq_id,
-                            )
-                            continue
-                        # Commit removal only after the physical release. Keep
-                        # failed cleanup visible to the serving cancellation path.
-                        self._active_chain_sequences.pop(int(seq.seq_id), None)
-                        reclaimed_seq_ids.append(int(seq.seq_id))
-                    self.scheduler.abort_many(reclaimed_seq_ids)
-                    raise
-            token_logprobs, top_logprobs = (
-                logprob_outputs if logprob_outputs is not None else (None, None)
-            )
+                                continue
+                            reclaimed_seq_ids.append(int(seq.seq_id))
+                        self.scheduler.abort_many(reclaimed_seq_ids)
+                        raise
+            if outcomes is not None:
+                token_outputs = []
+                logprob_step_outputs = []
+                for seq, outcome in zip(seqs, outcomes):
+                    emitted = [int(tok) for tok in outcome.emitted_tokens]
+                    if not emitted:
+                        continue
+                    token_outputs.append((seq.seq_id, emitted))
+                    logprob_step_outputs.append(
+                        (
+                            seq.seq_id,
+                            list(outcome.token_logprobs) if outcome.token_logprobs else [None] * len(emitted),
+                            list(outcome.top_logprobs) if outcome.top_logprobs else [None] * len(emitted),
+                        )
+                    )
+                step_decode_tokens = sum(len(o.emitted_tokens) for o in outcomes)
+                with profiler.record("postprocess"):
+                    self.scheduler.postprocess_multi_token(
+                        seqs,
+                        outcomes,
+                        retain_finished=True,
+                    )
+                self.last_step_token_outputs = token_outputs
+                self.last_step_logprob_outputs = logprob_step_outputs
+            else:
+                with profiler.record("model_run_call"):
+                    try:
+                        token_ids, logprob_outputs = self.model_runner.call(
+                            "run", seqs, is_prefill
+                        )
+                    except Exception:
+                        if is_prefill:
+                            # Prefills leave waiting during selection. Restore
+                            # ownership until cleanup succeeds, including the first
+                            # chunk whose num_prefilled_tokens is still zero.
+                            self.scheduler.waiting.extendleft(reversed(seqs))
+                        reclaimed_seq_ids = []
+                        for seq in seqs:
+                            chain_seq = self._active_chain_sequences.get(int(seq.seq_id))
+                            try:
+                                if chain_seq is None:
+                                    self._release_slots_transaction(
+                                        int(seq.seq_id), finish=False
+                                    )
+                                else:
+                                    self.model_runner.call(
+                                        "chain_invalidate",
+                                        str(chain_seq.chain_id),
+                                        int(chain_seq.seq_id),
+                                    )
+                            except Exception:
+                                logger.exception(
+                                    "Failed to reclaim seq_id={} after model failure.",
+                                    seq.seq_id,
+                                )
+                                continue
+                            # Commit removal only after the physical release. Keep
+                            # failed cleanup visible to the serving cancellation path.
+                            self._active_chain_sequences.pop(int(seq.seq_id), None)
+                            reclaimed_seq_ids.append(int(seq.seq_id))
+                        self.scheduler.abort_many(reclaimed_seq_ids)
+                        raise
+                token_logprobs, top_logprobs = (
+                    logprob_outputs if logprob_outputs is not None else (None, None)
+                )
 
-            token_outputs: list[tuple[int, list[int]]] = []
-            logprob_step_outputs: list[
-                tuple[int, list[float | None], list[dict[int, float] | None]]
-            ] = []
-            step_token_logprobs = token_logprobs or [None] * len(seqs)
-            step_top_logprobs = top_logprobs or [None] * len(seqs)
-            for seq, token_id, token_logprob, top_logprob in zip(
-                seqs,
-                token_ids,
-                step_token_logprobs,
-                step_top_logprobs,
-            ):
-                if (
-                    seq.should_publish_sample
-                    and (not is_prefill or seq.is_last_chunk_prefill)
-                ):
-                    token_outputs.append((seq.seq_id, [int(token_id)]))
-                    logprob_step_outputs.append((seq.seq_id, [token_logprob], [top_logprob]))
-            
-            # 4. 逻辑后处理：更新序列的 Token 列表和状态机
-            with profiler.record("postprocess"):
-                self.scheduler.postprocess(
+                token_outputs: list[tuple[int, list[int]]] = []
+                logprob_step_outputs: list[
+                    tuple[int, list[float | None], list[dict[int, float] | None]]
+                ] = []
+                step_token_logprobs = token_logprobs or [None] * len(seqs)
+                step_top_logprobs = top_logprobs or [None] * len(seqs)
+                for seq, token_id, token_logprob, top_logprob in zip(
                     seqs,
                     token_ids,
-                    is_prefill,
-                    token_logprobs=token_logprobs,
-                    top_logprobs=top_logprobs,
-                    retain_finished=True,
-                )
-            self.last_step_token_outputs = token_outputs
-            self.last_step_logprob_outputs = logprob_step_outputs
+                    step_token_logprobs,
+                    step_top_logprobs,
+                ):
+                    if (
+                        seq.should_publish_sample
+                        and (not is_prefill or seq.is_last_chunk_prefill)
+                    ):
+                        token_outputs.append((seq.seq_id, [int(token_id)]))
+                        logprob_step_outputs.append((seq.seq_id, [token_logprob], [top_logprob]))
+                
+                # 4. 逻辑后处理：更新序列的 Token 列表和状态机
+                with profiler.record("postprocess"):
+                    self.scheduler.postprocess(
+                        seqs,
+                        token_ids,
+                        is_prefill,
+                        token_logprobs=token_logprobs,
+                        top_logprobs=top_logprobs,
+                        retain_finished=True,
+                    )
+                self.last_step_token_outputs = token_outputs
+                self.last_step_logprob_outputs = logprob_step_outputs
             
             # 5. 完成序列的资源回收：
             # 遍历序列，如果已达到 EOS 或最大长度，则通知所有进程释放物理槽位
@@ -1951,7 +2026,7 @@ class LLMEngine:
                     self.scheduler.abort_many(released_seq_ids)
         
         # 计算吞吐量统计数据 (正数表示 Prefill，负数表示 Decode)
-        num_tokens = sum(seq.current_chunk_size for seq in seqs) if is_prefill else -len(seqs)
+        num_tokens = sum(seq.current_chunk_size for seq in seqs) if is_prefill else -step_decode_tokens
         self._throughput_logger.record_step(num_tokens)
         prefill_seqs = len(self.scheduler.waiting)
         decode_seqs = len(self.scheduler.decoding)

@@ -885,8 +885,12 @@ class CacheManager(ABC):
         config.prefix_kv_bytes_per_block = int(kv_bytes_per_block)
         config.prefix_kv_block_capacity = int(joint_capacity.block_capacity)
         config.kv_allocatable_bytes = int(joint_capacity.kv_allocatable_bytes)
+        kv_budget = joint_capacity.kv_allocatable_bytes
+        if getattr(config, "startup_cache_phase", None) == "profiling":
+            # The temporary runtime caps snapshot count independently of its active KV rows.
+            kv_budget += joint_capacity.unallocated_bytes
         return (
-            int(joint_capacity.kv_allocatable_bytes),
+            int(kv_budget),
             joint_capacity,
             int(kv_bytes_per_block),
         )
@@ -905,7 +909,10 @@ class CacheManager(ABC):
             raise RuntimeError(
                 "Mixed prefix capacity requires a positive prefix_cache_block_size."
             )
-        return int(block_size * self.num_kv_layers * int(slot_bytes_per_layer))
+        slot_bytes = self.num_kv_layers * int(slot_bytes_per_layer) + int(
+            getattr(self.config, "draft_kv_bytes_per_shared_slot", 0) or 0
+        )
+        return int(block_size * slot_bytes)
 
     def prepare_step(self, seqs: list[Sequence], is_prefill: bool):
         if is_prefill:

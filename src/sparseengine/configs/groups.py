@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass, field
 
+from sparseengine.method_registry import SpeculativeVerifyContract
+
 
 @dataclass(kw_only=True)
 class PrefixCacheConfig:
@@ -193,6 +195,25 @@ class DeltaKVConfig:
     deltakv_cluster_gather_chunk_size: int = 16384
 
     allow_missing_deltakv_path: bool = False
+
+
+@dataclass(kw_only=True)
+class SpeculativeConfig:
+    """Lossless speculative decoding settings (DFlash/DFlash2, MTP, Suffix, DSpark scheduling)."""
+
+    speculative_method: str | None = None
+    resolved_speculative_method: str = field(default="", init=False)
+    speculative_draft_window_size: int | None = None
+    resolved_speculative_verify_contract: SpeculativeVerifyContract | None = field(default=None, init=False)
+    draft_kv_bytes_per_shared_slot: int = field(default=0, init=False)
+    speculative_draft_model: str | None = None
+    num_speculative_tokens: int | None = None
+    resolved_num_speculative_tokens: int = field(default=0, init=False)
+    speculative_ngram_min_n: int = 2
+    speculative_ngram_max_n: int = 8
+    speculative_max_batch_size: int = 16
+    speculative_confidence_scheduling: bool = True
+    speculative_confidence_threshold: float = 0.0
 
 
 @dataclass(kw_only=True)

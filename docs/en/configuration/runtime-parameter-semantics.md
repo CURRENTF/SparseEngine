@@ -236,3 +236,20 @@ fit. There is no automatic Full-KV fallback on scoring failure.
 R-KV requires `rkv_similarity_threshold=0.5` and `rkv_recent_similar_keep=1`.
 Rerun results from the legacy approximation before comparing them with current
 results because the token-selection semantics changed.
+
+## Speculative target verification
+
+The target verifies the whole draft block in one forward pass. FA3 reads
+the cached KV prefix and applies a causal mask to the draft block.
+
+Use `speculative_method="auto"` with `speculative_draft_model` to select the
+DFlash, DFlash2 or DSpark family declared by the checkpoint. Full-attention
+drafts can share target KV slot IDs. Sliding-window drafts and per-layer
+compacted targets use a bounded per-request ring. Set
+`speculative_draft_window_size` to bound draft context explicitly. A
+checkpoint's native sliding window remains its upper limit.
+
+Speculation requires a target attention provider that supports multi-token
+verification. FP8 KV storage and the score-producing OmniKV and SkipKV
+paths currently lack such a provider. R-KV supports verification only when
+decode-time compression cannot occur within the configured context range.

@@ -225,6 +225,8 @@ class StandardDecoderLayer(nn.Module):
 class StandardModel(nn.Module):
     debug_add_residual = False
 
+    supports_draft_feature_capture = True
+
     def __init__(self, config: Any, layer_cls: type[nn.Module]) -> None:
         super().__init__()
         self.config = config
@@ -245,6 +247,9 @@ class StandardModel(nn.Module):
                 -1: hidden_states[-1:].detach().clone(),
             }
 
+        capture_layers = context.capture_hidden_layer_ids
+        capture_set = set(capture_layers) if capture_layers else None
+
         for i, layer in enumerate(self.layers):
             context.now_layer_idx = i
             hidden_states, residual = layer(positions, hidden_states, residual)
@@ -255,6 +260,9 @@ class StandardModel(nn.Module):
                     residual,
                     context,
                 )
+            if capture_set is not None and i in capture_set:
+                layer_out = hidden_states + residual if residual is not None else hidden_states
+                context.captured_hidden_states.append(layer_out)
             if debug_layers is not None and i in debug_layers:
                 layer_output = hidden_states
                 if self.debug_add_residual and residual is not None:

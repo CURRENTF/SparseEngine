@@ -328,6 +328,9 @@ class Qwen35FullAttention(nn.Module):
         o = self.attn(q, k, v).flatten(1, -1)
         if not context.is_prefill and self.decode_attention_gate is not None:
             o = self.decode_attention_gate(o, gate)
+        elif not torch.is_grad_enabled():
+            gate.sigmoid_()
+            o.mul_(gate)
         else:
             o = o * torch.sigmoid(gate)
         return self._o_proj_chunked(o, hidden_states)
@@ -754,6 +757,30 @@ class Qwen35LinearAttention(nn.Module):
         self._store_batch_states(context, recurrent_state_manager, conv_states, last_recurrent_state)
         return core_attn_out, z
 
+    def _verify_gdn(self, mixed_qkv, z, b, a, context, manager):
+        width = context.verify_width
+        batch = mixed_qkv.shape[0] // width
+        buffers, rows, cu, work, raw_conv, tuples = manager.get_verify_layer_buffers(
+            context.now_layer_idx, batch, width,
+        )
+        raw_conv.copy_(mixed_qkv.unflatten(0, (batch, width)))
+        torch.index_select(buffers["conv_state"], 0, rows, out=work)
+        post = self.gated_delta_rule_op.run_prefill_conv(
+            mixed_qkv=mixed_qkv, weight=self.conv1d.weight, bias=self.conv1d.bias,
+            query_start_loc=cu, cache_indices=manager.verify_conv_indices[:batch],
+            has_initial_state=manager.verify_has_initial[:batch], conv_states=work, activation=self.activation,
+        )
+        q, k, v = post.split((self.tp_key_dim, self.tp_key_dim, self.tp_value_dim), dim=-1)
+        output = self.gated_delta_rule_op.run_verify(
+            q=q.view(1, -1, self.num_k_heads, self.head_k_dim),
+            k=k.view(1, -1, self.num_k_heads, self.head_k_dim),
+            v=v.view(1, -1, self.num_v_heads, self.head_v_dim),
+            a=a, b=b, A_log=self.A_log, dt_bias=self.dt_bias,
+            initial_state=buffers["recurrent_state"], state_indices=rows, cu_seqlens=cu,
+            cache_u_tuples=tuples,
+        )
+        return output, z
+
     def _decode_gdn(self, mixed_qkv: torch.Tensor, z: torch.Tensor, b: torch.Tensor, a: torch.Tensor, context, recurrent_state_manager):
         if self.gated_delta_rule_op is None:
             raise RuntimeError(
@@ -819,6 +846,8 @@ class Qwen35LinearAttention(nn.Module):
         mixed_qkv, z, b, a = self._project_qkvzba(hidden_states)
         if context.is_prefill:
             core_attn_out, z = self._prefill_gdn(mixed_qkv, z, b, a, context, recurrent_state_manager)
+        elif context.verify_width > 1:
+            core_attn_out, z = self._verify_gdn(mixed_qkv, z, b, a, context, recurrent_state_manager)
         else:
             if mixed_qkv.shape[0] < len(context.seqs):
                 raise RuntimeError(
@@ -934,6 +963,8 @@ class Qwen35DecoderLayer(nn.Module):
 
 
 class Qwen35Model(nn.Module):
+    supports_draft_feature_capture = True
+
     def __init__(self, config, layer_cls=Qwen35DecoderLayer) -> None:
         super().__init__()
         self.config = config
@@ -970,6 +1001,9 @@ class Qwen35Model(nn.Module):
                     residual,
                     context,
                 )
+            if context.capture_hidden_layer_ids and layer_idx in context.capture_hidden_layer_ids:
+                output = hidden_states if residual is None else hidden_states + residual
+                context.captured_hidden_states.append(output)
             if debug_layers is not None and layer_idx in debug_layers:
                 layer_output = hidden_states if residual is None else hidden_states + residual
                 self.debug_last_hidden_states[int(layer_idx)] = layer_output[-1:].detach().clone()

@@ -76,9 +76,11 @@ class MixedPrefixOffloadController(StandardPrefixOffloadController):
         d2h_recurrent_staging_byte_budget: int = (
             _DEFAULT_D2H_RECURRENT_STAGING_BYTE_BUDGET
         ),
+        recurrent_state_manager=None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
+        self.recurrent_state_manager = recurrent_state_manager
         if not isinstance(self.host_pool, PinnedMixedPrefixPool):
             raise RuntimeError("Mixed prefix offload requires PinnedMixedPrefixPool.")
         self.kv_transformer_layer_indices = tuple(
@@ -275,24 +277,42 @@ class MixedPrefixOffloadController(StandardPrefixOffloadController):
         return payload
 
     def allocate_device_recurrent(self, blocks: list[PrefixCacheBlock]) -> None:
-        for block in blocks:
-            mixed_payload = block.payload
-            recurrent = getattr(mixed_payload, "recurrent_payload", None)
-            if not isinstance(recurrent, RecurrentPrefixPayload):
-                raise RuntimeError("Mixed prefix block has no recurrent snapshot payload.")
-            if recurrent.layer_states:
-                raise RuntimeError("Host-only mixed prefix block still owns GPU recurrent tensors.")
-            recurrent.layer_states = {
-                layer_idx: {
-                    spec.name: torch.empty(spec.shape, dtype=spec.dtype, device=self.device)
-                    for spec in self.host_pool.state_spec.tensor_specs
-                }
-                for layer_idx in self.host_pool.recurrent_layer_indices
-            }
+        manager = self.recurrent_state_manager
+        use_pool = manager is not None and bool(getattr(manager, "has_prefix_snapshot_pool", False))
+        allocated: list[RecurrentPrefixPayload] = []
+        try:
+            for block in blocks:
+                mixed_payload = block.payload
+                recurrent = getattr(mixed_payload, "recurrent_payload", None)
+                if not isinstance(recurrent, RecurrentPrefixPayload):
+                    raise RuntimeError("Mixed prefix block has no recurrent snapshot payload.")
+                if recurrent.layer_states or recurrent.pool_slot is not None:
+                    raise RuntimeError("Host-only mixed prefix block still owns GPU recurrent tensors.")
+                if use_pool:
+                    manager.allocate_prefix_snapshot_into(recurrent)
+                else:
+                    recurrent.layer_states = {
+                        layer_idx: {
+                            spec.name: torch.empty(spec.shape, dtype=spec.dtype, device=self.device)
+                            for spec in self.host_pool.state_spec.tensor_specs
+                        }
+                        for layer_idx in self.host_pool.recurrent_layer_indices
+                    }
+                allocated.append(recurrent)
+        except BaseException:
+            for recurrent in allocated:
+                if use_pool:
+                    manager.free_prefix_recurrent_payload(recurrent)
+                else:
+                    recurrent.layer_states = {}
+            raise
 
     def free_device_recurrent(self, block: PrefixCacheBlock) -> None:
         recurrent = self._recurrent_payload(block)
-        recurrent.layer_states = {}
+        if self.recurrent_state_manager is not None and recurrent.pool_slot is not None:
+            self.recurrent_state_manager.free_prefix_recurrent_payload(recurrent)
+        else:
+            recurrent.layer_states = {}
 
     def _ordered_recurrent_tensors(
         self,

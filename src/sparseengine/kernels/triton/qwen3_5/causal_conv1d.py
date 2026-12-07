@@ -15,7 +15,7 @@ import triton
 import triton.language as tl
 
 
-_SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
+_SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _KERNEL_WIDTH = 4
 _STATE_LENGTH = _KERNEL_WIDTH - 1
 
@@ -266,7 +266,7 @@ def causal_conv1d_fn(
             )
     if x.dtype not in _SUPPORTED_DTYPES or weight.dtype != x.dtype:
         raise TypeError(
-            "Qwen causal Conv1D input and weight must share BF16/FP16 dtype, "
+            "Qwen causal Conv1D input and weight must share BF16/FP16/FP32 dtype, "
             f"got input={x.dtype}, weight={weight.dtype}."
         )
     if bias is not None and (bias.dtype != x.dtype or bias.shape != (x.shape[0],)):

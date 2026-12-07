@@ -28,6 +28,7 @@ def allocate_quantized_storage(self):
     self.prefill_capacity = int(config.max_num_seqs_in_batch) * self.max_model_len
     fixed = quantized_kv_reserved_bytes(config, num_layers=self.num_kv_layers, num_heads=h, head_dim=d)
     page_bytes = self.num_kv_layers * storage.bytes_per_page_per_layer() + g * 4
+    page_bytes += g * getattr(self.config, "draft_kv_bytes_per_shared_slot", 0)
     num_pages = (available - fixed) // page_bytes
     minimum_pages = 1 if getattr(config, "startup_cache_phase", "") == "profiling" else math.ceil(self.max_model_len / g)
     if num_pages < minimum_pages:

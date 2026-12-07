@@ -5,9 +5,15 @@ from dataclasses import dataclass, field
 
 import torch
 
+import sparseengine.platforms as platforms
 from sparseengine.config import Config
 from sparseengine.distributed import ParallelContext
 from sparseengine.engine.sequence import Sequence
+from sparseengine.engine.speculative.verify_participant import VerifyParticipant
+from sparseengine.kernels.triton.qwen3_5.gdn_verify_commit import (
+    commit_gdn_conv_window,
+    reconstruct_gdn_ssm_from_tuples,
+)
 from sparseengine.platforms import device_runtime
 
 
@@ -15,6 +21,7 @@ from sparseengine.platforms import device_runtime
 class RecurrentPrefixPayload:
     token_count: int
     layer_states: dict[int, dict[str, torch.Tensor]] = field(default_factory=dict)
+    pool_slot: int | None = None
 
 
 @dataclass(frozen=True)
@@ -86,7 +93,7 @@ class RecurrentCapacity:
     supported_active_sequences: int
 
 
-class RecurrentStateManager:
+class RecurrentStateManager(VerifyParticipant):
     """Preallocated per-sequence rows for a model-declared recurrent schema."""
 
     def __init__(
@@ -132,16 +139,18 @@ class RecurrentStateManager:
             allocator_peak_before = int(
                 platform.get_allocator_stats(self.device).peak_allocated_bytes
             )
-        self.layer_buffers: dict[int, dict[str, torch.Tensor]] = {
-            layer_idx: {
-                tensor_spec.name: torch.zeros(
-                    (capacity.total_rows, *tensor_spec.shape),
-                    dtype=tensor_spec.dtype,
-                    device=self.device,
-                )
-                for tensor_spec in state_spec.tensor_specs
-            }
-            for layer_idx in recurrent_layers
+        self.layer_idx_to_local = {layer_idx: local for local, layer_idx in enumerate(recurrent_layers)}
+        self.all_layer_buffers = {
+            spec.name: torch.zeros(
+                (len(recurrent_layers), capacity.total_rows, *spec.shape),
+                dtype=spec.dtype,
+                device=self.device,
+            )
+            for spec in state_spec.tensor_specs
+        }
+        self.layer_buffers = {
+            layer_idx: {name: slab[local] for name, slab in self.all_layer_buffers.items()}
+            for layer_idx, local in self.layer_idx_to_local.items()
         }
         allocator_peak_after = allocator_peak_before
         if platform is not None:
@@ -152,6 +161,11 @@ class RecurrentStateManager:
         self.pending_prefix_payloads: dict[
             int, tuple[RecurrentPrefixPayload, dict[int, object]]
         ] = {}
+        self.prefix_snapshot_pool: dict[str, torch.Tensor] | None = None
+        self.prefix_snapshot_capacity: int = 0
+        self.prefix_snapshot_pool_bytes: int = 0
+        self.free_prefix_snapshot_slots: deque[int] = deque()
+        self._allocated_prefix_snapshot_slots: set[int] = set()
         config.recurrent_state_pool_bytes = int(self.pool_bytes)
         config.recurrent_state_bytes_per_row = int(self.bytes_per_row)
         config.recurrent_state_row_capacity = int(self.row_capacity)
@@ -162,6 +176,218 @@ class RecurrentStateManager:
         config.recurrent_state_allocator_peak_after_bytes = int(
             allocator_peak_after
         )
+
+    def init_verify_buffers(self, layers, max_batch, max_width):
+        self.verify_max_width = max_width
+        self.verify_rows = torch.full((max_batch,), self.scratch_row, dtype=torch.int32, device=self.device)
+        self.verify_cu = {}
+        self.verify_batch = None
+        conv = self.all_layer_buffers["conv_state"]
+        _, _, value_heads, key_dim, value_dim = self.all_layer_buffers["recurrent_state"].shape
+        key_heads = layers[next(iter(self.layer_idx_to_local))].linear_attn.num_k_heads
+        prefix = (len(self.layer_idx_to_local), max_batch, max_width)
+        self.verify_u = conv.new_empty((*prefix, value_heads, value_dim), dtype=torch.float32)
+        self.verify_k = conv.new_empty((*prefix, key_heads, key_dim), dtype=torch.float32)
+        self.verify_g = conv.new_empty((*prefix, value_heads), dtype=torch.float32)
+        self.verify_raw_conv = conv.new_empty((*prefix, conv.shape[-2]))
+        self.verify_work_conv = conv.new_empty((max_batch, *conv.shape[2:]))
+        self.verify_conv_indices = torch.arange(max_batch, dtype=torch.int32, device=self.device)
+        self.verify_has_initial = torch.ones(max_batch, dtype=torch.bool, device=self.device)
+        pin_memory = self.device.type != "cpu" and platforms.current_platform.supports_pin_memory()
+        self._verify_rows_host = torch.empty((max_batch,), dtype=torch.int32, device="cpu", pin_memory=pin_memory)
+        self._verify_counts_host = torch.empty((max_batch,), dtype=torch.int32, device="cpu", pin_memory=pin_memory)
+        self._verify_counts_gpu = torch.empty((max_batch,), dtype=torch.int32, device=self.device)
+
+    def exact_verify_stage_bytes(self) -> int:
+        if not hasattr(self, "verify_rows"):
+            return 0
+        tensors = (
+            self.verify_u, self.verify_k, self.verify_g, self.verify_raw_conv, self.verify_work_conv,
+            self.verify_rows, self.verify_conv_indices, self.verify_has_initial, *self.verify_cu.values(),
+        )
+        return sum(t.numel() * t.element_size() for t in tensors)
+
+    def can_verify_batch(self, seqs, width):
+        return (len(seqs) <= self.verify_rows.numel() and width <= self.verify_max_width
+                and all(seq.seq_id in self.seq_id_to_row for seq in seqs))
+
+    def begin_verify(self, seqs, *, verify_width, graph_batch_size, device):
+        if self.verify_batch is not None or not self.can_verify_batch(seqs, verify_width):
+            raise RuntimeError("Invalid recurrent verify batch or transaction already active.")
+        if not len(seqs) <= graph_batch_size <= self.verify_rows.numel():
+            raise ValueError("Recurrent graph batch exceeds staging capacity.")
+        rows = [self.seq_id_to_row[seq.seq_id] for seq in seqs]
+        for seq in seqs:
+            if seq.seq_id in self.pending_prefix_payloads:
+                for idx in self.layer_buffers:
+                    self._materialize_pending_prefix_layer(seq.seq_id, idx)
+        rows += [self.scratch_row] * (graph_batch_size - len(seqs))
+        rows_np = self._verify_rows_host.numpy()
+        rows_np[:graph_batch_size] = rows
+        self.verify_rows[:graph_batch_size].copy_(
+            self._verify_rows_host[:graph_batch_size],
+            non_blocking=self._verify_rows_host.is_pinned(),
+        )
+        key = graph_batch_size, verify_width
+        if key not in self.verify_cu:
+            self.verify_cu[key] = torch.arange(graph_batch_size + 1, device=device, dtype=torch.long) * verify_width
+        self.verify_batch = ([seq.seq_id for seq in seqs], verify_width)
+
+    def get_verify_layer_buffers(self, idx, batch, width):
+        local = self.layer_idx_to_local[idx]
+        return (
+            self.layer_buffers[idx], self.verify_rows[:batch], self.verify_cu[batch, width],
+            self.verify_work_conv[:batch], self.verify_raw_conv[local, :batch, :width],
+            (self.verify_u[local], self.verify_k[local], self.verify_g[local]),
+        )
+
+    def commit_verify(self, seqs, retained_counts, *, boundary_steps=None, snapshot_rows=None):
+        if self.verify_batch is None:
+            raise RuntimeError("No pending recurrent verify transaction.")
+        ids, width = self.verify_batch
+        if ids != [seq.seq_id for seq in seqs] or len(ids) != len(retained_counts):
+            raise ValueError("Recurrent verify commit batch changed.")
+        if isinstance(retained_counts, torch.Tensor) and retained_counts.is_cuda:
+            if (retained_counts.device != self.verify_rows.device or retained_counts.dtype != torch.int32
+                    or retained_counts.ndim != 1 or not retained_counts.is_contiguous()):
+                raise ValueError("Device verify retained counts must be contiguous int32 [batch].")
+            counts = retained_counts
+        else:
+            if not all(1 <= keep <= width for keep in retained_counts):
+                raise ValueError("Invalid recurrent verify retained count.")
+            batch = len(ids)
+            counts_np = self._verify_counts_host.numpy()
+            counts_np[:batch] = retained_counts
+            counts = self._verify_counts_gpu[:batch]
+            counts.copy_(self._verify_counts_host[:batch], non_blocking=self._verify_counts_host.is_pinned())
+        rows = self.verify_rows[:len(ids)]
+        if boundary_steps is not None:
+            self._snapshot_verify_boundary(rows, boundary_steps, snapshot_rows, width)
+        commit_gdn_conv_window(
+            self.all_layer_buffers["conv_state"], self.verify_raw_conv, rows, rows, counts, width=width,
+        )
+        reconstruct_gdn_ssm_from_tuples(
+            self.all_layer_buffers["recurrent_state"], rows, rows, counts,
+            self.verify_u, self.verify_k, self.verify_g, width=width, steps_are_counts=True,
+        )
+        self.verify_batch = None
+
+    @property
+    def has_prefix_snapshot_pool(self) -> bool:
+        return self.prefix_snapshot_pool is not None
+
+    def init_prefix_snapshot_pool(self, capacity_blocks: int) -> None:
+        capacity_blocks = int(capacity_blocks)
+        if capacity_blocks <= 0:
+            raise ValueError(
+                f"Recurrent prefix snapshot pool capacity must be positive, got {capacity_blocks}."
+            )
+        if self.prefix_snapshot_pool is not None:
+            if self._allocated_prefix_snapshot_slots:
+                raise RuntimeError(
+                    "Cannot reinitialize recurrent prefix snapshot pool while slots are allocated: "
+                    f"allocated={len(self._allocated_prefix_snapshot_slots)}."
+                )
+            self.release_prefix_snapshot_pool()
+        num_layers = len(self.layer_idx_to_local)
+        # Contiguous [capacity, num_layers, *shape] slabs match the layer-strided
+        # pointer layout expected by commit_gdn_conv_window / reconstruct_gdn_ssm_from_tuples
+        # and eliminate runtime CUDA allocator fragmentation across prefix churn.
+        self.prefix_snapshot_pool = {
+            spec.name: torch.empty(
+                (capacity_blocks, num_layers, *spec.shape),
+                dtype=spec.dtype,
+                device=self.device,
+            )
+            for spec in self.state_spec.tensor_specs
+        }
+        self.prefix_snapshot_capacity = capacity_blocks
+        self.prefix_snapshot_pool_bytes = int(capacity_blocks * self.bytes_per_row)
+        self.free_prefix_snapshot_slots = deque(range(capacity_blocks))
+        self._allocated_prefix_snapshot_slots = set()
+
+    def release_prefix_snapshot_pool(self, *, force: bool = False) -> None:
+        if not force and self._allocated_prefix_snapshot_slots:
+            raise RuntimeError(
+                "Cannot release recurrent prefix snapshot pool while slots are allocated: "
+                f"allocated={len(self._allocated_prefix_snapshot_slots)}."
+            )
+        self.prefix_snapshot_pool = None
+        self.prefix_snapshot_capacity = 0
+        self.prefix_snapshot_pool_bytes = 0
+        self.free_prefix_snapshot_slots.clear()
+        self._allocated_prefix_snapshot_slots.clear()
+
+    def _acquire_prefix_snapshot_slot(self) -> tuple[int, dict[int, dict[str, torch.Tensor]]]:
+        if self.prefix_snapshot_pool is None:
+            raise RuntimeError("Recurrent prefix snapshot pool is not initialized.")
+        if not self.free_prefix_snapshot_slots:
+            raise RuntimeError(
+                "Recurrent prefix snapshot pool exhausted: "
+                f"capacity={self.prefix_snapshot_capacity} "
+                f"allocated={len(self._allocated_prefix_snapshot_slots)}."
+            )
+        slot = int(self.free_prefix_snapshot_slots.popleft())
+        self._allocated_prefix_snapshot_slots.add(slot)
+        states = {
+            idx: {name: pool[slot, local] for name, pool in self.prefix_snapshot_pool.items()}
+            for idx, local in self.layer_idx_to_local.items()
+        }
+        return slot, states
+
+    def allocate_prefix_snapshot_into(self, payload: RecurrentPrefixPayload) -> None:
+        if payload.layer_states or payload.pool_slot is not None:
+            raise RuntimeError("Recurrent prefix payload already owns device snapshot storage.")
+        slot, states = self._acquire_prefix_snapshot_slot()
+        payload.pool_slot = slot
+        payload.layer_states = states
+
+    def allocate_verify_snapshot(self, token_count):
+        if self.prefix_snapshot_pool is not None:
+            slot, states = self._acquire_prefix_snapshot_slot()
+            return RecurrentPrefixPayload(token_count=int(token_count), layer_states=states, pool_slot=slot)
+        # Standalone fallback when RecurrentStateManager is constructed without a coordinator pool.
+        slabs = {name: pool.new_empty((pool.size(0), *pool.shape[2:]))
+                 for name, pool in self.all_layer_buffers.items()}
+        states = {
+            idx: {name: slab[local] for name, slab in slabs.items()}
+            for idx, local in self.layer_idx_to_local.items()
+        }
+        return RecurrentPrefixPayload(token_count, states)
+
+    def _snapshot_verify_boundary(self, rows, boundary_steps, snapshot_rows, width):
+        if len(boundary_steps) != rows.numel():
+            raise ValueError("Recurrent boundary steps must match the verify batch.")
+        first_layer = next(iter(self.layer_idx_to_local))
+        conv_ptrs = []
+        state_ptrs = []
+        for step, payload in zip(boundary_steps, snapshot_rows, strict=True):
+            if payload is None:
+                if step >= 0:
+                    raise ValueError("A recurrent boundary step requires a snapshot destination.")
+                conv_ptrs.append(0)
+                state_ptrs.append(0)
+            else:
+                if not 0 <= step < width:
+                    raise ValueError("Recurrent boundary step exceeds the verify window.")
+                states = payload.layer_states[first_layer]
+                conv_ptrs.append(states["conv_state"].data_ptr())
+                state_ptrs.append(states["recurrent_state"].data_ptr())
+        steps = torch.tensor(boundary_steps, dtype=torch.int32, device="cpu").to(self.device, non_blocking=True)
+        conv = torch.tensor(conv_ptrs, dtype=torch.long, device="cpu").to(self.device, non_blocking=True)
+        state = torch.tensor(state_ptrs, dtype=torch.long, device="cpu").to(self.device, non_blocking=True)
+        dst = self.verify_conv_indices[:rows.numel()]
+        commit_gdn_conv_window(
+            self.all_layer_buffers["conv_state"], self.verify_raw_conv, rows, dst, steps,
+            width=width, dst_bases=conv, steps_are_counts=False,
+        )
+        reconstruct_gdn_ssm_from_tuples(
+            self.all_layer_buffers["recurrent_state"], rows, dst, steps, self.verify_u, self.verify_k,
+            self.verify_g, width=width, dst_bases=state,
+        )
+
+    def rollback_verify(self):
+        self.verify_batch = None
 
     @staticmethod
     def resolve_capacity(
@@ -291,6 +517,11 @@ class RecurrentStateManager:
         self.free_rows.append(int(row))
 
     def reset_after_warmup(self) -> None:
+        if self._allocated_prefix_snapshot_slots:
+            raise RuntimeError(
+                "Recurrent prefix snapshot slots leaked across warmup reset: "
+                f"allocated={len(self._allocated_prefix_snapshot_slots)}."
+            )
         self.pending_prefix_payloads.clear()
         self.seq_id_to_row.clear()
         self.row_to_seq_id = [None] * self.row_capacity
@@ -428,6 +659,15 @@ class RecurrentStateManager:
         row = self.seq_id_to_row.get(int(seq.seq_id))
         if row is None:
             raise RuntimeError(f"Cannot snapshot recurrent state for unknown seq_id={seq.seq_id}.")
+        if self.prefix_snapshot_pool is not None:
+            slot, payload_states = self._acquire_prefix_snapshot_slot()
+            for name, pool in self.prefix_snapshot_pool.items():
+                pool[slot].copy_(self.all_layer_buffers[name][:, row])
+            return RecurrentPrefixPayload(
+                token_count=token_count,
+                layer_states=payload_states,
+                pool_slot=slot,
+            )
         payload_states: dict[int, dict[str, torch.Tensor]] = {}
         for layer_idx, buffers in self.layer_buffers.items():
             if self.runtime_layout is not None and not self.runtime_layout.is_linear_attention(layer_idx):
@@ -468,6 +708,16 @@ class RecurrentStateManager:
                 {int(layer_idx): event for layer_idx, event in readiness_events.items()},
             )
             return
+        if payload.pool_slot is not None and self.prefix_snapshot_pool is not None:
+            slot = int(payload.pool_slot)
+            if slot not in self._allocated_prefix_snapshot_slots:
+                raise RuntimeError(
+                    f"Cannot attach unallocated recurrent prefix snapshot slot={slot}."
+                )
+            row = self._allocate_row(int(seq.seq_id))
+            for name, pool in self.prefix_snapshot_pool.items():
+                self.all_layer_buffers[name][:, row].copy_(pool[slot])
+            return
         for layer_idx, state in payload.layer_states.items():
             self.set_layer_state(int(seq.seq_id), int(layer_idx), state)
 
@@ -494,7 +744,18 @@ class RecurrentStateManager:
             self.pending_prefix_payloads.pop(int(seq_id), None)
 
     def free_prefix_recurrent_payload(self, payload: RecurrentPrefixPayload | None) -> None:
-        del payload
+        if payload is None:
+            return
+        slot = payload.pool_slot
+        if slot is not None:
+            if self.prefix_snapshot_pool is None or slot not in self._allocated_prefix_snapshot_slots:
+                raise RuntimeError(
+                    f"Cannot free unallocated recurrent prefix snapshot slot={slot}."
+                )
+            self._allocated_prefix_snapshot_slots.remove(slot)
+            self.free_prefix_snapshot_slots.append(int(slot))
+            payload.pool_slot = None
+        payload.layer_states = {}
 
     def prefix_recurrent_snapshot_nbytes(self) -> int:
         return int(self.bytes_per_row)

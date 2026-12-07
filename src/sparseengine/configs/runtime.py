@@ -23,6 +23,7 @@ from sparseengine.configs.groups import (
     PrefillSparseMethodConfig,
     PrefixCacheConfig,
     SparseMethodConfig,
+    SpeculativeConfig,
 )
 from sparseengine.configs.model import (
     AutoConfig,
@@ -56,6 +57,7 @@ class Config(
     PrefillSparseMethodConfig,
     DeltaKVConfig,
     KVQuantConfig,
+    SpeculativeConfig,
     ObservabilityConfig,
 ):
     model: str
@@ -183,10 +185,14 @@ class Config(
         from sparseengine.configs.head_slots import validate_head_slots
 
         validate_head_slots(self)
+        from sparseengine.configs.speculative import normalize_speculative
+
+        normalize_speculative(self)
         async_compatible = (
             self.attn_dp_size == 1 and not self.enable_multimodal
             and not self.enable_prefix_cache_offload and self.resolved_prefix_cache_mode != "chain"
             and not self.runtime_layout.linear_attention_layer_indices
+            and not self.resolved_speculative_method
         )
         if self.async_scheduling is None:
             from sparseengine.platforms import device_runtime
@@ -196,7 +202,8 @@ class Config(
                 raise ValueError("async_max_inflight must be at least 2")
             if not async_compatible:
                 raise ValueError("async_scheduling requires DP=1, radix/no prefix, "
-                                 "no prefix offload, and text-only non-recurrent models")
+                                 "no prefix offload, no speculative decoding, "
+                                 "and text-only non-recurrent models")
 
         logger.info(
             "Runtime config: model={} sparse_method={} prefill_sparse_method={} "

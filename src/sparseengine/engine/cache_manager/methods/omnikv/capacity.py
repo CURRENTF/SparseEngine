@@ -86,6 +86,7 @@ def plan_omnikv_pools(config, full_layers, num_layers, rows, per_layer):
     fixed = sparse * rows * selected * per_layer + 2 * rows * config.max_model_len * 4
     fixed += rows * 4 + num_layers * 16
     slot_bytes = (len(full) + 1) * per_layer + 8
+    slot_bytes += getattr(config, "draft_kv_bytes_per_shared_slot", 0)
     if cache:
         fixed += sparse * (rows * (cache - selected) + 1) * per_layer
         fixed += OmniKVLRU.metadata_bytes(rows, 0, cache, selected, groups)

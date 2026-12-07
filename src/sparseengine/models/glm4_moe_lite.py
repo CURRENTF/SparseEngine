@@ -28,6 +28,7 @@ from sparseengine.layers.linear import (
     AbsorbedColumnParallelLinear,
     ColumnParallelLinear,
     MergedReplicatedLinear,
+    ReplicatedLinear,
     RowParallelLinear,
 )
 from sparseengine.layers.mla_attention import MLAAttention
@@ -726,6 +727,204 @@ class Glm4MoeLiteDecoderLayer(nn.Module):
         return hidden_states, residual
 
 
+class _MTPSharedHeadNorm(nn.Module):
+    """Holds shared_head.norm matching checkpoint path model.layers.47.shared_head.norm."""
+
+    def __init__(self, hidden_size: int, eps: float) -> None:
+        super().__init__()
+        self.norm = RMSNorm(hidden_size, eps=eps)
+
+
+class Glm4MoeLiteMTPLayer(nn.Module):
+    """Native GLM-4.7-Flash Multi-Token Prediction (MTP) layer with absorbed MLA."""
+
+    def __init__(
+        self,
+        config: Glm4MoeLiteConfig,
+        mla_attention: MLAAttention,
+        *,
+        mlp_chunk_size: int,
+        decode_graph: bool,
+        parallel_collectives: DecodeParallelCollectives | None = None,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.hidden_size = int(config.hidden_size)
+        quantization = getattr(config, "quantization_config", None)
+        self.enorm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+        self.hnorm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+        self.eh_proj = ReplicatedLinear(
+            2 * self.hidden_size,
+            self.hidden_size,
+            bias=False,
+            quantization=quantization,
+        )
+        self.self_attn = Glm4MoeLiteAttention(
+            config,
+            mla_attention,
+            projection_chunk_size=mlp_chunk_size,
+            parallel_collectives=parallel_collectives,
+        )
+        self.mlp = Glm4MoeLiteSparseMoeBlock(
+            config,
+            mlp_chunk_size=mlp_chunk_size,
+            decode_graph=decode_graph,
+            parallel_collectives=parallel_collectives,
+        )
+        self.input_layernorm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+        self.shared_head = _MTPSharedHeadNorm(self.hidden_size, eps=config.rms_norm_eps)
+
+    @property
+    def latent_dim(self) -> int:
+        return int(self.self_attn.kv_lora_rank + self.self_attn.qk_rope_head_dim)
+
+    @torch.inference_mode()
+    def project_kv_only(
+        self,
+        token_embeds: torch.Tensor,
+        prev_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        rotary_emb: RotaryEmbedding,
+    ) -> torch.Tensor:
+        """Project only MTP absorbed KV latents [N, kv_lora_rank + rope_dim], skipping attn & MoE."""
+        e_norm = self.enorm(token_embeds)
+        h_norm = self.hnorm(prev_hidden)
+        x = self.eh_proj(torch.cat((e_norm, h_norm), dim=-1))
+        normed = self.input_layernorm(x)
+
+        attn = self.self_attn
+        compressed_qkv = attn.fused_qkv_a_proj(normed)
+        _, compressed_kv = compressed_qkv.split(
+            [attn.q_lora_rank, attn.kv_lora_rank + attn.qk_rope_head_dim],
+            dim=-1,
+        )
+        latent, k_rope = compressed_kv.split(
+            [attn.kv_lora_rank, attn.qk_rope_head_dim],
+            dim=-1,
+        )
+        latent = attn.kv_a_layernorm(latent)
+        # Apply RoPE to k_rope only (reuse rotary_emb with a 1-head dummy q view).
+        k_rope_3d = k_rope.unsqueeze(1)
+        _, k_rope_rot = rotary_emb(positions, k_rope_3d, k_rope_3d)
+        return torch.cat((latent, k_rope_rot.squeeze(1)), dim=-1)
+
+    @torch.inference_mode()
+    def forward_pre_attn(
+        self,
+        token_embeds: torch.Tensor,
+        prev_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        rotary_emb: RotaryEmbedding,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Graph-capturable pre-attention MTP projections: (residual, q_abs, kv_latent)."""
+        e_norm = self.enorm(token_embeds)
+        h_norm = self.hnorm(prev_hidden)
+        residual = self.eh_proj(torch.cat((e_norm, h_norm), dim=-1))
+        normed = self.input_layernorm(residual)
+
+        attn = self.self_attn
+        compressed_qkv = attn.fused_qkv_a_proj(normed)
+        compressed_q, compressed_kv = compressed_qkv.split(
+            [attn.q_lora_rank, attn.kv_lora_rank + attn.qk_rope_head_dim],
+            dim=-1,
+        )
+        normalized_q = attn.q_a_layernorm(compressed_q)
+        latent, k_rope = compressed_kv.split(
+            [attn.kv_lora_rank, attn.qk_rope_head_dim],
+            dim=-1,
+        )
+        latent = attn.kv_a_layernorm(latent)
+
+        q = attn.q_b_proj(normalized_q).view(-1, attn.local_heads, attn.qk_head_dim)
+        q_nope, q_rope = q.split(
+            [attn.qk_nope_head_dim, attn.qk_rope_head_dim],
+            dim=-1,
+        )
+        q_rope, k_rope_4d = rotary_emb(positions, q_rope, k_rope.unsqueeze(1))
+        k_rope = k_rope_4d.squeeze(1)
+
+        q_abs_nope = attn._decode_absorbed_query(q_nope)  # [N, Hq, 512]
+        q_abs = torch.cat((q_abs_nope, q_rope), dim=-1)  # [N, Hq, 576]
+        kv_latent = torch.cat((latent, k_rope), dim=-1)  # [N, 576]
+        return residual, q_abs, kv_latent
+
+    @torch.inference_mode()
+    def forward_post_attn(
+        self,
+        latent_out: torch.Tensor,
+        residual: torch.Tensor,
+    ) -> torch.Tensor:
+        """Graph-capturable post-attention MTP value projection, MoE, and residual."""
+        attn = self.self_attn
+        val_out = attn._reconstruct_decode_values(latent_out)  # [N, Hq, v_head_dim]
+        attn_out = attn.o_proj(val_out.flatten(1, -1))
+        hidden_states, res = self.post_attention_layernorm(attn_out, residual)
+        mlp_out = self.mlp(hidden_states)
+        return mlp_out + res
+
+    @torch.inference_mode()
+    def forward_absorbed(
+        self,
+        *,
+        token_embeds: torch.Tensor,
+        prev_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        rotary_emb: RotaryEmbedding,
+        latent_bufs: list[torch.Tensor],
+        seq_q_lens: list[int],
+        seq_write_starts: list[int],
+    ) -> torch.Tensor:
+        """Run 1-layer MTP with absorbed MLA over per-sequence contiguous latent buffers."""
+        residual, q_abs, kv_latent = self.forward_pre_attn(
+            token_embeds, prev_hidden, positions, rotary_emb
+        )
+        attn = self.self_attn
+        scale = float(attn.mla_attention.spec.softmax_scale)
+        kv_rank = int(attn.kv_lora_rank)
+        total_q = int(q_abs.shape[0])
+        latent_out = torch.empty(
+            (total_q, attn.local_heads, kv_rank),
+            dtype=q_abs.dtype,
+            device=q_abs.device,
+        )
+
+        offset = 0
+        for buf, q_len, w_start in zip(latent_bufs, seq_q_lens, seq_write_starts):
+            if q_len <= 0:
+                continue
+            w_end = w_start + q_len
+            buf[w_start:w_end].copy_(kv_latent[offset : offset + q_len])
+            k_full = buf[:w_end]  # [w_end, 576]
+            v_full = k_full[:, :kv_rank]  # [w_end, 512]
+            q_seq = q_abs[offset : offset + q_len]  # [q_len, Hq, 576]
+
+            if q_len == 1:
+                q_h = q_seq[0]  # [Hq, 576]
+                scores = torch.matmul(q_h, k_full.transpose(0, 1)) * scale
+                probs = torch.softmax(scores.float(), dim=-1).to(v_full.dtype)
+                latent_out[offset].copy_(torch.matmul(probs, v_full))
+            else:
+                q_t = q_seq.transpose(0, 1)
+                k_t = k_full.transpose(0, 1)
+                chunk = 256
+                for c_start in range(0, q_len, chunk):
+                    c_end = min(q_len, c_start + chunk)
+                    scores = torch.matmul(q_t[:, c_start:c_end, :], k_t) * scale
+                    q_pos = torch.arange(
+                        w_start + c_start, w_start + c_end, device=scores.device
+                    ).unsqueeze(1)
+                    k_pos = torch.arange(w_end, device=scores.device).unsqueeze(0)
+                    causal_mask = k_pos > q_pos
+                    scores = scores.masked_fill(causal_mask.unsqueeze(0), float("-inf"))
+                    probs = torch.softmax(scores.float(), dim=-1).to(v_full.dtype)
+                    out_c = torch.matmul(probs, v_full)
+                    latent_out[offset + c_start : offset + c_end].copy_(out_c.transpose(0, 1))
+            offset += q_len
+
+        return self.forward_post_attn(latent_out, residual)
+
+
 class Glm4MoeLiteModel(nn.Module):
     def __init__(
         self,
@@ -867,6 +1066,11 @@ class Glm4MoeLiteForCausalLM(ExpertWeightLoader, nn.Module):
             "mlp_chunk_size": engine_config.mlp_chunk_size,
             "decode_graph": decode_graph,
         }
+        if (
+            str(getattr(engine_config, "resolved_speculative_method", "") or "") == "mtp"
+            and int(getattr(config, "num_nextn_predict_layers", 0) or 0) > 0
+        ):
+            kwargs["enable_mtp"] = True
         kwargs["parallel_collectives"] = collective_runtime.request_moe_collectives(
             attention_max_rows=int(max_decode_tokens),
             moe_max_rows=2 * int(max_decode_tokens),
@@ -887,6 +1091,7 @@ class Glm4MoeLiteForCausalLM(ExpertWeightLoader, nn.Module):
         mlp_chunk_size: int,
         decode_graph: bool,
         parallel_collectives: DecodeParallelCollectives | None = None,
+        enable_mtp: bool = False,
     ) -> None:
         super().__init__()
         self.config = config
@@ -902,24 +1107,43 @@ class Glm4MoeLiteForCausalLM(ExpertWeightLoader, nn.Module):
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
         if config.tie_word_embeddings:
             self.lm_head.weight.data = self.model.embed_tokens.weight.data
-        self.ignored_weight_prefixes = tuple(
-            f"model.layers.{layer_idx}."
-            for layer_idx in range(
-                int(config.num_hidden_layers),
-                int(config.num_hidden_layers)
-                + int(getattr(config, "num_nextn_predict_layers", 0)),
+        num_base = int(config.num_hidden_layers)
+        num_mtp = int(getattr(config, "num_nextn_predict_layers", 0) or 0)
+        self.mtp_layer_idx: int | None = num_base if (enable_mtp and num_mtp > 0) else None
+        if self.mtp_layer_idx is not None:
+            self.mtp_layer: Glm4MoeLiteMTPLayer | None = Glm4MoeLiteMTPLayer(
+                config,
+                mla_attention,
+                mlp_chunk_size=mlp_chunk_size,
+                decode_graph=decode_graph,
+                parallel_collectives=parallel_collectives,
             )
-        )
+            ignored = [
+                f"model.layers.{self.mtp_layer_idx}.embed_tokens.",
+                f"model.layers.{self.mtp_layer_idx}.shared_head.head.",
+            ]
+            for layer_idx in range(self.mtp_layer_idx + 1, num_base + num_mtp):
+                ignored.append(f"model.layers.{layer_idx}.")
+            self.ignored_weight_prefixes = tuple(ignored)
+        else:
+            self.mtp_layer = None
+            self.ignored_weight_prefixes = tuple(
+                f"model.layers.{layer_idx}."
+                for layer_idx in range(num_base, num_base + num_mtp)
+            )
 
     def release_cache_runtime_bindings(self, cache_manager: object) -> None:
         self.model.mla_attention.release_cache_runtime_bindings(cache_manager)
 
     def _sparse_block(self, layer_idx: int) -> Glm4MoeLiteSparseMoeBlock:
-        if not 0 <= int(layer_idx) < len(self.model.layers):
+        idx = int(layer_idx)
+        if self.mtp_layer is not None and idx == self.mtp_layer_idx:
+            return self.mtp_layer.mlp
+        if not 0 <= idx < len(self.model.layers):
             raise ValueError(
                 f"GLM expert checkpoint layer {layer_idx} is outside the base model."
             )
-        block = self.model.layers[int(layer_idx)].mlp
+        block = self.model.layers[idx].mlp
         if not isinstance(block, Glm4MoeLiteSparseMoeBlock):
             raise ValueError(
                 f"GLM checkpoint contains experts for dense layer {layer_idx}."
@@ -970,6 +1194,10 @@ class Glm4MoeLiteForCausalLM(ExpertWeightLoader, nn.Module):
                 )
         match = MLP_EXPERT_SOURCE_RE.match(source_weight_name)
         if match is None:
+            if self.mtp_layer is not None and self.mtp_layer_idx is not None:
+                mtp_prefix = f"model.layers.{self.mtp_layer_idx}."
+                if source_weight_name.startswith(mtp_prefix):
+                    return "mtp_layer." + source_weight_name[len(mtp_prefix):]
             return source_weight_name
         layer_idx, global_expert_id, projection = match.groups()
         experts = self._sparse_block(int(layer_idx)).experts
@@ -989,6 +1217,8 @@ class Glm4MoeLiteForCausalLM(ExpertWeightLoader, nn.Module):
         for layer_idx, layer_type in enumerate(self.config.mlp_layer_types):
             if layer_type == "sparse":
                 self._sparse_block(layer_idx).experts.validate_loaded_weights()
+        if self.mtp_layer is not None:
+            self.mtp_layer.mlp.experts.validate_loaded_weights()
 
     @torch.inference_mode()
     def warmup_moe(self, num_tokens: int = 1) -> None:

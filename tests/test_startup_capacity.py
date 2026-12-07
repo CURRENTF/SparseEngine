@@ -456,3 +456,74 @@ def test_deltakv_profile_budget_funds_fixed_pools_and_profile_requests(latent_bi
     tensors = [value for key, value in vars(manager).items()
                if key in payload_names and isinstance(value, torch.Tensor)]
     assert sum(t.numel() * t.element_size() for t in tensors) <= budget
+
+
+def test_profile_prefill_history_enables_and_restores_speculative_capture(monkeypatch):
+    """Catches startup prefill profiling omitting speculative hidden-state capture peak."""
+    from sparseengine.engine.startup import prefill_history
+
+    observed_flag: list[bool] = []
+
+    class FakeManager:
+        def __init__(self, cfg, _ctx):
+            self.config = cfg
+
+        def seed_history(self, _seq):
+            pass
+
+        def free_seq(self, _seq_id):
+            pass
+
+        def reset_after_warmup(self):
+            pass
+
+    class FakeProfiler:
+        def __init__(self, _platform, _device):
+            pass
+
+        def begin(self, _phase):
+            pass
+
+        def finish(self, _phase):
+            return SimpleNamespace(measurement=SimpleNamespace(transient_peak_bytes=0))
+
+    monkeypatch.setattr(prefill_history, "PrefillHistoryCacheManager", FakeManager)
+    monkeypatch.setattr(prefill_history, "StartupMemoryProfiler", FakeProfiler)
+    monkeypatch.setattr(prefill_history, "SparseController", lambda _cfg, _mgr: SimpleNamespace(set_modules=lambda _m: None))
+
+    runner = SimpleNamespace(
+        config=SimpleNamespace(
+            max_model_len=16,
+            max_num_batched_tokens=8,
+            max_num_seqs_in_batch=2,
+            max_num_seqs_in_gpu=2,
+            engine_prefill_chunk_size=8,
+        ),
+        cache_manager=SimpleNamespace(),
+        parallel_context=SimpleNamespace(),
+        recurrent_state_manager=None,
+        sparse_controller=None,
+        runtime_state=None,
+        platform=SimpleNamespace(),
+        device=torch.device("cpu"),
+        model=SimpleNamespace(model=SimpleNamespace(layers=[], sparse_controller=None)),
+    )
+
+    def fake_run(_seqs, *, is_prefill):
+        assert is_prefill
+        observed_flag.append(bool(getattr(runner, "_profile_speculative_capture", False)))
+
+    runner.run = fake_run
+    prefill_history.profile_prefill_history(runner)
+    assert observed_flag == [True]
+    assert runner._profile_speculative_capture is False
+
+    def failing_run(_seqs, *, is_prefill):
+        observed_flag.append(bool(getattr(runner, "_profile_speculative_capture", False)))
+        raise RuntimeError("boom")
+
+    runner.run = failing_run
+    with pytest.raises(RuntimeError, match="boom"):
+        prefill_history.profile_prefill_history(runner)
+    assert observed_flag == [True, True]
+    assert runner._profile_speculative_capture is False

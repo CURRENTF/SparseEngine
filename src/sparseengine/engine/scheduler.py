@@ -1216,3 +1216,34 @@ class Scheduler:
                 seq.status = SequenceStatus.FINISHED
                 if not retain_finished and seq in self.decoding:
                     self.decoding.remove(seq)
+
+    @cpu_timing.timed
+    def postprocess_multi_token(
+        self,
+        seqs: list[Sequence],
+        outcomes: list,
+        *,
+        retain_finished: bool = False,
+    ) -> None:
+        """Advance decode sequences after a lossless multi-token speculative verify step."""
+        for seq, outcome in zip(seqs, outcomes):
+            if seq.is_recompute_decode:
+                self.postprocess([seq], [0], False, retain_finished=retain_finished)
+                continue
+            emitted = outcome.emitted_tokens
+            token_lps = outcome.token_logprobs or [None] * len(emitted)
+            top_lps = outcome.top_logprobs or [None] * len(emitted)
+            request_eos = resolve_eos_token_ids(
+                seq.eos_token_ids,
+                self.eos_token_ids,
+            )
+            for token_id, token_lp, top_lp in zip(emitted, token_lps, top_lps):
+                seq.append_token(int(token_id), token_lp, top_lp)
+                if (
+                    (not seq.ignore_eos and int(token_id) in request_eos)
+                    or seq.num_completion_tokens >= seq.max_tokens
+                ):
+                    seq.status = SequenceStatus.FINISHED
+                    if not retain_finished and seq in self.decoding:
+                        self.decoding.remove(seq)
+                    break
