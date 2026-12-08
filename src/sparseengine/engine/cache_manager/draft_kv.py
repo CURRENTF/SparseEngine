@@ -404,7 +404,10 @@ class RingDraftKVStore(_DraftKVStore):
         # without changing ring ownership before the verify transaction commits.
         free = reversed(self.free_rows)
         rows = [self.rows[s.seq_id] if s.seq_id in self.rows else next(free, -1) for s in seqs]
-        row_ids = positions.new_tensor(rows)[:, None]
+        # The verify kernels are already queued. A blocking H2D copy here
+        # would wait for them before the auxiliary KV write can be submitted.
+        host_rows = torch.tensor(rows, dtype=positions.dtype, device="cpu", pin_memory=positions.is_cuda)
+        row_ids = host_rows.to(positions.device, non_blocking=True)[:, None]
         slots = 1 + row_ids * self.ring_cap + positions.remainder(self.ring_cap)
         col = torch.arange(positions.size(1), device=positions.device)
         return slots.masked_fill((row_ids < 0) | (col < counts[:, None] - self.window_size), -1)

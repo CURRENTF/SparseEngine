@@ -355,6 +355,28 @@ def test_speculative_filters_retain_exact_ranked_prefix_at_ties_and_equal_mass()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_ring_verify_slots_can_be_queued_without_host_synchronization():
+    from types import SimpleNamespace
+
+    from sparseengine.engine.cache_manager.draft_kv import DraftKVSpec, RingDraftKVStore
+
+    store = RingDraftKVStore(DraftKVSpec(1, 1, 1, torch.float32, block_size=4), 2, 4)
+    positions = torch.tensor([[0, 1], [10, 11]], dtype=torch.int32, device="cuda")
+    counts = torch.tensor([2, 1], dtype=torch.int32, device="cuda")
+    seqs = [SimpleNamespace(seq_id=13), SimpleNamespace(seq_id=19)]
+    previous = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        slots = store.device_verify_slots(seqs, positions, counts)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
+    rows = list(reversed(store.free_rows))
+    expected = 1 + torch.tensor(rows)[:, None] * store.ring_cap + positions.cpu()
+    torch.testing.assert_close(slots.cpu().long(), expected.long())
+    assert not store.rows
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_gpu_verify_penalties_match_incremental_torch_with_eos_and_logprobs():
     from sparseengine.engine.sequence import Sequence
     from sparseengine.engine.speculative.gpu_rejection_sampling import _apply_penalties

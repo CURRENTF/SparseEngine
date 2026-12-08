@@ -326,7 +326,7 @@ def _sample_shard_topk(seqs, logits, anchors, drafts, lengths, facts, group, voc
     accepted, bonus = sparse_chain_speculative_sampling(
         sup_vals=vals, sup_ids=ids, candidates=candidates, lengths=lengths,
         q_ids=q_ids, q_vals=q_vals, temperatures=params[0],
-        top_ks=logits.new_tensor(ks, dtype=torch.int32), max_top_k=k, vocab_size=vocab,
+        top_ks=params[1].to(torch.int32), max_top_k=k, vocab_size=vocab,
         uniform_samples=uniforms[:, :-1], uniform_samples_final=uniforms[:, -1].contiguous(),
     )
     tokens = torch.cat((drafts, bonus[:, None]), dim=1)
