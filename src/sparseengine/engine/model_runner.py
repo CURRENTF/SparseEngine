@@ -538,6 +538,7 @@ class ModelRunner:
             self._spec_aux_stream = device_runtime.new_stream(self.device)
             self._spec_aux_done = device_runtime.new_event(self.device)
             self._spec_copy_stream = device_runtime.new_stream(self.device)
+            self._spec_publish_host_buf = None
             self._spec_aux_pending = False
             self.dflash_draft_model = DFlashDraftModel.from_pretrained(
                 config.speculative_draft_model,
@@ -2148,18 +2149,30 @@ class ModelRunner:
             self._spec_aux_pending = False
 
     def _publish_and_write_draft(self, seqs, proposal, hidden, packed, counts):
+        allocator = getattr(self.cache_manager, "_step_host_allocator", None)
+        if allocator is not None:
+            host = allocator.acquire_pinned_host(tuple(packed.shape), packed.dtype)
+        else:
+            buf = self._spec_publish_host_buf
+            if buf is None or buf.dtype != packed.dtype or buf.numel() < packed.numel():
+                buf = self._spec_publish_host_buf = torch.empty(
+                    packed.numel(), dtype=packed.dtype, device="cpu", pin_memory=True,
+                )
+            host = buf[:packed.numel()].view_as(packed)
+
         # All three streams consume immutable inputs until the next forward or release.
         main = device_runtime.current_stream(self.device)
+        positions = proposal.positions_gpu.int()[:, None] + torch.arange(proposal.verify_width, dtype=torch.int32, device=self.device)
+        counts = counts.to(torch.int32).contiguous()
+        slots = self.draft_kv_store.device_verify_slots(seqs, positions, counts).int().contiguous()
+        # Retirement recycles pinned staging, so the copy fence must cover
+        # the upload of this ticket's draft-slot metadata too.
         verify_done = main.record_event()
-        host = torch.empty_like(packed, device="cpu", pin_memory=True)
         self._spec_copy_stream.wait_event(verify_done)
         with device_runtime.stream_context(self._spec_copy_stream):
             host.copy_(packed, non_blocking=True)
             copied = self._spec_copy_stream.record_event()
-        positions = proposal.positions_gpu.int()[:, None] + torch.arange(proposal.verify_width, dtype=torch.int32, device=self.device)
-        counts = counts.to(torch.int32).contiguous()
-        slots = self.draft_kv_store.device_verify_slots(seqs, positions, counts).int().contiguous()
-        self._spec_aux_stream.wait_stream(main)
+        self._spec_aux_stream.wait_event(verify_done)
         with device_runtime.stream_context(self._spec_aux_stream):
             try:
                 for tensor in (hidden, positions, slots, counts):

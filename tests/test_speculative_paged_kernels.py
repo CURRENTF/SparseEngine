@@ -378,6 +378,7 @@ def test_ring_verify_slots_can_be_queued_without_host_synchronization():
     from sparseengine.engine.cache_manager.draft_kv import DraftKVSpec, RingDraftKVStore
 
     store = RingDraftKVStore(DraftKVSpec(1, 1, 1, torch.float32, block_size=4), 2, 4)
+    store.bind_to_cache_manager(SimpleNamespace(device=torch.device("cuda")))
     positions = torch.tensor([[0, 1], [10, 11]], dtype=torch.int32, device="cuda")
     counts = torch.tensor([2, 1], dtype=torch.int32, device="cuda")
     seqs = [SimpleNamespace(seq_id=13), SimpleNamespace(seq_id=19)]
@@ -391,6 +392,105 @@ def test_ring_verify_slots_can_be_queued_without_host_synchronization():
     expected = 1 + torch.tensor(rows)[:, None] * store.ring_cap + positions.cpu()
     torch.testing.assert_close(slots.cpu().long(), expected.long())
     assert not store.rows
+
+
+@pytest.mark.parametrize("sparse_method", ["", "snapkv"], ids=["shared", "ring"])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_speculative_steady_state_does_not_allocate_pinned_host_memory(tmp_path, monkeypatch, sparse_method):
+    import json
+    import socket
+    from safetensors.torch import save_file
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast, Qwen3Config
+
+    from sparseengine import LLM, SamplingParams
+    from sparseengine.engine.async_scheduling.execution import AsyncExecution
+    from sparseengine.kernels.external.sgl.fa3 import sgl_fa3_device_support
+
+    if not sgl_fa3_device_support(0)[0]:
+        pytest.skip("requires paged FA3")
+    target_path, draft_path = tmp_path / "target", tmp_path / "draft"
+    draft_path.mkdir()
+    draft = _synthetic_dflash(torch.device("cpu"), "dflash")
+    config = draft.raw_config
+    config.update(architectures=["DFlashDraftModel"])
+    config["dflash_config"]["target_layer_ids"] = [0, 1]
+    (draft_path / "config.json").write_text(json.dumps(config))
+    weights = dict(draft.state_dict())
+    for layer in range(draft.num_hidden_layers):
+        prefix = f"layers.{layer}.mlp."
+        gate, up = weights.pop(prefix + "gate_up_proj.weight").chunk(2)
+        weights[prefix + "gate_proj.weight"] = gate.clone()
+        weights[prefix + "up_proj.weight"] = up.clone()
+    save_file(weights, str(draft_path / "model.safetensors"))
+    target_config = Qwen3Config(
+        vocab_size=96, hidden_size=256, intermediate_size=384, num_hidden_layers=2,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=128, max_position_embeddings=256,
+        eos_token_id=95, dtype="bfloat16",
+    )
+    target_config.save_pretrained(target_path)
+    override = tmp_path / "tiny.json"
+    override.write_text(json.dumps({
+        field: getattr(target_config, field)
+        for field in ("num_hidden_layers", "hidden_size", "intermediate_size")
+    }))
+    tokenizer = Tokenizer(WordLevel({str(i): i for i in range(96)}, unk_token="0"))
+    PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token="0", eos_token="95").save_pretrained(target_path)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    monkeypatch.setenv("SPARSEENGINE_MASTER_PORT", str(port))
+
+    engine = LLM(
+        str(target_path), tiny_random=True, tiny_random_config=str(override), speculative_method="auto",
+        speculative_draft_model=str(draft_path), async_scheduling=True, async_max_inflight=2,
+        enable_prefix_caching=False, sparse_method=sparse_method,
+        max_model_len=192, max_num_batched_tokens=192, max_decoding_seqs=1, max_num_seqs_in_batch=1,
+        max_num_seqs_in_gpu=1, speculative_max_batch_size=1, gpu_memory_utilization=0.05,
+        decode_graph=True, decode_graph_capture_sizes=[1],
+    )
+    try:
+        engine.admit_request([7, 8, 9, 10], SamplingParams(
+            temperature=0., max_tokens=160, eos_token_ids=(94, 95),
+        ))
+        submit = AsyncExecution.submit_speculative_pair
+        submissions = []
+
+        def guarded_submit(self, *args):
+            previous = torch.cuda.get_sync_debug_mode()
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                result = submit(self, *args)
+            finally:
+                torch.cuda.set_sync_debug_mode(previous)
+            submissions.append(result)
+            return result
+
+        monkeypatch.setattr(AsyncExecution, "submit_speculative_pair", guarded_submit)
+        engine.step()  # prefill
+        engine.step()
+        engine.step()  # warm both in-flight staging buffers
+        assert submissions
+        submissions.clear()
+        pinned_allocations = []
+
+        def count_pinned(factory):
+            def call(*args, **kwargs):
+                if kwargs.get("pin_memory"):
+                    pinned_allocations.append(factory.__name__)
+                return factory(*args, **kwargs)
+            return call
+
+        for name in ("empty", "empty_like", "tensor"):
+            monkeypatch.setattr(torch, name, count_pinned(getattr(torch, name)))
+        for _ in range(16):
+            finished, emitted = engine.step()
+            assert not finished and emitted < 0
+        assert sum(submissions) == 16
+        assert pinned_allocations == []
+    finally:
+        engine.exit()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

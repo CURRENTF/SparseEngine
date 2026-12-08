@@ -85,6 +85,7 @@ class DraftKVStore(Protocol):
 class _DraftKVStore(DraftKVStore):
     binding_mode: DraftKVBindingMode
     window_size: int | None = None
+    manager = None
 
     def __init__(self, spec: DraftKVSpec, max_batch_size: int):
         self.spec = spec
@@ -102,13 +103,24 @@ class _DraftKVStore(DraftKVStore):
         )
         self.v_cache = torch.empty_like(self.k_cache)
         pin_memory = self.device.type != "cpu" and platforms.current_platform.supports_pin_memory()
+        self._view_meta_host = torch.empty((self.max_batch_size, 3), dtype=torch.int32, device="cpu", pin_memory=pin_memory)
         self._commit_meta_host = torch.empty((self.max_batch_size, 4), dtype=torch.int32, device="cpu", pin_memory=pin_memory)
         self._commit_meta_gpu = torch.empty((self.max_batch_size, 4), dtype=torch.int32, device=self.device)
 
     def release_cache_binding(self):
         self.manager = None
         self.k_cache = self.v_cache = None
+        self._view_meta_host = None
         self._commit_meta_host = self._commit_meta_gpu = None
+
+    def _stage_rows(self, rows, scratch):
+        allocator = getattr(self.manager, "_step_host_allocator", None)
+        if allocator is None:
+            host = scratch[:len(rows)]
+        else:
+            host = allocator.acquire_host_tensor(scratch[:len(rows)])
+        host.numpy()[...] = rows
+        return host
 
     @property
     def slot_bytes(self):
@@ -207,7 +219,8 @@ class _DraftKVStore(DraftKVStore):
             metadata_buf.copy_(host_metadata_buf, non_blocking=host_metadata_buf.is_pinned())
         else:
             rows.extend([(-1, 0, 0)] * (batch - len(rows)))
-            metadata_buf.copy_(torch.tensor(rows, dtype=torch.int32, device="cpu"), non_blocking=True)
+            host = self._stage_rows(rows, self._view_meta_host)
+            metadata_buf.copy_(host, non_blocking=host.is_pinned())
         if feedback is not None:
             self._apply_verify_feedback(metadata_buf[:len(seqs)], feedback)
         fill_draft_page_table(
@@ -223,16 +236,9 @@ class _DraftKVStore(DraftKVStore):
         from sparseengine.kernels.triton.speculative.draft_kv_write import prepare_draft_commit_slots
 
         rows = self._draft_commit_rows(seqs, retained_counts)
-        count = len(rows)
-        host = getattr(self, "_commit_meta_host", None)
-        if host is not None and count <= host.size(0):
-            meta_np = host.numpy()
-            for idx, entry in enumerate(rows):
-                meta_np[idx] = entry
-            metadata = self._commit_meta_gpu[:count]
-            metadata.copy_(host[:count], non_blocking=host.is_pinned())
-        else:
-            metadata = torch.tensor(rows, dtype=torch.int32, device="cpu").to(self.device, non_blocking=True)
+        host = self._stage_rows(rows, self._commit_meta_host)
+        metadata = self._commit_meta_gpu[:len(rows)]
+        metadata.copy_(host, non_blocking=host.is_pinned())
         return prepare_draft_commit_slots(
             metadata, self._draft_target_table(), width,
             ring_capacity=self._draft_ring_capacity(), window=self.window_size or 0,
@@ -317,6 +323,16 @@ class RingDraftKVStore(_DraftKVStore):
         self.window_size = window_size
         self.ring_cap = (window_size + spec.block_size + 63) // 64 * 64
         self.reset_after_warmup()
+
+    def bind_to_cache_manager(self, cache_manager):
+        super().bind_to_cache_manager(cache_manager)
+        self._verify_rows_host = torch.empty(
+            self.max_batch_size, dtype=torch.int32, device="cpu", pin_memory=self._commit_meta_host.is_pinned(),
+        )
+
+    def release_cache_binding(self):
+        super().release_cache_binding()
+        self._verify_rows_host = None
 
     @property
     def fixed_slots(self):
@@ -406,8 +422,8 @@ class RingDraftKVStore(_DraftKVStore):
         rows = [self.rows[s.seq_id] if s.seq_id in self.rows else next(free, -1) for s in seqs]
         # The verify kernels are already queued. A blocking H2D copy here
         # would wait for them before the auxiliary KV write can be submitted.
-        host_rows = torch.tensor(rows, dtype=positions.dtype, device="cpu", pin_memory=positions.is_cuda)
-        row_ids = host_rows.to(positions.device, non_blocking=True)[:, None]
+        host_rows = self._stage_rows(rows, self._verify_rows_host)
+        row_ids = host_rows.to(positions.device, non_blocking=host_rows.is_pinned())[:, None]
         slots = 1 + row_ids * self.ring_cap + positions.remainder(self.ring_cap)
         col = torch.arange(positions.size(1), device=positions.device)
         return slots.masked_fill((row_ids < 0) | (col < counts[:, None] - self.window_size), -1)

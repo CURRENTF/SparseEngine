@@ -21,6 +21,8 @@ class VerifySamplingWorkspace:
         self.params = torch.empty_like(self.host_params, device=device)
         self.history_host = torch.empty((2, capacity, 2), dtype=torch.int64, pin_memory=True, device="cpu")
         self.history_meta = torch.empty_like(self.history_host, device=device)
+        self.budget_host = torch.empty(capacity, dtype=torch.int32, pin_memory=True, device="cpu")
+        self.eos_host = None
         self.capacity = capacity
         self.previous_emission = None
         self.staging_allocator = None
@@ -200,7 +202,7 @@ def _sample_explicit(target, drafts, lengths, draft_probs, generator, noise=None
     return tokens, torch.minimum(accepted, lengths)
 
 
-def _clip_eos(seqs, tokens, lengths, default_eos_token_ids):
+def _clip_eos(seqs, tokens, lengths, default_eos_token_ids, workspace=None):
     eos_rows = [
         () if seq.ignore_eos else resolve_eos_token_ids(seq.eos_token_ids, default_eos_token_ids)
         for seq in seqs
@@ -208,9 +210,23 @@ def _clip_eos(seqs, tokens, lengths, default_eos_token_ids):
     max_eos = max(map(len, eos_rows))
     if max_eos == 0:
         return lengths
-    eos = torch.tensor(
-        [(*ids, *([-1] * (max_eos - len(ids)))) for ids in eos_rows], dtype=torch.long, device="cpu",
-    ).to(tokens.device, non_blocking=True)
+    shape = (len(seqs), max_eos)
+    allocator = workspace.staging_allocator if workspace is not None else None
+    if allocator is not None:
+        host = allocator.acquire_pinned_host(shape, torch.long)
+    elif workspace is not None:
+        if workspace.eos_host is None or workspace.eos_host.numel() < workspace.capacity * max_eos:
+            workspace.eos_host = torch.empty(
+                workspace.capacity * max_eos, dtype=torch.long, device="cpu", pin_memory=tokens.is_cuda,
+            )
+        host = workspace.eos_host[:len(seqs) * max_eos].view(shape)
+    else:
+        host = torch.empty(shape, dtype=torch.long, device="cpu")
+    values = host.numpy()
+    values.fill(-1)
+    for row, ids in enumerate(eos_rows):
+        values[row, :len(ids)] = tuple(ids)
+    eos = host.to(tokens.device, non_blocking=host.is_pinned())
     positions = torch.arange(1, tokens.size(1) + 1, device=tokens.device, dtype=lengths.dtype)
     matches = (tokens[:, :, None] == eos[:, None, :]) & (eos[:, None, :] >= 0)
     end = torch.where(matches.any(-1), positions, tokens.size(1)).amin(-1)
@@ -350,9 +366,9 @@ def verify_gpu_batch(
         workspace = VerifySamplingWorkspace(len(seqs), vocab, device)
     params = workspace.prepare(seqs, vocab)
     facts = SamplingFacts.inspect(seqs, vocab, draft_probs)
-    budget = torch.tensor(
-        [max(1, seq.max_tokens - seq.num_completion_tokens) for seq in seqs], dtype=torch.int32, device="cpu",
-    ).to(device, non_blocking=True)
+    budget_host = workspace.stage(workspace.budget_host)
+    budget_host.numpy()[:len(seqs)] = [max(1, seq.max_tokens - seq.num_completion_tokens) for seq in seqs]
+    budget = budget_host[:len(seqs)].to(device, non_blocking=budget_host.is_pinned())
     lengths = torch.minimum(proposed, budget - 1)
     positions = torch.arange(width - 1, dtype=torch.int32, device=device)
     valid = (drafts >= 0) & (drafts < vocab)
@@ -423,7 +439,7 @@ def verify_gpu_batch(
         rows, values = torch.tensor(forced, dtype=torch.long, device=device).unbind(1)
         tokens[rows, 0] = values.to(tokens.dtype)
         accepted[rows] = 0
-    kept = _clip_eos(seqs, tokens, accepted + 1, default_eos_token_ids)
+    kept = _clip_eos(seqs, tokens, accepted + 1, default_eos_token_ids, workspace)
     accepted = torch.minimum(accepted, kept)
     return _publish_outcomes(
         seqs, logits, tokens.long(), kept, accepted, proposed, facts, on_publish,

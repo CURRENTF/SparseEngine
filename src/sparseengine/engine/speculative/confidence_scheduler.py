@@ -51,6 +51,19 @@ class ConfidenceScheduler:
         self.compute_slope = float(compute_slope)
         self.published_width = None
         self.decision_stream = None
+        self._decision_hosts = None
+        self._decision_slot = 0
+        self._last_width = None
+        self._device_widths = None
+
+    def prepare_device(self, device):
+        self._device_widths = torch.tensor(self.available_widths, dtype=torch.int32, device=device)
+        if device.type == "cuda" and self.enabled and len(self.available_widths) > 1:
+            self._decision_hosts = torch.empty((2, 1), device="cpu", dtype=torch.int32, pin_memory=True)
+
+    def reset_device_decision(self):
+        self.published_width = None
+        self._last_width = None
 
     def _step_cost(self, batch_size: int, width: int) -> float:
         total_tokens = int(batch_size) * int(width)
@@ -240,11 +253,11 @@ class ConfidenceScheduler:
             eligible &= survival >= self.min_survival_threshold
             counts = eligible.sum(-1, dtype=torch.int32)
         survival = torch.where(eligible, survival, 0.0).sum(0)
-        widths = torch.tensor(widths_cpu, dtype=torch.int32, device=device)
-        costs = torch.tensor(
-            [self._step_cost(batch_size, width) for width in widths_cpu],
-            dtype=torch.float64, device=device,
-        )
+        if self._device_widths is None:
+            self.prepare_device(device)
+        widths = self._device_widths[:len(widths_cpu)]
+        excess = (batch_size * widths - self.ridge_tokens).clamp_min(0)
+        costs = 1.0 + self.compute_slope * excess.double()
         expected = batch_size + (survival * (positions < widths[:, None] - 1)).sum(-1)
         max_count = counts.max()
         previous_limits = torch.cat((widths.new_zeros(1), widths[:-1] - 1))
@@ -257,7 +270,12 @@ class ConfidenceScheduler:
         decision = torch.where(allowed, selected, 0)
         if lagged:
             previous = self.published_width
-            host = torch.empty(1, device="cpu", dtype=decision.dtype, pin_memory=True)
+            if previous is not None:
+                last, ready = previous
+                if ready.query():
+                    self._last_width = int(last[0])
+            self._decision_slot ^= 1
+            host = self._decision_hosts[self._decision_slot]
             stream = self.decision_stream or torch.cuda.current_stream(device)
             stream.wait_stream(torch.cuda.current_stream(device))
             with torch.cuda.stream(stream):
@@ -265,13 +283,9 @@ class ConfidenceScheduler:
                 decision.record_stream(stream)
                 self.published_width = host, stream.record_event()
             width = widths_cpu[-1]
-            if previous is not None:
-                # Only the previous decision is needed. Its event precedes that
-                # iteration's target verify, acceptance and draft KV write.
-                last, ready = previous
-                ready.synchronize()
-                choice = int(last[0])
-                width = max((w for w in widths_cpu if w <= choice), default=0)
+            if self._last_width is not None:
+                # Carry forward the last ready choice if the newest copy is in flight.
+                width = max((w for w in widths_cpu if w <= self._last_width), default=0)
         else:
             width = int(decision.item())
         return counts.clamp_max(max(0, width - 1)), width

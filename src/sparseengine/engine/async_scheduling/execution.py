@@ -103,6 +103,9 @@ class AsyncExecution:
     def acquire_host_tensor(self, template):
         return self._acquire_host(tuple(template.shape), template.dtype, template.is_pinned())
 
+    def acquire_pinned_host(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        return self._acquire_host(tuple(shape), dtype, pinned=True)
+
     def _acquire_host(self, shape, dtype, pinned=True):
         key = (shape, dtype, pinned)
         pool = self.host_tensor_pool.setdefault(key, [])

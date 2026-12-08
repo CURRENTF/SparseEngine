@@ -871,7 +871,12 @@ class DFlashProposer:
             int(num_speculative_tokens), max_draft_tokens
         )
         self.confidence_scheduler = confidence_scheduler
+        if confidence_scheduler is not None and confidence_scheduler.enabled:
+            confidence_scheduler.prepare_device(device)
         self.store = store
+        self._counts_host = torch.empty(
+            store.max_batch_size, dtype=torch.int32, device="cpu", pin_memory=device.type == "cuda",
+        )
         from sparseengine.engine.speculative.rng import DraftNoise
         self.noise = DraftNoise(seed, device)
         self.graph_runner = None
@@ -948,7 +953,7 @@ class DFlashProposer:
         batch = [seq for _, seq, _ in eligible]
         members = tuple(s.seq_id for s in seqs)
         if self.confidence_scheduler is not None and self.confidence_members != members:
-            self.confidence_scheduler.published_width = None
+            self.confidence_scheduler.reset_device_decision()
             self.confidence_members = members
         if self.graph_runner is None:
             anchors = torch.tensor([seq.decode_input_token for seq in batch], device=self.device)
@@ -983,7 +988,12 @@ class DFlashProposer:
                 confidences = confidences.new_zeros((len(seqs), confidences.size(1))).index_copy_(0, rows, confidences)
             anchors = torch.tensor([seq.decode_input_token for seq in seqs], device=self.device)
             positions = torch.tensor([seq.decode_input_position for seq in seqs], device=self.device)
-        counts_gpu = torch.tensor(counts, dtype=torch.int32, device="cpu").to(self.device, non_blocking=True)
+        allocator = getattr(self.store.manager, "_step_host_allocator", None)
+        host = self._counts_host[:len(counts)]
+        if allocator is not None:
+            host = allocator.acquire_pinned_host(tuple(host.shape), host.dtype)
+        host.numpy()[:] = counts
+        counts_gpu = host.to(self.device, non_blocking=host.is_pinned())
         width = self.num_speculative_tokens + 1 if max_allowed_width is None else max_allowed_width
         if self.confidence_scheduler is not None:
             counts_gpu, width = self.confidence_scheduler.schedule_gpu(
