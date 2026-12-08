@@ -114,9 +114,8 @@ def _support_probs(
     # softmax over the kept top-k of (logit / temperature), the dense path's
     # masked F.softmax(topk_logits) restricted to the support.
     z = tl.load(sup_vals_ptr + row * K_BLOCK + offs)
-    z = z / temperature
     z = tl.where(kept, z, float("-inf"))
-    e = tl.where(kept, tl.exp(z - tl.max(z, axis=0)), 0.0)
+    e = tl.where(kept, tl.exp((z - tl.max(z, axis=0)) / temperature), 0.0)
     return e / tl.sum(e, axis=0)
 
 

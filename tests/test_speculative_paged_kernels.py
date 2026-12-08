@@ -556,6 +556,18 @@ def _check_sampled_chain_distribution(rank, world, rendezvous, result_file, boun
         )
         observed = torch.tensor([o.emitted_tokens[0] for o in out])
         assert (observed[trials:] == raw.argmax()).all()
+        if bounded:
+            # A large finite maximum still has probability one after temperature scaling.
+            extreme = torch.zeros((1, 2, vocab), device=device)
+            extreme[..., 85] = 3e38
+            logits = extreme.chunk(world, dim=-1)[rank].contiguous()
+            choice = torch.full((1, 1), 85, device=device, dtype=torch.long)
+            q = DraftDistribution(logits[:, :1]) if draft_kind == "markov" else None
+            outcome = verify_gpu_batch(
+                [seq], logits, choice[:, 0], choice, torch.ones(1, device=device, dtype=torch.int32), q,
+                default_eos_token_ids=(), generator=None, tp_sync=SpeculativeTpSync(group), workspace=work,
+            )[0]
+            assert outcome.emitted_tokens == [85, 85]
         if world > 1:
             # Compare every emitted token and retained count on every rank.
             payload = torch.tensor([[*o.emitted_tokens, *([-1] * (2-len(o.emitted_tokens))),

@@ -310,10 +310,10 @@ def _sample_shard_topk(seqs, logits, anchors, drafts, lengths, facts, group, voc
             q_vals = distribution.values[:, :width]
         else:
             # Only q(draft) and q on the target support enter rejection sampling.
-            local = distribution.values[:, :width].float() / params[0][:, None, None]
+            local = distribution.values[:, :width].float()
             peak = local.amax(-1)
             group.all_reduce(peak, op=dist.ReduceOp.MAX)
-            local = (local - peak.unsqueeze(-1)).exp_()
+            local = (local - peak.unsqueeze(-1)).div_(params[0][:, None, None]).exp_()
             denom = group.all_reduce(local.sum(-1))
             support = ids.view(*candidates.shape, -1)[:, :width].long()
             extra = torch.where((support == drafts.unsqueeze(-1)).any(-1), -1, drafts)
