@@ -3,6 +3,7 @@ from __future__ import annotations
 import torch
 
 from sparseengine.engine.sequence import Sequence
+from sparseengine.method_registry import skipkv_can_reach_decode_eviction
 from sparseengine.utils.log import log_level, logger
 from sparseengine.utils.profiler import profiler
 
@@ -180,7 +181,7 @@ class SkipKVRuntime(JointDecodeRuntime):
         layer_idx: int,
         step: SparseStepContext,
     ) -> bool:
-        if step.is_prefill:
+        if step.is_prefill or not skipkv_can_reach_decode_eviction(self.config):
             return False
         budget = self._get_joint_decode_budget()
         if budget is None:

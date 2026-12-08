@@ -1,5 +1,7 @@
 """FP8 token storage using the Standard allocator and prefix/pruning lifecycle."""
 
+import torch
+
 from sparseengine.kernels.triton.fp8_kv_store import fp8_store_tokens
 
 from .base import ExplicitKVWrite
@@ -10,6 +12,13 @@ from .standard import StandardCacheManager
 class FP8CacheManager(StandardCacheManager):
     def allocate_kv_cache(self):
         allocate_quantized_storage(self)
+        self._verify_token_metadata = None
+        width = getattr(self.config, "resolved_num_speculative_tokens", 0) + 1
+        if width > 1:
+            batch = min(self.config.speculative_max_batch_size, self.config.max_decoding_seqs)
+            self._verify_rows = torch.empty(batch * width, dtype=torch.int32, device=self.device)
+            self._verify_lengths = torch.empty_like(self._verify_rows)
+            self._verify_offsets = torch.arange(1 - width, 1, dtype=torch.int32, device=self.device)
 
     get_prefill_compute_payload = QuantizedCacheManager.get_prefill_compute_payload
 
@@ -32,6 +41,7 @@ class FP8CacheManager(StandardCacheManager):
         self._ensure_step_slots(seqs, prefill=True)
 
     def _prepare_decode(self, seqs):
+        self._verify_token_metadata = None
         self._reserve_decode_prefix_promotions(seqs)
         result = super()._prepare_decode(seqs)
         self._prefill_active = False
@@ -39,11 +49,38 @@ class FP8CacheManager(StandardCacheManager):
         return result
 
     def _prepare_decode_graph_buffers(self, seqs, **kwargs):
+        self._verify_token_metadata = None
         self._reserve_decode_prefix_promotions(seqs)
         result = super()._prepare_decode_graph_buffers(seqs, **kwargs)
         self._prefill_active = False
         self._write_plan = []
         return result
+
+    def verify_row_capacity(self, seq):
+        capacity = super().verify_row_capacity(seq)
+        if not capacity:
+            return 0
+        row = self.seq_id_to_row[seq.seq_id]
+        # Later provisional writes may not overwrite the raw activation tail
+        # of an earlier query or a rolled-back request in the previous page.
+        return min(capacity, self.page_size - int(self.row_seq_lens[row]) % self.page_size)
+
+    def prepare_verify_graph_step(self, seqs, drafts, *, verify_width, **inputs):
+        result = super().prepare_verify_graph_step(seqs, drafts, verify_width=verify_width, **inputs)
+        state = self.layer_batch_state
+        n = state.req_indices.numel() * verify_width
+        rows = self._verify_rows[:n].view(-1, verify_width)
+        lengths = self._verify_lengths[:n].view_as(rows)
+        rows.copy_(state.req_indices[:, None])
+        torch.add(state.context_lens[:, None], self._verify_offsets[-verify_width:], out=lengths)
+        self._verify_token_metadata = rows.flatten(), lengths.flatten()
+        self._prefill_active = False
+        return result
+
+    def build_decode_view(self, layer_idx, q, active_slots, req_indices, context_lens, **kwargs):
+        if self._verify_token_metadata is not None:
+            return active_slots, *self._verify_token_metadata
+        return super().build_decode_view(layer_idx, q, active_slots, req_indices, context_lens, **kwargs)
 
     def store_attention_payload(self, layer_idx, payload):
         if not isinstance(payload, ExplicitKVWrite):
@@ -57,8 +94,8 @@ class FP8CacheManager(StandardCacheManager):
         layer = self.attention_cache_storage.layer_payload(self.kv_layer_index(layer_idx))
         if not self._prefill_active:
             state = self.layer_batch_state
-            fp8_store_tokens(key, value, layer, state.slot_mapping,
-                             rows=state.req_indices, lengths=state.context_lens)
+            rows, lengths = self._verify_token_metadata or (state.req_indices, state.context_lens)
+            fp8_store_tokens(key, value, layer, state.slot_mapping, rows=rows, lengths=lengths)
         else:
             # Model KV storage precedes Attention.forward's prefill hook. The
             # history materializer already reads restored prefix bytes/scales.

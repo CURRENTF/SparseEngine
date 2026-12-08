@@ -7,6 +7,7 @@ import torch
 import torch.distributed as dist
 
 from sparseengine.engine.speculative.protocol import DraftDistribution, VerificationOutcome
+from sparseengine.kernels.triton.speculative.filter_boundary import exact_filter_boundary
 from sparseengine.kernels.triton.speculative.verify_penalties import apply_verify_penalties, populate_seen
 from sparseengine.sampling_params import resolve_eos_token_ids, resolve_forced_completion_token
 
@@ -109,12 +110,19 @@ def _target_distributions(seqs, logits, facts, params=None, tp_size=1):
         workspace = VerifySamplingWorkspace(batch, vocab, logits.device)
         params = workspace.prepare(seqs, vocab)
     temps, ks, ps, _, _, greedy = params
-    probs = softmax(logits.flatten(0, 1).float().contiguous(), temps.repeat_interleave(width))
+    values = logits.flatten(0, 1).float()
+    # FlashInfer scales before subtracting its maximum. Center finite logits
+    # first so a large maximum divided by T < 1 cannot overflow.
+    values = values - values.amax(-1, keepdim=True)
+    probs = softmax(values.contiguous(), temps.repeat_interleave(width))
     if facts.any_top_k:
         # FlashInfer 0.6.18 top_k_renorm_probs exposes no deterministic keyword.
-        probs = top_k_renorm_probs(probs, ks.int().repeat_interleave(width))
+        limits = ks.int().repeat_interleave(width)
+        probs = exact_filter_boundary(probs, top_k_renorm_probs(probs, limits), limits, nucleus=False)
     if facts.any_top_p:
-        probs = top_p_renorm_probs(probs, ps.repeat_interleave(width), is_deterministic=tp_size > 1)
+        limits = ps.repeat_interleave(width)
+        renorm = top_p_renorm_probs(probs, limits, is_deterministic=tp_size > 1)
+        probs = exact_filter_boundary(probs, renorm, limits, nucleus=True)
     probs = probs.view(batch, width, vocab)
     if any(facts.greedy):
         greedy = greedy.bool()[:, None, None]

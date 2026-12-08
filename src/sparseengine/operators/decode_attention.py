@@ -103,6 +103,7 @@ class DecodeAttentionOpSpec:
     full_layer_kivi_decode_num_stages: int = 3
     kv_storage_format: str = "dense"
     kv_cache_layout: str = "token"
+    max_verify_tokens: int = 0
 
     def __post_init__(self) -> None:
         if self.kv_cache_layout not in {"token", "head_slots"}:
@@ -1731,6 +1732,7 @@ class QuantizedPagesDecodeAttentionProvider(DecodeAttentionProvider):
     def _bind_decode(self, spec):
         from sparseengine.kernels.triton.quantized_kv import quantized_decode
 
+        self.supports_speculative_verify = spec.kv_storage_format == "fp8_kv"
         self._decode = quantized_decode
         self._grouped_fp8 = spec.kv_storage_format == "fp8_kv" and spec.num_query_heads > spec.num_kv_heads
         if self._grouped_fp8:
@@ -1744,13 +1746,14 @@ class QuantizedPagesDecodeAttentionProvider(DecodeAttentionProvider):
         splits = math.ceil(spec.context_capacity / 128)
         if self._grouped_fp8:
             splits = min(splits, 32)
-        self.mid_o = torch.empty(spec.max_batch_size * spec.num_query_heads * splits * spec.head_dim,
+        self.token_capacity = max(spec.max_batch_size, spec.max_verify_tokens if self.supports_speculative_verify else 0)
+        self.mid_o = torch.empty(self.token_capacity * spec.num_query_heads * splits * spec.head_dim,
                                  dtype=torch.float32, device=device)
-        self.mid_lse = torch.empty(spec.max_batch_size * spec.num_query_heads * splits,
+        self.mid_lse = torch.empty(self.token_capacity * spec.num_query_heads * splits,
                                    dtype=torch.float32, device=device)
-        self.output = torch.empty(spec.max_batch_size, spec.num_query_heads, spec.head_dim,
+        self.output = torch.empty(self.token_capacity, spec.num_query_heads, spec.head_dim,
                                    dtype=spec.activation_dtype, device=device)
-        self.output_lse = torch.empty(spec.num_query_heads * spec.max_batch_size,
+        self.output_lse = torch.empty(spec.num_query_heads * self.token_capacity,
                                        dtype=torch.float32, device=device)
 
     def run(self, spec, q, view, **kwargs):
@@ -1768,7 +1771,7 @@ class QuantizedPagesDecodeAttentionProvider(DecodeAttentionProvider):
         if (heads, dim) != (spec.num_query_heads, spec.head_dim) or q.dtype != spec.activation_dtype:
             raise ValueError("Quantized decode query differs from its prepared shape/dtype.")
         length = view.meta.max_context_len
-        if length is None or not 0 < length <= spec.context_capacity or batch > spec.max_batch_size:
+        if length is None or not 0 < length <= spec.context_capacity or batch > self.token_capacity:
             raise ValueError("Quantized decode exceeds its prepared batch/context capacity.")
         # Graph topology depends only on the prepared capacity, never live length.
         splits = math.ceil((spec.context_capacity if spec.cuda_graph else length) / 128)

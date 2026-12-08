@@ -308,6 +308,7 @@ def build_chain_cache_fingerprint(config: Any) -> bytes:
             "sink_keep_tokens",
             "recent_keep_tokens",
             "decode_keep_tokens",
+            "rkv_decode_eviction",
             "rkv_compression_interval",
             "rkv_observation_tokens",
             "rkv_alpha",

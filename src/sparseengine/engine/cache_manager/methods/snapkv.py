@@ -125,6 +125,9 @@ class SnapKVCacheManager(CacheManager):
         allocation_budget_bytes: int | None = None,
     ):
         self._decode_query_cache_enabled = self._needs_decode_query_cache(config)
+        if self._decode_query_cache_enabled and getattr(config, "resolved_speculative_method", ""):
+            raise ValueError("Multi-token verify requires static KV retention. Increase "
+                             "decode_eviction_interval beyond the maximum request length.")
         super().__init__(
             config,
             parallel_context,
@@ -807,7 +810,7 @@ class SnapKVCacheManager(CacheManager):
                 trigger_len = int(budget) + int(
                     getattr(self.config, "decode_eviction_interval", 1024)
                 )
-            elif method in ("rkv", "skipkv"):
+            elif method == "skipkv" or (method == "rkv" and getattr(self.config, "rkv_decode_eviction", True)):
                 budget = (
                     int(self.config.sink_keep_tokens)
                     + int(self.config.decode_keep_tokens)

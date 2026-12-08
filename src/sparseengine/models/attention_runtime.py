@@ -172,7 +172,7 @@ def build_mha_decode_attention_spec(
         ),
     )
     requires_decode_scores = sparse_decode_attention_requires_scores(
-        normalized_method,
+        normalized_method, runtime_config=runtime_config,
         h2o_decode_eviction=getattr(runtime_config, "h2o_decode_eviction", False),
     )
     return DecodeAttentionOpSpec(
@@ -184,6 +184,9 @@ def build_mha_decode_attention_spec(
         activation_dtype=activation_dtype,
         softmax_scale=head_dim**-0.5,
         max_batch_size=int(max_batch_size),
+        max_verify_tokens=(min(max_batch_size, runtime_config.speculative_max_batch_size)
+                           * (runtime_config.resolved_num_speculative_tokens + 1)
+                           if getattr(runtime_config, "resolved_speculative_method", "") else 0),
         causal=True,
         page_size=(
             int(getattr(runtime_config, "quest_chunk_size", 16))

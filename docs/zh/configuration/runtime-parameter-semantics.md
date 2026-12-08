@@ -227,6 +227,9 @@ DFlash、DFlash2 或 DSpark。全注意力草稿可以与目标 KV 共享槽位�
 逐层压缩 KV 的目标模型使用有界的请求级环形缓存。`speculative_draft_window_size`
 可显式限制草稿上下文。滑动窗口检查点自身的窗口大小是上限。
 默认按检查点的块宽验证。设置 `speculative_confidence_scheduling=True` 后，调度器可根据草稿置信度缩短验证块。
+R-KV 默认在解码时淘汰 KV。使用投机验证时，请设置 `rkv_decode_eviction=False`，保留完整的解码历史。
+PyramidKV 和 SkipKV 启用依赖分数的驱逐时，最小逐层保留预算加驱逐间隔必须大于最大请求长度。
+SkipKV 还要求设置 `skipkv_enable_sentence_scoring=False` 和 `skipkv_enable_activation_steering=False`。
 
 目标 KV 支持稠密或 FP8 共享槽位，以及 SnapKV、StreamingLLM、PyramidKV、H2O、
 KVzip、R-KV 和 SkipKV 的逐层槽位表。所选注意力算子必须支持当前存储格式和分数

@@ -251,6 +251,12 @@ checkpoint's native sliding window remains its upper limit.
 Verification uses the checkpoint block width by default. Set
 `speculative_confidence_scheduling=True` to let the scheduler shorten blocks
 using draft confidence.
+R-KV uses decode-time eviction by default. Set `rkv_decode_eviction=False`
+to retain the full decode history for speculative verification. For PyramidKV
+and SkipKV, the smallest per-layer retention budget plus the decode eviction
+interval must exceed the maximum request length when score-based eviction is
+enabled. SkipKV also requires `skipkv_enable_sentence_scoring=False` and
+`skipkv_enable_activation_steering=False`.
 
 Supported target KV layouts are dense or FP8 shared slots and per-layer
 tables for SnapKV, StreamingLLM, PyramidKV, H2O, KVzip, R-KV and SkipKV.

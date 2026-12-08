@@ -339,6 +339,22 @@ def test_gpu_speculative_filters_match_reference_without_host_sync():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_speculative_filters_retain_exact_ranked_prefix_at_ties_and_equal_mass():
+    from sparseengine.engine.sequence import Sequence
+    from sparseengine.engine.speculative.gpu_rejection_sampling import SamplingFacts, _target_distributions
+    from sparseengine.sampling_params import SamplingParams
+
+    settings = [(1, 1., 1), (2, 1., 2), (2, .5, 2), (2, .01, 1), (0, .5, 3)]
+    seqs = [Sequence([0], SamplingParams(temperature=.7, top_k=k, top_p=p)) for k, p, _ in settings]
+    logits = torch.tensor([3e38] * 4 + [-3e38], device="cuda").expand(len(seqs), 2, 5)
+    actual = _target_distributions(seqs, logits, SamplingFacts.inspect(seqs, 5, None))
+    for row, (_, _, count) in zip(actual, settings, strict=True):
+        expected = torch.zeros_like(row)
+        expected[:, :count] = 1. / count
+        torch.testing.assert_close(row, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_gpu_verify_penalties_match_incremental_torch_with_eos_and_logprobs():
     from sparseengine.engine.sequence import Sequence
     from sparseengine.engine.speculative.gpu_rejection_sampling import _apply_penalties
@@ -413,6 +429,13 @@ def _check_vocab_parallel_heads(rank, rendezvous):
         ref_vals, ref_ids = logits.topk(7)
         torch.testing.assert_close(vals, ref_vals, rtol=0, atol=0)
         torch.testing.assert_close(ids, ref_ids)
+
+        # The last positions in K can tie across both vocabulary shards.
+        tied = torch.full_like(shard, -1.)
+        tied[..., ::128] = 1.
+        _, tied_ids = candidate_topk(tied, 23, start, group)
+        expected_ids = torch.arange(23, device=device).mul(128).expand_as(tied_ids)
+        torch.testing.assert_close(tied_ids, expected_ids)
 
         markov = VanillaMarkovHead(4096, 8).to(device)
         anchors = torch.tensor([9, 504, 3201], device=device)

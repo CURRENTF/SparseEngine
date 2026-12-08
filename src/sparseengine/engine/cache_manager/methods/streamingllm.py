@@ -44,7 +44,9 @@ class StreamingLLMCacheManager(SnapKVCacheManager):
             return True
         layer = self.kv_transformer_layer_indices()[0]
         lengths = self.decode_kv_lens_for_layer(layer, seqs)
-        return all(length + verify_width <= 2 * budget for length in lengths)
+        # Reserve the threshold token for ordinary decode. Its post-forward
+        # compaction must finish before a successor reads the slot table.
+        return all(length + verify_width < 2 * budget for length in lengths)
 
     def decode_window_costs(self, seq: Sequence, tokens: int) -> dict[str, int]:
         tokens = max(0, int(tokens))
@@ -88,5 +90,5 @@ class StreamingLLMCacheManager(SnapKVCacheManager):
             sink_keep_tokens=sink_keep_tokens,
             recent_keep_tokens=recent_keep_tokens,
         )
-        if layer_indices and len(layer_indices) == self.num_layers:
+        if layer_indices and set(layer_indices) == set(self.kv_transformer_layer_indices()):
             self._uniform_decode_metadata = True

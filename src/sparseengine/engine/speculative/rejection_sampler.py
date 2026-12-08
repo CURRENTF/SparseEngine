@@ -68,53 +68,20 @@ def target_probabilities_1d(
     top_k: int,
 ) -> torch.Tensor:
     """Compute the exact filtered target probability distribution for one step."""
-    scaled = logits.float() / float(temperature)
-    vocab_size = int(scaled.shape[-1])
-
-    if top_k > 0 and top_k < vocab_size:
-        top_vals, top_idx = torch.topk(scaled, k=int(top_k), dim=-1)
-        if top_p < 1.0:
-            sorted_vals, sorted_order = torch.sort(top_vals, descending=True)
-            sorted_probs = torch.softmax(sorted_vals, dim=-1)
-            cum_probs = torch.cumsum(sorted_probs, dim=-1)
-            remove = cum_probs > float(top_p)
-            remove[1:] = remove[:-1].clone()
-            remove[0] = False
-            sorted_probs = sorted_probs.masked_fill(remove, 0.0)
-            denom = sorted_probs.sum()
-            if denom > 0:
-                sorted_probs = sorted_probs / denom
-            else:
-                sorted_probs = torch.zeros_like(sorted_probs)
-                sorted_probs[0] = 1.0
-            probs = torch.zeros(vocab_size, dtype=torch.float32, device=logits.device)
-            kept_idx = top_idx.gather(0, sorted_order)
-            probs.scatter_(0, kept_idx, sorted_probs)
-            return probs
-        top_probs = torch.softmax(top_vals, dim=-1)
-        probs = torch.zeros(vocab_size, dtype=torch.float32, device=logits.device)
-        probs.scatter_(0, top_idx, top_probs)
-        return probs
-
+    values = logits.float()
+    scaled = (values - values.max()) / float(temperature)
+    vocab = scaled.numel()
+    if not 0 < top_k < vocab and top_p == 1.0:
+        return torch.softmax(scaled, dim=-1)
+    ranked, ids = torch.sort(scaled, descending=True, stable=True)
+    if 0 < top_k < vocab:
+        ranked, ids = ranked[:top_k], ids[:top_k]
+    weights = torch.softmax(ranked, dim=-1)
     if top_p < 1.0:
-        sorted_vals, sorted_idx = torch.sort(scaled, descending=True)
-        sorted_probs = torch.softmax(sorted_vals, dim=-1)
-        cum_probs = torch.cumsum(sorted_probs, dim=-1)
-        remove = cum_probs > float(top_p)
-        remove[1:] = remove[:-1].clone()
-        remove[0] = False
-        sorted_probs = sorted_probs.masked_fill(remove, 0.0)
-        denom = sorted_probs.sum()
-        if denom > 0:
-            sorted_probs = sorted_probs / denom
-        else:
-            sorted_probs = torch.zeros_like(sorted_probs)
-            sorted_probs[0] = 1.0
-        probs = torch.zeros(vocab_size, dtype=torch.float32, device=logits.device)
-        probs.scatter_(0, sorted_idx, sorted_probs)
-        return probs
-
-    return torch.softmax(scaled, dim=-1)
+        remove = weights.cumsum(0)[:-1] > top_p
+        weights[1:].masked_fill_(remove, 0.)
+        weights = weights / weights.sum()
+    return torch.zeros_like(scaled).scatter_(0, ids, weights)
 
 
 def _sample_from_probs(

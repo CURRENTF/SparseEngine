@@ -438,12 +438,21 @@ def h2o_uses_fused_prefill_score(config) -> bool:
     )
 
 
+def skipkv_can_reach_decode_eviction(config) -> bool:
+    """SkipKV needs per-token scores only when a request can reach compaction."""
+    budget = config.sink_keep_tokens + config.decode_keep_tokens + config.recent_keep_tokens
+    return budget > 0 and config.max_model_len >= budget + config.skipkv_compression_interval
+
+
 def sparse_decode_attention_requires_scores(
     method: str | None,
     *,
     h2o_decode_eviction: bool = False,
+    runtime_config=None,
 ) -> bool:
     """Return whether a prepared decode implementation must support scores."""
+    if normalize_sparse_method(method) == "skipkv" and runtime_config is not None:
+        return skipkv_can_reach_decode_eviction(runtime_config)
 
     return (
         sparse_decode_attention_score_kind(

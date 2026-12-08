@@ -40,7 +40,8 @@ def _causal_conv1d_varlen_fwd_kernel(
     stride_state_token,
     stride_output_dim,
     stride_output_token,
-    pad_slot_id,
+    pad_slot_id: tl.constexpr,
+    WRITE_STATE: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     HAS_CACHE_INDICES: tl.constexpr,
     HAS_INITIAL_STATE: tl.constexpr,
@@ -60,8 +61,9 @@ def _causal_conv1d_varlen_fwd_kernel(
         state_index = tl.load(cache_indices_ptr + sequence_id).to(tl.int64)
     else:
         state_index = sequence_id
-    if state_index == pad_slot_id:
-        return
+    if pad_slot_id is not None:
+        if state_index == pad_slot_id:
+            return
 
     use_initial_state = False
     if HAS_INITIAL_STATE:
@@ -197,6 +199,9 @@ def _causal_conv1d_varlen_fwd_kernel(
         )
         block_start += BLOCK_TOKENS
 
+    if not WRITE_STATE:
+        return
+
     final_slots = tl.arange(0, 4)
     final_offsets = sequence_length - STATE_LENGTH + final_slots
     final_from_x = tl.load(
@@ -236,7 +241,8 @@ def causal_conv1d_fn(
     has_initial_state: torch.Tensor | None = None,
     conv_states: torch.Tensor | None = None,
     activation: str | None = "silu",
-    pad_slot_id: int = -1,
+    pad_slot_id: int | None = -1,
+    write_state: bool = True,
 ) -> torch.Tensor:
     if not x.is_cuda:
         raise ValueError("Qwen causal Conv1D prefill requires CUDA tensors.")
@@ -320,7 +326,7 @@ def causal_conv1d_fn(
 
     # Padded sequences are intentionally skipped and retain their input values,
     # matching the SGLang kernel contract.
-    output = x.clone()
+    output = x.clone() if pad_slot_id is not None else torch.empty_like(x)
     placeholder = x
     grid = (batch_size, triton.cdiv(int(x.shape[0]), 128))
     _causal_conv1d_varlen_fwd_kernel[grid](
@@ -342,7 +348,8 @@ def causal_conv1d_fn(
         conv_states.stride(2),
         output.stride(0),
         output.stride(1),
-        int(pad_slot_id),
+        pad_slot_id,
+        WRITE_STATE=write_state,
         HAS_BIAS=bias is not None,
         HAS_CACHE_INDICES=cache_indices is not None,
         HAS_INITIAL_STATE=has_initial_state is not None,

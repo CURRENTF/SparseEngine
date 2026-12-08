@@ -99,7 +99,13 @@ def candidate_topk(logits, k, start, group):
         packed = torch.stack((values.float().view(torch.int32), ids.int()), dim=-1)
         gathered = gather_shards(packed, group).transpose(0, 1).reshape(flat.size(0), -1, 2)
         scores = gathered[..., 0].contiguous().view(torch.float32)
-        values, order = scores.topk(min(k, scores.size(1)), dim=-1)
-        ids = gathered[..., 1].gather(1, order).long()
+        # Rank-major gather and unstable topk can pick a different tied token
+        # when the same vocabulary is partitioned over a different TP count.
+        by_id = gathered[..., 1].argsort(dim=-1)
+        scores = scores.gather(1, by_id)
+        values, order = scores.sort(dim=-1, descending=True, stable=True)
+        count = min(k, scores.size(1))
+        values = values[:, :count]
+        ids = gathered[..., 1].gather(1, by_id.gather(1, order[:, :count])).long()
     shape = (*logits.shape[:-1], values.size(-1))
     return values.to(logits.dtype).reshape(shape), ids.reshape(shape)
