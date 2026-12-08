@@ -21,6 +21,7 @@ from sparseengine.engine.sequence import Sequence
 from sparseengine.engine.speculative.confidence_scheduler import ConfidenceScheduler
 from sparseengine.engine.speculative.protocol import (
     GpuSpeculativeProposal,
+    DraftDistribution,
     VerificationOutcome,
 )
 from sparseengine.operators.draft_attention import prepare_draft_attention
@@ -375,6 +376,7 @@ class CandidateSelector(nn.Module):
         return_confidences: bool = False,
         tp_group=None,
         vocab_start=0,
+        noise=None, temperatures=None, greedy_mask=None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Trace coherent greedy path across [B, K, V] logits conditioned on anchor_ids [B]."""
         k_top = min(self.top_k, int(logits.shape[-1]))
@@ -393,6 +395,12 @@ class CandidateSelector(nn.Module):
             pred = self.predecessor_codebook(previous_ids) * h_proj.unsqueeze(2)
             succ = self.successor_codebook(candidates)
             scores = torch.matmul(pred, succ.transpose(-1, -2)) + unary.unsqueeze(2)
+            if noise is not None:
+                tokens, confidence, q = selector_walk_triton(
+                    candidates, scores, return_confidences=return_confidences,
+                    uniforms=noise.uniforms(*candidates.shape[:2]), temperatures=temperatures, greedy_mask=greedy_mask,
+                )
+                return tokens, confidence, DraftDistribution(q, candidates)
             return selector_walk_triton(candidates, scores, return_confidences=return_confidences)
         predecessor = anchor_ids
         path_cols: list[torch.Tensor] = []
@@ -841,6 +849,7 @@ class DFlashProposer:
         lm_head: nn.Module,
         num_speculative_tokens: int,
         confidence_scheduler: ConfidenceScheduler | None = None,
+        seed: int = 0,
         device: torch.device,
     ) -> None:
         self.draft_model = draft_model
@@ -863,6 +872,8 @@ class DFlashProposer:
         )
         self.confidence_scheduler = confidence_scheduler
         self.store = store
+        from sparseengine.engine.speculative.rng import DraftNoise
+        self.noise = DraftNoise(seed, device)
         self.graph_runner = None
         self._block_offsets = torch.arange(
             self.block_size, dtype=torch.long, device=device
@@ -933,17 +944,27 @@ class DFlashProposer:
             anchors = torch.tensor([seq.decode_input_token for seq in batch], device=self.device)
             positions = torch.tensor([seq.decode_input_position for seq in batch], device=self.device)
             view = self.store.prepare_draft_attention_view(batch, self.block_size)
-            tokens, confidences = self.run_draft_block(anchors, positions, view, self.num_speculative_tokens)
+            temperatures = torch.tensor([s.temperature for s in batch], device=self.device, dtype=torch.float32)
+            tokens, confidences, distribution = self.sample_draft_block(
+                anchors, positions, view, self.num_speculative_tokens, temperatures, temperatures <= 1e-10,
+            )
         else:
             result = self.graph_runner.run(batch)
             tokens, anchors, positions = result.tokens, result.anchors, result.positions
             confidences = result.confidences
+            distribution = result.distribution
         counts = [0] * len(seqs)
         for row, _, count in eligible:
             counts[row] = count
         if len(eligible) != len(seqs):
             rows = torch.tensor([i for i, _, _ in eligible], dtype=torch.long, device=self.device)
             tokens = tokens.new_zeros((len(seqs), tokens.size(1))).index_copy_(0, rows, tokens)
+            if distribution is not None:
+                def expand(t):
+                    return t.new_zeros((len(seqs), *t.shape[1:])).index_copy_(0, rows, t)
+                distribution = DraftDistribution(
+                    expand(distribution.values), expand(distribution.ids) if distribution.ids is not None else None,
+                )
             if confidences is not None:
                 confidences = confidences.new_zeros((len(seqs), confidences.size(1))).index_copy_(0, rows, confidences)
             anchors = torch.tensor([seq.decode_input_token for seq in seqs], device=self.device)
@@ -956,10 +977,15 @@ class DFlashProposer:
             )
             if width == 0:
                 return None
-        return GpuSpeculativeProposal(tokens, counts_gpu, anchors, positions, width)
+        return GpuSpeculativeProposal(tokens, counts_gpu, anchors, positions, width, distribution)
 
     @torch.inference_mode()
     def run_draft_block(self, anchors, positions, view, count):
+        tokens, conf, _ = self.sample_draft_block(anchors, positions, view, count)
+        return tokens, conf
+
+    @torch.inference_mode()
+    def sample_draft_block(self, anchors, positions, view, count, temperatures=None, greedy_mask=None):
         size = anchors.numel()
         ids = torch.full((size, self.block_size), self.draft_model.mask_token_id, device=self.device)
         ids[:, 0] = anchors
@@ -972,24 +998,36 @@ class DFlashProposer:
         use_conf = self.confidence_scheduler is not None and self.confidence_scheduler.enabled
         model = self.draft_model
         if model.markov_head is not None:
-            tokens, predecessors = model.markov_head(logits, anchors)
+            distribution = None
+            if temperatures is None:
+                tokens, predecessors = model.markov_head(logits, anchors)
+            else:
+                steps = torch.where(greedy_mask, 0.0, temperatures)
+                tokens, predecessors, local_logits = model.markov_head(logits, anchors, steps, self.noise)
+                distribution = DraftDistribution(local_logits)
+                self.noise.offset.add_(1)
             confidence = (
                 model.confidence_head(draft_hidden, predecessors)
                 if use_conf and model.confidence_head is not None else None
             )
-            return tokens, confidence
+            return tokens, confidence, distribution
         if model.candidate_selector is not None:
-            return model.candidate_selector.select_greedy(
+            result = model.candidate_selector.select_greedy(
                 draft_hidden, logits, anchors, return_confidences=use_conf,
                 tp_group=model.tp_group, vocab_start=self.vocab_start,
+                noise=self.noise if temperatures is not None else None, temperatures=temperatures, greedy_mask=greedy_mask,
             )
+            if temperatures is not None:
+                self.noise.offset.add_(1)
+                return result
+            return *result, None
         if use_conf:
             if logits.is_cuda:
                 values, indices = candidate_topk(logits, 8, self.vocab_start, model.tp_group)
             else:
                 values, indices = logits.topk(min(8, logits.shape[-1]), dim=-1)
-            return indices[..., 0], values.float().softmax(-1)[..., 0]
-        return sharded_argmax(logits, self.vocab_start, model.tp_group), None
+            return indices[..., 0], values.float().softmax(-1)[..., 0], None
+        return sharded_argmax(logits, self.vocab_start, model.tp_group), None, None
 
     def on_verify_commit(
         self,

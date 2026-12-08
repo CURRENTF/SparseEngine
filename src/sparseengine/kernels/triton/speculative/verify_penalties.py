@@ -1,3 +1,4 @@
+# Adapted from SGLang (python/sglang/srt/sampling/penalties.py, Apache-2.0).
 # SPDX-License-Identifier: Apache-2.0
 
 import torch
@@ -5,11 +6,10 @@ import triton
 import triton.language as tl
 
 
-# Adapted from SGLang (python/sglang/srt/sampling/penalties.py, Apache-2.0).
-@triton.jit
+@triton.jit(do_not_specialize=["BATCH"])
 def _apply_verify_penalties(
     logits, drafts, seen, presence, repetition, output,
-    BATCH: tl.constexpr, WIDTH: tl.constexpr, VOCAB: tl.constexpr, SEEN_STRIDE: tl.constexpr,
+    BATCH, WIDTH: tl.constexpr, VOCAB: tl.constexpr, SEEN_STRIDE: tl.constexpr,
     STRIDE_ROW: tl.constexpr, STRIDE_POS: tl.constexpr, STRIDE_TOKEN: tl.constexpr,
     DRAFT_STRIDE: tl.constexpr, BLOCK: tl.constexpr,
 ):
@@ -46,3 +46,22 @@ def apply_verify_penalties(logits, drafts, seen, presence, repetition):
         *logits.stride(), drafts.stride(0), block, enable_fp_fusion=False,
     )
     return out
+
+
+@triton.jit(do_not_specialize=["batch"])
+def _populate_seen(metadata, seen, batch, vocab: tl.constexpr, tile: tl.constexpr):
+    row = tl.program_id(0)
+    kind = tl.program_id(1)
+    entry = (kind * batch + row) * 2
+    ptr = tl.load(metadata + entry).to(tl.pointer_type(tl.int64))
+    size = tl.load(metadata + entry + 1)
+    for offset in range(0, size, tile):
+        pos = offset + tl.arange(0, tile)
+        ids = tl.load(ptr + pos, mask=pos < size, other=vocab)
+        ids = tl.where((ids >= 0) & (ids < vocab), ids, vocab)
+        tl.store(seen + (kind * batch + row) * (vocab + 1) + ids, True, mask=pos < size)
+
+
+def populate_seen(metadata, seen):
+    _, batch, stride = seen.shape
+    _populate_seen[(batch, 2)](metadata, seen, batch, stride - 1, tile=256)

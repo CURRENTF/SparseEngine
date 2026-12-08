@@ -518,6 +518,8 @@ class ModelRunner:
         self.verify_width_buckets: tuple[int, ...] = ()
         spec_method = str(getattr(config, "resolved_speculative_method", "") or "")
         if spec_method:
+            from sparseengine.engine.speculative.tp_sync import SpeculativeTpSync
+            self.speculative_tp_sync = SpeculativeTpSync(self.parallel_context.attn_tp)
             from sparseengine.engine.speculative.confidence_scheduler import build_verify_width_buckets
 
             self.verify_width_buckets = build_verify_width_buckets(config.resolved_num_speculative_tokens)
@@ -553,9 +555,17 @@ class ModelRunner:
 
             self.draft_kv_store = create_draft_kv_store(config, self.dflash_draft_model.kv_spec())
             config.draft_kv_bytes_per_shared_slot = self.draft_kv_store.extra_bytes_per_target_slot()
+            from sparseengine.engine.speculative.gpu_rejection_sampling import VerifySamplingWorkspace
+
+            seed = getattr(config, "seed", 0)
+            self.verify_sampling_workspace = VerifySamplingWorkspace(
+                min(config.speculative_max_batch_size, config.max_decoding_seqs),
+                int(self.model.lm_head.num_embeddings), self.device, seed,
+            )
             self.dflash_proposer = DFlashProposer(
                 store=self.draft_kv_store,
                 draft_model=self.dflash_draft_model,
+                seed=seed,
                 embed_tokens=self.model.model.embed_tokens,
                 lm_head=self.model.lm_head,
                 num_speculative_tokens=max_k,
@@ -568,21 +578,20 @@ class ModelRunner:
             self.device,
         )
         self.profiling_kv_slots = profiling_kv_slots(config)
-        self.profiling_kv_budget_bytes = profiling_kv_budget_bytes(
-            config,
-            self.profiling_kv_slots,
-        )
         profiling_config = copy.copy(config)
         profiling_config.startup_cache_phase = "profiling"
         # Only DFlash-family CUDA Graph profiling needs a temporary draft store.
         if self.dflash_proposer is None or not config.decode_graph:
             profiling_config.draft_kv_bytes_per_shared_slot = 0
+        self.profiling_kv_budget_bytes = profiling_kv_budget_bytes(
+            profiling_config, self.profiling_kv_slots,
+        )
         if self.recurrent_state_manager is not None and config.resolved_prefix_cache_mode == "radix":
             profiling_config.prefix_cache_requested_max_blocks = 1
             self.profiling_kv_budget_bytes += self.recurrent_state_manager.bytes_per_row
             self.profiling_kv_budget_bytes = max(
                 self.profiling_kv_budget_bytes,
-                profiling_kv_budget_bytes(config, config.prefix_cache_block_size)
+                profiling_kv_budget_bytes(profiling_config, config.prefix_cache_block_size)
                 + self.recurrent_state_manager.bytes_per_row,
             )
         self._build_cache_runtime(
@@ -881,7 +890,6 @@ class ModelRunner:
         if not method:
             return
         from sparseengine.engine.speculative.controller import SpeculativeController
-        from sparseengine.engine.speculative.tp_sync import SpeculativeTpSync
 
         proposer = self.dflash_proposer
         if proposer is None:
@@ -892,7 +900,6 @@ class ModelRunner:
             runtime_state=self.runtime_state,
             available_widths=self.verify_width_buckets,
         )
-        self.speculative_tp_sync = SpeculativeTpSync(self.parallel_context.attn_tp)
         if self.parallel_context.attn_tp_rank == 0:
             logger.info(
                 "Speculative decoding enabled: method={} num_draft_tokens={} max_batch_size={} confidence_scheduling={}.",
@@ -2034,6 +2041,9 @@ class ModelRunner:
                     GpuSpeculativeProposal(scratch_drafts, scratch_counts, scratch_anchors, scratch_pos, width),
                     in_buf, pos_buf,
                 )
+        from sparseengine.engine.speculative.gpu_rejection_sampling import warm_verify_sampling
+        warm_verify_sampling(self.verify_sampling_workspace, self.dflash_draft_model,
+                             self.model.lm_head, self.speculative_tp_sync, sorted_widths)
         if self.parallel_context.attn_tp_size > 1:
             from sparseengine.engine.speculative.sharded_verify import sharded_argmax
 
@@ -2189,6 +2199,7 @@ class ModelRunner:
                     verify_logits,
                     proposal,
                     default_eos_token_ids=self.config.eos_token_ids,
+                    workspace=self.verify_sampling_workspace,
                     tp_sync=self.speculative_tp_sync if isinstance(proposal, GpuSpeculativeProposal) else None,
                 )
                 retained_counts = [int(o.retained_kv_slots) for o in outcomes]

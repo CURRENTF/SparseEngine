@@ -204,7 +204,8 @@ def profiling_kv_budget_bytes(config, num_slots: int) -> int:
         # Each profiling request owns a distinct rounded final page.
         pages = ceil(num_slots / g) + max(int(config.max_num_seqs_in_batch), int(config.max_decoding_seqs))
         return (quantized_kv_reserved_bytes(config, num_layers=layers, num_heads=h, head_dim=d)
-                + pages * (layers * storage.bytes_per_page_per_layer() + g * 4))
+                + pages * (layers * storage.bytes_per_page_per_layer()
+                           + g * (4 + getattr(config, "draft_kv_bytes_per_shared_slot", 0))))
     dtype_size = torch.empty((), dtype=config.hf_config.dtype).element_size()
     layout = config.runtime_layout
     tp_size = int(config.parallel_topology.attn_tp_size)
@@ -287,7 +288,7 @@ def profiling_kv_budget_bytes(config, num_slots: int) -> int:
                 * int32_bytes
             )
             return int(
-                num_slots * (bytes_per_slot + int32_bytes)
+                num_slots * (bytes_per_slot + int32_bytes + getattr(config, "draft_kv_bytes_per_shared_slot", 0))
                 + row_mapping_bytes
             )
         return int(num_slots * bytes_per_slot * 2)

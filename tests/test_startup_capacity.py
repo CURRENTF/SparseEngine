@@ -87,6 +87,17 @@ def test_explicit_profiling_budget_uses_tp_local_kv_shape():
     assert budget == 10 * (expected_bytes_per_slot + 4) + expected_row_mapping
 
 
+def test_profiled_shared_target_slots_include_local_draft_payload():
+    from sparseengine.engine.cache_manager.draft_kv import DraftKVSpec
+
+    config = _config()
+    slots = 13
+    target_only = profiling_kv_budget_bytes(config, slots)
+    shape = DraftKVSpec(num_layers=2, num_kv_heads=2, head_dim=32, dtype=torch.bfloat16)
+    config.draft_kv_bytes_per_shared_slot = shape.bytes_per_slot
+    assert profiling_kv_budget_bytes(config, slots) == target_only + slots * shape.bytes_per_slot
+
+
 def test_explicit_profiling_budget_uses_declared_head_dim_without_layout_shapes():
     config = _config()
     config.runtime_layout = RuntimeLayout.dense(4)

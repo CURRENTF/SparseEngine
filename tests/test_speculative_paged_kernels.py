@@ -447,3 +447,115 @@ def test_tp_vocab_heads_match_unsharded_logits_and_graph_replay(tmp_path):
     torch.multiprocessing.spawn(
         _check_vocab_parallel_heads, args=((tmp_path / "nccl").as_uri(),), nprocs=2,
     )
+
+
+def _check_sampled_chain_distribution(rank, world, rendezvous, result_file, bounded, draft_kind):
+    import json
+    from datetime import timedelta
+    from pathlib import Path
+    import torch.distributed as dist
+    from sparseengine.distributed.parallel_context import ParallelGroup
+    from sparseengine.engine.sequence import Sequence
+    from sparseengine.engine.speculative.gpu_rejection_sampling import VerifySamplingWorkspace, verify_gpu_batch
+    from sparseengine.engine.speculative.tp_sync import SpeculativeTpSync
+    from sparseengine.sampling_params import SamplingParams
+
+    trials, vocab = 5000, 128
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    group = ParallelGroup(None, tuple(range(world)), rank, world)
+    if world > 1:
+        dist.init_process_group("nccl", rank=rank, world_size=world, init_method=rendezvous,
+                                device_id=device, timeout=timedelta(seconds=90))
+    try:
+        raw = torch.linspace(-3., 3., vocab)
+        penalty, p = (0., 1.) if bounded else (.5, .9)
+        seq = Sequence([5], SamplingParams(temperature=.7, top_k=40, top_p=p, presence_penalty=penalty,
+                                           max_tokens=4, ignore_eos=True))
+        seq.append_token(125)
+        greedy = Sequence([5], SamplingParams(temperature=0, max_tokens=4, ignore_eos=True))
+        seqs = [seq] * trials + [greedy] * 9
+        batch = len(seqs)
+        shard = raw.chunk(world)[rank].to(device).expand(batch, 2, -1).contiguous()
+        work = VerifySamplingWorkspace(batch, vocab, device, seed=9151)
+        from sparseengine.engine.speculative.protocol import DraftDistribution
+        from sparseengine.engine.speculative.rng import DraftNoise
+
+        draft_ids = torch.full((batch, 1), 125, dtype=torch.long, device=device)
+        distribution = None
+        if draft_kind != "point_mass":
+            q_scores = (raw * .4 + (torch.arange(vocab) % 3 == 0)).float()
+            support = torch.arange(0, vocab, 3) if draft_kind == "selector" else torch.arange(vocab)
+            q = torch.softmax(q_scores[support] / .7, 0)
+            draws = torch.multinomial(q, trials, replacement=True, generator=torch.Generator().manual_seed(2026))
+            draft_ids[:trials, 0] = support[draws].to(device)
+            if draft_kind == "selector":
+                values = q.to(device).expand(batch, 1, -1).clone()
+                values[trials:] = 0
+                values[trials:, 0, -1] = 1
+                draft_ids[trials:] = support[-1]
+                distribution = DraftDistribution(values, support.to(device).expand_as(values))
+            else:
+                distribution = DraftDistribution(q_scores.chunk(world)[rank].to(device).expand(batch, 1, -1))
+        if world > 1:
+            draft_noise = DraftNoise(9151, device)
+            for noise in (draft_noise, work.noise):
+                draws = noise.uniforms(16, 19)
+                peer_draws = draws.clone()
+                dist.broadcast(peer_draws, src=0)
+                torch.testing.assert_close(draws, peer_draws, rtol=0, atol=0)
+        out = verify_gpu_batch(
+            seqs, shard, torch.full((batch,), 125, dtype=torch.long, device=device),
+            draft_ids, torch.ones(batch, dtype=torch.int32, device=device), distribution, default_eos_token_ids=(),
+            generator=None, tp_sync=SpeculativeTpSync(group), workspace=work,
+        )
+        observed = torch.tensor([o.emitted_tokens[0] for o in out])
+        assert (observed[trials:] == raw.argmax()).all()
+        if world > 1:
+            # Compare every emitted token and retained count on every rank.
+            payload = torch.tensor([[*o.emitted_tokens, *([-1] * (2-len(o.emitted_tokens))),
+                                     o.retained_kv_slots] for o in out], device=device)
+            peer = payload.clone()
+            dist.broadcast(peer, src=0)
+            torch.testing.assert_close(payload, peer)
+        scores = raw.double()
+        scores[125] -= penalty
+        ordered, ids = scores.topk(40)
+        mass = torch.softmax(ordered / .7, dim=0)
+        keep = (mass.cumsum(0) - mass) < p
+        target = torch.zeros_like(scores)
+        target[ids[keep]] = mass[keep] / mass[keep].sum()
+        counts = observed[:trials].bincount(minlength=vocab)
+        assert counts[target == 0].sum() == 0
+        tv = float(.5 * (counts / trials - target).abs().sum())
+        support = target > 0
+        expected = trials * target[support]
+        chi = ((counts[support] - expected).square() / expected).sum()
+        dof = support.sum().double() - 1
+        p_value = float(torch.special.gammaincc(dof / 2, chi / 2))
+        if rank == 0:
+            Path(result_file).write_text(json.dumps(dict(
+                trials=trials, world=world, draft_kind=draft_kind, temperature=.7, top_k=40, top_p=p, presence_penalty=penalty,
+                tv=tv, chi_square=float(chi), p_value=p_value,
+                counts=counts.tolist(), target=target.tolist(),
+            )))
+        assert tv < .05 and p_value > .001, (tv, chi)
+    finally:
+        if world > 1:
+            dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("draft_kind", ["point_mass", "selector", "markov"])
+@pytest.mark.parametrize("world,bounded", [(1, False), (2, False), (2, True)])
+def test_mixed_sampling_matches_exact_target_and_commits_identically(world, bounded, draft_kind, tmp_path, record_property):
+    import json
+
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"requires {world} CUDA devices")
+    result = tmp_path / "result.json"
+    args = (world, (tmp_path / "group").as_uri(), str(result), bounded, draft_kind)
+    if world == 1:
+        _check_sampled_chain_distribution(0, *args)
+    else:
+        torch.multiprocessing.spawn(_check_sampled_chain_distribution, args=args, nprocs=world)
+    record_property("distribution", json.dumps(json.loads(result.read_text())))

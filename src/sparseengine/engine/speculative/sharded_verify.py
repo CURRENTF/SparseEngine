@@ -1,4 +1,5 @@
 # Adapted from SGLang (python/sglang/srt/speculative/sharded_verify.py, Apache-2.0).
+# Adapted from SGLang (python/sglang/kernels/ops/speculative/dspark/markov_sample.py, Apache-2.0).
 """Vocabulary-parallel token selection for speculative decoding."""
 import torch
 import triton
@@ -18,7 +19,8 @@ def _shard_key_kernel(
     valid,
     vocab_size,
     span,
-    KEY_FLOOR: tl.constexpr,
+    temperatures, noise_offset, noise_key, step,
+    SAMPLE: tl.constexpr, KEY_FLOOR: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     # program (row, part): columns [part * span, (part + 1) * span) of the row's shard
@@ -35,6 +37,15 @@ def _shard_key_kernel(
             logits_ptr + row * stride_row + cols, mask=mask, other=float("-inf")
         )
         x = x.to(tl.float32)
+        if SAMPLE:
+            temperature = tl.load(temperatures + row)
+            if temperature > 0:
+                offset = tl.load(noise_offset)
+                word, _, _, _ = tl.philox(noise_key, gid.to(tl.uint32), row.to(tl.uint32),
+                                          tl.cast(step, tl.uint32), offset.to(tl.uint32), 10)
+                u = tl.minimum((word.to(tl.float32) + 0.5) * 2.3283064365386963e-10,
+                               0.9999999403953552)
+                x = x / temperature - tl.log(-tl.log(u))
         # NaN never wins, as after sanitize_nan_logits; -0.0 ties +0.0 as in torch.argmax
         x = tl.where(x == x, x, float("-inf")) + 0.0
         bits = x.to(tl.int32, bitcast=True)
@@ -46,13 +57,14 @@ def _shard_key_kernel(
     tl.store(keys_ptr + row * tl.num_programs(1) + part, tl.max(best, axis=0))
 
 
-def shard_keys(logits, start):
+def shard_keys(logits, start, temperatures=None, noise=None, step=0):
     rows, width = logits.shape
     parts = triton.cdiv(width, 2048)
     keys = torch.empty((rows, parts), device=logits.device, dtype=torch.int64)
     _shard_key_kernel[(rows, parts)](
         logits, logits.stride(0), keys, start, width, start + width, 2048,
-        KEY_FLOOR=_KEY_FLOOR, BLOCK=2048, num_warps=8,
+        temperatures, noise.offset if noise else None, noise.key if noise else 0, step,
+        SAMPLE=noise is not None, KEY_FLOOR=_KEY_FLOOR, BLOCK=2048, num_warps=8,
     )
     return keys.amax(dim=1)
 
@@ -67,11 +79,11 @@ def keys_to_tokens(gathered):
     return 0xFFFFFFFF - (gathered.amax(dim=0) & 0xFFFFFFFF)
 
 
-def sharded_argmax(logits, start, group):
-    if group.size == 1:
+def sharded_argmax(logits, start, group, temperatures=None, noise=None, step=0):
+    if group.size == 1 and noise is None:
         return logits.argmax(dim=-1)
     flat = logits.reshape(-1, logits.shape[-1])
-    keys = shard_keys(flat, start)
+    keys = shard_keys(flat, start, temperatures, noise, step)
     return keys_to_tokens(gather_shards(keys, group)).reshape(logits.shape[:-1])
 
 

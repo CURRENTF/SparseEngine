@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import torch
 
 import sparseengine.platforms as platforms
+from sparseengine.engine.speculative.protocol import DraftDistribution
 from sparseengine.utils.log import logger
 
 
@@ -14,6 +15,9 @@ class DraftGraphState:
     anchors: torch.Tensor
     positions: torch.Tensor
     metadata: torch.Tensor
+    greedy_mask: torch.Tensor
+    step_temperatures: torch.Tensor
+    host_temperatures: torch.Tensor
     host_anchors: torch.Tensor
     host_positions: torch.Tensor
     host_metadata: torch.Tensor
@@ -24,6 +28,7 @@ class DraftGraphState:
     tokens: torch.Tensor
     confidences: torch.Tensor | None
     graph: torch.cuda.CUDAGraph
+    distribution: DraftDistribution | None = None
 
 
 @dataclass(frozen=True)
@@ -32,6 +37,7 @@ class DraftGraphOutput:
     positions: torch.Tensor
     tokens: torch.Tensor
     confidences: torch.Tensor | None
+    distribution: DraftDistribution | None
 
 
 class DraftCudaGraphRunner:
@@ -48,13 +54,18 @@ class DraftCudaGraphRunner:
         real = len(seqs)
         anchors_np = state.host_anchors.numpy()
         positions_np = state.host_positions.numpy()
+        temperatures = state.host_temperatures.numpy()
+        temperatures.fill(0)
         for row, seq in enumerate(seqs):
+            temperatures[row] = getattr(seq, "temperature", 0.0)
             anchors_np[row] = seq.decode_input_token
             positions_np[row] = seq.decode_input_position
         if real < anchors_np.shape[0]:
             anchors_np[real:] = 0
             positions_np[real:] = 0
         non_blocking = state.host_anchors.is_pinned()
+        state.step_temperatures.copy_(state.host_temperatures, non_blocking=non_blocking)
+        torch.le(state.step_temperatures, 1e-10, out=state.greedy_mask)
         state.anchors.copy_(state.host_anchors, non_blocking=non_blocking)
         state.positions.copy_(state.host_positions, non_blocking=non_blocking)
         return self.store.prepare_draft_attention_view_into(
@@ -84,6 +95,9 @@ class DraftCudaGraphRunner:
             anchors=torch.empty(batch, dtype=torch.long, device=device),
             positions=torch.empty(batch, dtype=torch.long, device=device),
             metadata=torch.empty((batch, 3), dtype=torch.int32, device=device),
+            greedy_mask=torch.empty(batch, dtype=torch.bool, device=device),
+            step_temperatures=torch.empty(batch, dtype=torch.float32, device=device),
+            host_temperatures=torch.empty(batch, dtype=torch.float32, device="cpu", pin_memory=pin_memory),
             host_anchors=torch.empty(batch, dtype=torch.long, device="cpu", pin_memory=pin_memory),
             host_positions=torch.empty(batch, dtype=torch.long, device="cpu", pin_memory=pin_memory),
             host_metadata=torch.empty((batch, 3), dtype=torch.int32, device="cpu", pin_memory=pin_memory),
@@ -100,9 +114,19 @@ class DraftCudaGraphRunner:
         current = torch.cuda.current_stream(device)
         self.capture_stream.wait_stream(current)
         with torch.cuda.stream(self.capture_stream):
-            proposer.run_draft_block(state.anchors, state.positions, view, count)
+            args = (state.anchors, state.positions, view, count, state.step_temperatures, state.greedy_mask)
+            _, _, warm = proposer.sample_draft_block(*args)
+            if warm is not None:
+                state.distribution = DraftDistribution(
+                    torch.empty_like(warm.values), None if warm.ids is None else torch.empty_like(warm.ids),
+                )
+            del warm
             with torch.cuda.graph(state.graph, pool=self.graph_pool, stream=self.capture_stream):
-                tokens, confidence = proposer.run_draft_block(state.anchors, state.positions, view, count)
+                tokens, confidence, distribution = proposer.sample_draft_block(*args)
+                if distribution is not None:
+                    state.distribution.values.copy_(distribution.values)
+                    if distribution.ids is not None:
+                        state.distribution.ids.copy_(distribution.ids)
                 state.tokens.copy_(tokens)
                 if state.confidences is not None:
                     state.confidences.copy_(confidence)
@@ -123,6 +147,9 @@ class DraftCudaGraphRunner:
         return DraftGraphOutput(
             state.anchors[:real], state.positions[:real], state.tokens[:real],
             None if state.confidences is None else state.confidences[:real],
+            None if state.distribution is None else DraftDistribution(
+                state.distribution.values[:real], None if state.distribution.ids is None else state.distribution.ids[:real],
+            ),
         )
 
     def clear(self):

@@ -36,6 +36,20 @@ class SpeculativeProposal:
 
 
 @dataclass(slots=True)
+class DraftDistribution:
+    """Selector support probabilities, or DSpark temperature-unscaled local logits."""
+
+    values: torch.Tensor
+    ids: torch.Tensor | None = None
+
+    def select_rows(self, rows):
+        return DraftDistribution(
+            self.values.index_select(0, rows),
+            None if self.ids is None else self.ids.index_select(0, rows),
+        )
+
+
+@dataclass(slots=True)
 class GpuSpeculativeProposal:
     """A verified-width proposal with GPU-resident inputs and per-request lengths."""
 
@@ -44,6 +58,7 @@ class GpuSpeculativeProposal:
     anchors_gpu: torch.Tensor
     positions_gpu: torch.Tensor
     verify_width: int
+    distribution: DraftDistribution | None = None
 
     def __post_init__(self):
         tokens = self.draft_tokens_gpu
