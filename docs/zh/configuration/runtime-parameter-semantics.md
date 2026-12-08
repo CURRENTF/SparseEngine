@@ -22,7 +22,7 @@ Prefill 保持串行；已有的 shared expert 融合路径继续使用融合。
 该优化自动启用，独立于 `async_scheduling`。支持的 decode CUDA Graph 会捕获分支依赖，
 不改变请求调度，以及各模型的门控、归一化和规约顺序。
 
-聊天补全接口从模型的 `generation_config.json` 读取请求中省略的 `temperature`、`top_p`、`top_k` 和 `repetition_penalty`。请求显式传入的值优先，包括用于贪心解码的 `temperature=0` 和关闭 top-k 截断的 `top_k=0`。模型文件未声明的字段使用接口默认值。
+聊天补全和 Responses 接口从模型的 `generation_config.json` 读取请求中省略的 `temperature`、`top_p`、`top_k` 和 `repetition_penalty`。请求显式传入的值优先，包括用于贪心解码的 `temperature=0` 和关闭 top-k 截断的 `top_k=0`。模型文件未声明的字段使用接口默认值。
 
 ## 调度与 Token 预算
 

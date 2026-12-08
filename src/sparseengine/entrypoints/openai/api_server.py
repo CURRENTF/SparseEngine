@@ -15,7 +15,7 @@ from sparseengine.entrypoints.openai.routes.models import router as models_route
 from sparseengine.entrypoints.openai.routes.prefix_cache import router as prefix_cache_router
 from sparseengine.entrypoints.openai.routes.responses import router as responses_router
 from sparseengine.entrypoints.openai.routes.worker import router as worker_router
-from sparseengine.entrypoints.openai.sampling import _coerce_cli_value, load_chat_sampling_defaults
+from sparseengine.entrypoints.openai.sampling import _coerce_cli_value, load_model_sampling_defaults
 from sparseengine.entrypoints.openai.serving.response_parsing import TransformersResponseParser
 from sparseengine.llm import LLM
 from sparseengine.method_registry import normalize_sparse_method
@@ -51,7 +51,8 @@ def create_app(
     _validate_serving_method(engine_kwargs, engine)
     if response_parser not in (None, *SUPPORTED_RESPONSE_PARSERS):
         raise ValueError(f"Unsupported response parser {response_parser!r}.")
-    chat_sampling_defaults = load_chat_sampling_defaults(model)
+    model_path = getattr(getattr(engine, "config", None), "model", None) or model
+    model_sampling_defaults = load_model_sampling_defaults(model_path)
     engine = engine or LLM(model, **engine_kwargs)
     dispatcher = AsyncEngineDispatcher(engine)
     response_parser_impl = TransformersResponseParser.from_tokenizer(
@@ -76,7 +77,7 @@ def create_app(
     app.state.dispatcher = dispatcher
     app.state.served_model_name = served_model_name
     app.state.request_log_dir = request_log_path
-    app.state.chat_sampling_defaults = chat_sampling_defaults
+    app.state.model_sampling_defaults = model_sampling_defaults
     app.state.response_parser_name = response_parser
     app.state.response_parser = response_parser_impl
     app.state.reasoning_capabilities = reasoning_capabilities

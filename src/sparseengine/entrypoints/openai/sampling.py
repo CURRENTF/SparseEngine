@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from fastapi import HTTPException
 from pydantic import BaseModel
@@ -15,7 +15,7 @@ def _field_was_set(request: BaseModel, name: str) -> bool:
     return name in request.model_fields_set
 
 
-def load_chat_sampling_defaults(model: str) -> dict[str, float | int]:
+def load_model_sampling_defaults(model: str) -> dict[str, float | int]:
     path = Path(model) / "generation_config.json"
     if not path.is_file():
         return {}
@@ -30,18 +30,18 @@ def load_chat_sampling_defaults(model: str) -> dict[str, float | int]:
     return defaults
 
 
-def _sampling_params_from_request(
-    request: CompletionRequest | ChatCompletionRequest,
-    *,
-    chat_defaults: dict[str, float | int] | None = None,
-) -> SamplingParams:
+_ChatRequest = TypeVar("_ChatRequest", ChatCompletionRequest, ResponseRequest)
+
+
+def apply_model_sampling_defaults(request: _ChatRequest, defaults: dict[str, float | int]) -> _ChatRequest:
+    updates = {key: value for key, value in defaults.items() if key not in request.model_fields_set}
+    return request.model_copy(update=updates) if updates else request
+
+
+def _sampling_params_from_request(request: CompletionRequest | ChatCompletionRequest) -> SamplingParams:
     logprobs = request.logprobs
     max_tokens = request.max_tokens
     if isinstance(request, ChatCompletionRequest):
-        if chat_defaults:
-            request = request.model_copy(update={
-                key: value for key, value in chat_defaults.items() if key not in request.model_fields_set
-            })
         logprobs = (
             request.top_logprobs
             if request.top_logprobs is not None
