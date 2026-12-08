@@ -233,6 +233,31 @@ class OpenAIAPIServerTest(unittest.IsolatedAsyncioTestCase):
             params = apply_model_sampling_defaults(explicit, defaults)
             self.assertEqual((params.temperature, params.top_p, params.top_k), (0, 1, 0))
 
+    def test_greedy_sampling_defaults_use_the_resolved_engine_model(self):
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+
+        from sparseengine.entrypoints.openai import api_server
+        from sparseengine.entrypoints.openai.protocol.chat import ChatCompletionRequest
+        from sparseengine.entrypoints.openai.sampling import apply_model_sampling_defaults
+
+        with TemporaryDirectory() as directory:
+            (Path(directory) / "generation_config.json").write_text(json.dumps({
+                "do_sample": False, "temperature": 0.7, "top_p": 0.8, "top_k": 20,
+            }))
+            engine = SimpleNamespace(config=SimpleNamespace(model=directory))
+            with patch.object(api_server, "LLM", return_value=engine) as constructor, \
+                    patch.object(api_server, "AsyncEngineDispatcher"):
+                app = api_server.create_app("organization/model")
+            constructor.assert_called_once()
+        defaults = app.state.model_sampling_defaults
+        self.assertEqual(defaults, {"temperature": 0.0})
+        fields = {"model": "model", "messages": [{"role": "user", "content": "hello"}]}
+        greedy = apply_model_sampling_defaults(ChatCompletionRequest(**fields), defaults)
+        sampled = apply_model_sampling_defaults(ChatCompletionRequest(**fields, temperature=0.6), defaults)
+        self.assertEqual(greedy.temperature, 0.0)
+        self.assertEqual(sampled.temperature, 0.6)
+
     def test_response_parser_cli_replaces_reasoning_parser(self):
         from sparseengine.entrypoints.openai import api_server
 

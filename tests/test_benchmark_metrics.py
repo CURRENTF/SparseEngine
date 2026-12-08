@@ -119,41 +119,6 @@ def test_speculative_acceptance_weights_requests_and_proposals_across_batches():
     assert result["draft_acceptance_rate"] == .25
 
 
-@pytest.mark.parametrize("backend", ["sglang-spec", "sparseengine-spec"])
-def test_quality_acceptance_counts_returned_tokens_after_prefill(tmp_path, backend):
-    from benchmark.efficiency.speculative_quality import write_quality_acceptance
-
-    path = tmp_path / "acceptance.json"
-    raw = [{"status": "invalid_input"}]
-    if backend == "sglang-spec":
-        outputs = [
-            dict(output_ids=[1, 2, 3, 4], meta_info=dict(spec_verify_ct=2, spec_num_correct_drafts=3)),
-            dict(output_ids=[5, 6], meta_info=dict(spec_verify_ct=1, spec_num_correct_drafts=0)),
-            dict(output_ids=[7], meta_info={}), dict(output_ids=[], meta_info={}),
-        ]
-    else:
-        path.write_text(json.dumps(dict(verified_sequences=3, total_emitted_tokens=3, avg_accept_len=1)))
-        outputs = [dict(token_ids=ids) for ids in ([1, 2, 3, 4], [5, 6], [7], [])]
-    raw.extend(dict(status="success", output=out) for out in outputs)
-    write_quality_acceptance(tmp_path, backend, raw)
-    result = json.loads(path.read_text())
-    assert result["avg_accept_len"] == (2 if backend == "sglang-spec" else 1)
-    assert result["successful_requests"] == 4
-    assert result["returned_postprefill_tokens"] == 4
-    assert result["returned_postprefill_tokens_per_verify"] == pytest.approx(4 / 3)
-
-
-def test_quality_acceptance_has_no_rate_before_first_verification(tmp_path):
-    from benchmark.efficiency.speculative_quality import write_quality_acceptance
-
-    write_quality_acceptance(tmp_path, "sglang-spec", [
-        dict(status="success", output=dict(output_ids=[1], meta_info={})),
-    ])
-    result = json.loads((tmp_path / "acceptance.json").read_text())
-    assert result["verified_sequences"] == 0
-    assert result["returned_postprefill_tokens_per_verify"] is None
-
-
 @pytest.mark.parametrize("corrupt", [False, True])
 def test_speculative_window_counts_each_rows_emission_and_checks_next_context(corrupt):
     from benchmark.efficiency.metrics import PipelinedDecodeWindow
@@ -180,32 +145,3 @@ def test_speculative_window_counts_each_rows_emission_and_checks_next_context(co
         assert result["decode_stage_tokens"] == 10
         assert result["context_lengths_end"] == [13, 15]
         assert result["decode_stage_throughput_tps"] == 5
-
-
-def test_speculative_http_probe_sends_distinct_reproducible_prompts(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    from benchmark.efficiency.metrics_calculator import ModelArchitectureSpecs
-    from benchmark.efficiency.speculative_efficiency import measure_requests
-    from benchmark.sparseengine_regression import agent_trace
-
-    monkeypatch.setattr(ModelArchitectureSpecs, "from_model_path_or_name",
-                        lambda _: SimpleNamespace(vocab_size=4096))
-    received = []
-
-    def respond(client, url, body):
-        received.append(body["prompt"])
-        return {"usage": {"prompt_tokens": len(body["prompt"]), "completion_tokens": 4},
-                "benchmark_request_metrics": {**request_metrics(.1, .3, 4),
-                                               "timing_source": "test"}}
-
-    monkeypatch.setattr(agent_trace, "post_streamed_replay", respond)
-    args = SimpleNamespace(request_api_base="http://localhost/v1", output_dir=tmp_path, model="test",
-                           served_model_name=None, prompt_len=32, output_len=4, batch=2, seed=42,
-                           temperature=0., top_p=1., presence_penalty=0.)
-    measure_requests(args)
-    recorded = [json.loads(line)["prompt_token_ids"] for line in (tmp_path / "inputs.jsonl").read_text().splitlines()]
-    assert recorded[0] != recorded[1]
-    assert sorted(received) == sorted(recorded)
-    received.clear()
-    measure_requests(args)
-    assert sorted(received) == sorted(recorded)

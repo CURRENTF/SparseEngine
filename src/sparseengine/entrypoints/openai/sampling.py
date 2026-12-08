@@ -20,6 +20,8 @@ def load_model_sampling_defaults(model: str) -> dict[str, float | int]:
     if not path.is_file():
         return {}
     generation = json.loads(path.read_text(encoding="utf-8"))
+    if generation.get("do_sample") is False:
+        return {"temperature": 0.0}
     defaults = {
         name: generation[name]
         for name in ("temperature", "top_p", "top_k", "repetition_penalty")

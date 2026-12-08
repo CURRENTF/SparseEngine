@@ -51,9 +51,9 @@ def create_app(
     _validate_serving_method(engine_kwargs, engine)
     if response_parser not in (None, *SUPPORTED_RESPONSE_PARSERS):
         raise ValueError(f"Unsupported response parser {response_parser!r}.")
+    engine = engine or LLM(model, **engine_kwargs)
     model_path = getattr(getattr(engine, "config", None), "model", None) or model
     model_sampling_defaults = load_model_sampling_defaults(model_path)
-    engine = engine or LLM(model, **engine_kwargs)
     dispatcher = AsyncEngineDispatcher(engine)
     response_parser_impl = TransformersResponseParser.from_tokenizer(
         getattr(engine, "tokenizer", None)
