@@ -207,6 +207,26 @@ def _response_sse_events(chunks):
     "OpenAI API server dependencies are not installed",
 )
 class OpenAIAPIServerTest(unittest.IsolatedAsyncioTestCase):
+    def test_chat_sampling_uses_only_declared_model_defaults_for_omitted_fields(self):
+        from tempfile import TemporaryDirectory
+
+        from sparseengine.entrypoints.openai.protocol.chat import ChatCompletionRequest
+        from sparseengine.entrypoints.openai.sampling import _sampling_params_from_request, load_chat_sampling_defaults
+
+        with TemporaryDirectory() as directory:
+            self.assertEqual(load_chat_sampling_defaults(directory), {})
+            (Path(directory) / "generation_config.json").write_text(json.dumps({
+                "temperature": 0.6, "top_p": 0.95, "top_k": 20, "repetition_penalty": None,
+                "eos_token_id": 42, "max_length": 100,
+            }))
+            defaults = load_chat_sampling_defaults(directory)
+        body = {"model": "model", "messages": [{"role": "user", "content": "hello"}]}
+        params = _sampling_params_from_request(ChatCompletionRequest(**body), chat_defaults=defaults)
+        self.assertEqual((params.temperature, params.top_p, params.top_k, params.repetition_penalty), (0.6, 0.95, 20, 1.0))
+        request = ChatCompletionRequest(**body, temperature=0, top_p=1, top_k=0)
+        params = _sampling_params_from_request(request, chat_defaults=defaults)
+        self.assertEqual((params.temperature, params.top_p, params.top_k), (0, 1, 0))
+
     def test_response_parser_cli_replaces_reasoning_parser(self):
         from sparseengine.entrypoints.openai import api_server
 

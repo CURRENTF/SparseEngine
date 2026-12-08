@@ -24,6 +24,8 @@ This optimization is automatic and independent of `async_scheduling`. Supported
 decode CUDA Graphs capture the branch dependencies. Request scheduling and each
 model's gating, normalization, and reduction order are preserved.
 
+The chat completions API resolves omitted `temperature`, `top_p`, `top_k`, and `repetition_penalty` from the model’s `generation_config.json`. Explicit request values take precedence, including `temperature=0` for greedy decoding and `top_k=0` for unrestricted sampling. Fields absent from the checkpoint use the API defaults.
+
 ## Scheduling and Token Budgets
 
 | Parameter | Type | Default | Description |

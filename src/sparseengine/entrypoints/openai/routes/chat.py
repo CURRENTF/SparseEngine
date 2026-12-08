@@ -19,5 +19,6 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
         request.app.state.response_parser_name,
         request.app.state.response_parser,
         request.app.state.reasoning_capabilities,
+        chat_sampling_defaults=request.app.state.chat_sampling_defaults,
         is_disconnected=request.is_disconnected,
     )

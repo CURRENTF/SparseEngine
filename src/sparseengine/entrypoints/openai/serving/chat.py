@@ -53,6 +53,7 @@ async def serve_chat_completion(
     response_parser: TransformersResponseParser | None = None,
     reasoning_capabilities: ReasoningCapabilities | None = None,
     *,
+    chat_sampling_defaults: dict[str, float | int] | None = None,
     is_disconnected: DisconnectChecker | None = None,
 ):
     _validate_chat_request(
@@ -68,7 +69,7 @@ async def serve_chat_completion(
     started = time.perf_counter()
     endpoint = "/v1/chat/completions"
     try:
-        sampling_params = _sampling_params_from_request(request)
+        sampling_params = _sampling_params_from_request(request, chat_defaults=chat_sampling_defaults)
         if sampling_params.benchmark_forced_token_ids is not None:
             sampling_params.validate_for_vocab(
                 int(dispatcher.engine.config.hf_config.vocab_size)
@@ -82,9 +83,9 @@ async def serve_chat_completion(
         request.stream,
         len(request.messages),
         sampling_params.max_tokens,
-        request.temperature,
-        request.top_p,
-        request.top_k,
+        sampling_params.temperature,
+        sampling_params.top_p,
+        sampling_params.top_k,
     )
     stop = _normalize_stop(request.stop)
     try:

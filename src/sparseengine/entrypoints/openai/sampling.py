@@ -1,3 +1,5 @@
+import json
+from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException
@@ -13,10 +15,33 @@ def _field_was_set(request: BaseModel, name: str) -> bool:
     return name in request.model_fields_set
 
 
-def _sampling_params_from_request(request: CompletionRequest | ChatCompletionRequest) -> SamplingParams:
+def load_chat_sampling_defaults(model: str) -> dict[str, float | int]:
+    path = Path(model) / "generation_config.json"
+    if not path.is_file():
+        return {}
+    generation = json.loads(path.read_text(encoding="utf-8"))
+    defaults = {
+        name: generation[name]
+        for name in ("temperature", "top_p", "top_k", "repetition_penalty")
+        if generation.get(name) is not None
+    }
+    if defaults.get("top_k") == -1:
+        defaults["top_k"] = 0
+    return defaults
+
+
+def _sampling_params_from_request(
+    request: CompletionRequest | ChatCompletionRequest,
+    *,
+    chat_defaults: dict[str, float | int] | None = None,
+) -> SamplingParams:
     logprobs = request.logprobs
     max_tokens = request.max_tokens
     if isinstance(request, ChatCompletionRequest):
+        if chat_defaults:
+            request = request.model_copy(update={
+                key: value for key, value in chat_defaults.items() if key not in request.model_fields_set
+            })
         logprobs = (
             request.top_logprobs
             if request.top_logprobs is not None
