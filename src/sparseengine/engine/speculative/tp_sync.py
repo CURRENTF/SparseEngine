@@ -10,7 +10,7 @@ class SpeculativeTpSync:
             self.group.broadcast(draft_tokens_gpu)
             self.group.broadcast(draft_counts_gpu)
 
-    def broadcast_accept(self, emitted_tokens_gpu, retained_counts_gpu):
+    def broadcast_accept(self, packed_decisions):
+        """Publish counts and token IDs using the same buffer copied to the host."""
         if self.group.size > 1:
-            self.group.broadcast(emitted_tokens_gpu)
-            self.group.broadcast(retained_counts_gpu)
+            self.group.broadcast(packed_decisions)

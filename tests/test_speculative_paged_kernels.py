@@ -541,6 +541,34 @@ def _check_sampled_chain_distribution(rank, world, rendezvous, result_file, boun
             peer = payload.clone()
             dist.broadcast(peer, src=0)
             torch.testing.assert_close(payload, peer)
+        if world == 2 and not bounded and draft_kind == "point_mass":
+            # A winning token on the remote vocabulary shard ends row 0.
+            # Row 1 is forced after verification. Both ranks commit the same
+            # clipped counts, and only rank zero owns the requested logprobs.
+            eos = Sequence([5], SamplingParams(temperature=0, max_tokens=3, eos_token_ids=[100], logprobs=2))
+            forced = Sequence([5], SamplingParams(temperature=0, max_tokens=3, ignore_eos=True,
+                                                  benchmark_forced_token_ids=(7, 8, 9)))
+            logits = torch.zeros((2, 3, vocab), device=device)
+            for pos in range(3):
+                logits[:, pos, 100 + pos] = 10
+            def publish(packed, kept, tokens):
+                assert kept.dtype == torch.int32 and kept.is_contiguous()
+                assert tokens.tolist()[0][0] == 100
+                assert tokens.tolist()[1][0] == 7
+                event = torch.cuda.Event()
+                host = packed.cpu()
+                event.record()
+                return host, event
+            clipped = verify_gpu_batch(
+                [eos, forced], logits.chunk(world, dim=-1)[rank].contiguous(),
+                torch.tensor([5, 5], device=device), torch.tensor([[100, 101], [100, 101]], device=device),
+                torch.full((2,), 2, dtype=torch.int32, device=device), None,
+                default_eos_token_ids=(), generator=None, tp_sync=SpeculativeTpSync(group),
+                workspace=work, on_publish=publish,
+            ).outcomes()
+            assert [row.emitted_tokens for row in clipped] == [[100], [7]]
+            assert [row.retained_kv_slots for row in clipped] == [1, 1]
+            assert bool(clipped[0].token_logprobs) == (rank == 0)
         scores = raw.double()
         scores[125] -= penalty
         ordered, ids = scores.topk(40)

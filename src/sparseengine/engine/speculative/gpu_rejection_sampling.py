@@ -215,20 +215,30 @@ def _clip_eos(seqs, tokens, lengths, default_eos_token_ids):
     return torch.minimum(lengths, end)
 
 
-def _publish_outcomes(seqs, logits, tokens, kept, accepted, proposed, facts, on_publish=None):
+def _publish_outcomes(seqs, logits, tokens, kept, accepted, proposed, facts, on_publish=None, tp_sync=None):
     batch, width, vocab = logits.shape
-    payload = [torch.stack((kept, accepted, proposed), dim=1).long(), tokens.long()]
+    if tokens is None:
+        packed = torch.empty((batch, 3 + width), device=logits.device, dtype=torch.long)
+    else:
+        counts = torch.stack((kept, accepted, proposed), dim=1).long()
+        packed = torch.cat((counts, tokens.long()), dim=1)
+    if tp_sync is not None:
+        tp_sync.broadcast_accept(packed)
+        if tokens is None:
+            # The recurrent commit requires contiguous int32 counts on each rank.
+            kept = packed[:, 0].to(torch.int32)
+            tokens = packed[:, 3:].contiguous()
     max_logprobs = 0
     if facts.any_logprobs:
         max_logprobs = min(max(int(seq.logprobs or 0) for seq in seqs), vocab)
         logp = torch.log_softmax(logits.float(), dim=-1)
         emitted_logp = logp.gather(-1, tokens.long().clamp(min=0, max=vocab - 1).unsqueeze(-1)).squeeze(-1)
-        payload.append(emitted_logp.contiguous().view(torch.int32).long())
+        payload = [packed, emitted_logp.contiguous().view(torch.int32).long()]
         if max_logprobs:
             values, ids = torch.topk(logp, max_logprobs, dim=-1)
             payload.append(ids.flatten(1))
             payload.append(values.flatten(1).view(torch.int32).long())
-    packed = torch.cat(payload, dim=1)
+        packed = torch.cat(payload, dim=1)
     if on_publish is not None:
         host, copied = on_publish(packed, kept, tokens)
         return PendingVerification(seqs, host, copied, width, max_logprobs, facts.any_logprobs, kept, tokens)
@@ -361,8 +371,7 @@ def verify_gpu_batch(
             if group.rank == 0:
                 draft_probs = DraftDistribution(torch.cat(shards, dim=-1))
     if gathered and group.rank != 0:
-        tokens = drafts.new_empty((len(seqs), width))
-        accepted = lengths.new_empty(lengths.shape)
+        tokens = accepted = None
     elif sparse_topk:
         tokens, accepted = _sample_shard_topk(
             seqs, logits, anchors, drafts, lengths, facts, group, vocab, draft_probs, params, workspace.noise,
@@ -399,9 +408,13 @@ def verify_gpu_batch(
             else:
                 tokens, accepted = _sample_point_mass(target, anchors, safe_drafts, lengths, generator, noise)
     workspace.noise.counter.add_(1)
-    if gathered:
-        tokens = tokens.long()
-        group.broadcast(accepted)
+    if parallel and group.rank != 0:
+        # Rank zero owns EOS clipping and optional logprobs. Other ranks consume
+        # its complete decision before publishing or modifying recurrent state.
+        return _publish_outcomes(
+            seqs, logits, None, None, None, proposed, replace(facts, any_logprobs=False),
+            on_publish, tp_sync,
+        )
     forced = [(row, resolve_forced_completion_token(seq, vocab)) for row, seq in enumerate(seqs)
               if getattr(seq, "benchmark_forced_token_ids", None) is not None]
     if forced:
@@ -409,13 +422,11 @@ def verify_gpu_batch(
         tokens[rows, 0] = values.to(tokens.dtype)
         accepted[rows] = 0
     kept = _clip_eos(seqs, tokens, accepted + 1, default_eos_token_ids)
-    if parallel:
-        tokens = tokens.long()
-        tp_sync.broadcast_accept(tokens, kept)
     accepted = torch.minimum(accepted, kept)
-    if gathered and group.rank != 0 and facts.any_logprobs:
-        facts = replace(facts, any_logprobs=False)
-    return _publish_outcomes(seqs, logits, tokens, kept, accepted, proposed, facts, on_publish)
+    return _publish_outcomes(
+        seqs, logits, tokens.long(), kept, accepted, proposed, facts, on_publish,
+        tp_sync if parallel else None,
+    )
 
 
 def warm_verify_sampling(workspace, model, lm_head, tp_sync, widths):
