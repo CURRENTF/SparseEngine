@@ -82,17 +82,31 @@ def worker(args):
 def measure_requests(args):
     import httpx
     from benchmark.efficiency.metrics import request_summary
+    from benchmark.efficiency.metrics_calculator import ModelArchitectureSpecs
+    from benchmark.efficiency.workload import build_request_trace, derive_trace_seed
     from benchmark.sparseengine_regression.agent_trace import post_streamed_replay
 
     base = args.request_api_base.rstrip("/")
-    body = dict(model=args.served_model_name or args.model, prompt=[100] * args.prompt_len,
+    seed = derive_trace_seed(args.seed, scenario="fixed", phase=f"http-t{args.temperature}",
+                             nominal_prompt_len=args.prompt_len, nominal_output_len=args.output_len,
+                             concurrency=args.batch, iteration=0)
+    trace = build_request_trace(
+        seed=seed, request_count=args.batch, nominal_prompt_len=args.prompt_len,
+        nominal_output_len=args.output_len, prompt_jitter_fraction=0., output_jitter_fraction=0.,
+        vary_output_lengths=False, vocab_size=ModelArchitectureSpecs.from_model_path_or_name(args.model).vocab_size,
+    )
+    (args.output_dir / "inputs.jsonl").write_text("".join(
+        json.dumps({"prompt_token_ids": req.prompt_token_ids, "digest": req.prompt_digest}) + "\n" for req in trace
+    ))
+    body = dict(model=args.served_model_name or args.model,
                 max_tokens=args.output_len, ignore_eos=True, temperature=args.temperature,
                 top_p=args.top_p, presence_penalty=args.presence_penalty)
-    (args.output_dir / "config.json").write_text(json.dumps(dict(argv=sys.argv, body=body), indent=2))
+    (args.output_dir / "config.json").write_text(json.dumps(dict(argv=sys.argv, body=body, trace_seed=seed), indent=2))
     with httpx.Client(timeout=900, trust_env=False) as client:
         def send(index):
             try:
-                response = post_streamed_replay(client, base + "/completions", body)
+                response = post_streamed_replay(client, base + "/completions",
+                                                dict(body, prompt=trace[index].prompt_token_ids))
                 if (response["usage"]["completion_tokens"] != args.output_len
                         or response["usage"]["prompt_tokens"] != args.prompt_len):
                     raise ValueError("Incomplete output token count")
@@ -107,7 +121,8 @@ def measure_requests(args):
     (args.output_dir / "raw_outputs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in results))
     failures = [r for r in results if r["status"] != "success"]
     row = dict(status="model_failed" if failures else "success", elapsed_s=elapsed,
-               batch_size=args.batch, prompt_len=args.prompt_len, output_len=args.output_len)
+               batch_size=args.batch, prompt_len=args.prompt_len, output_len=args.output_len,
+               request_prompt_mode="independent_token_trace")
     if not failures:
         timings = [r["response"]["benchmark_request_metrics"] for r in results]
         row.update(request_summary(timings), timing_source=timings[0]["timing_source"],
@@ -135,6 +150,7 @@ def main():
     p.add_argument("--memory", type=float, default=.94)
     p.add_argument("--request-api-base", help="Measure request latency on an already-running local /v1 endpoint.")
     p.add_argument("--served-model-name")
+    p.add_argument("--seed", type=int, default=42, help="Request-mode prompt trace seed.")
     p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()
     args.output_dir = args.output_dir.resolve()

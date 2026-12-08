@@ -145,3 +145,32 @@ def test_speculative_window_counts_each_rows_emission_and_checks_next_context(co
         assert result["decode_stage_tokens"] == 10
         assert result["context_lengths_end"] == [13, 15]
         assert result["decode_stage_throughput_tps"] == 5
+
+
+def test_speculative_http_probe_sends_distinct_reproducible_prompts(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from benchmark.efficiency.metrics_calculator import ModelArchitectureSpecs
+    from benchmark.efficiency.speculative_efficiency import measure_requests
+    from benchmark.sparseengine_regression import agent_trace
+
+    monkeypatch.setattr(ModelArchitectureSpecs, "from_model_path_or_name",
+                        lambda _: SimpleNamespace(vocab_size=4096))
+    received = []
+
+    def respond(client, url, body):
+        received.append(body["prompt"])
+        return {"usage": {"prompt_tokens": len(body["prompt"]), "completion_tokens": 4},
+                "benchmark_request_metrics": {**request_metrics(.1, .3, 4),
+                                               "timing_source": "test"}}
+
+    monkeypatch.setattr(agent_trace, "post_streamed_replay", respond)
+    args = SimpleNamespace(request_api_base="http://localhost/v1", output_dir=tmp_path, model="test",
+                           served_model_name=None, prompt_len=32, output_len=4, batch=2, seed=42,
+                           temperature=0., top_p=1., presence_penalty=0.)
+    measure_requests(args)
+    recorded = [json.loads(line)["prompt_token_ids"] for line in (tmp_path / "inputs.jsonl").read_text().splitlines()]
+    assert recorded[0] != recorded[1]
+    assert sorted(received) == sorted(recorded)
+    received.clear()
+    measure_requests(args)
+    assert sorted(received) == sorted(recorded)
