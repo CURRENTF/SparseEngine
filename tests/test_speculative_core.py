@@ -1,4 +1,4 @@
-"""Unit tests for lossless speculative verification, suffix proposing, and config validation."""
+"""Unit tests for lossless speculative verification and config validation."""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -13,7 +13,6 @@ from sparseengine.engine.speculative.rejection_sampler import (
     target_probabilities_1d,
     verify_speculative_batch,
 )
-from sparseengine.engine.speculative.suffix_proposer import SuffixProposer
 from sparseengine.sampling_params import SamplingParams
 
 
@@ -124,7 +123,7 @@ class SpeculativeRejectionSamplerTest(unittest.TestCase):
             ),
         )
 
-        # 1. Point-mass delta draft (Suffix / greedy draft): draft=1 every time.
+        # 1. Point-mass delta draft (greedy draft): draft=1 every time.
         gen = torch.Generator(device="cpu").manual_seed(12345)
         n_trials = 12000
         counts_delta = torch.zeros(raw_logits.numel(), dtype=torch.float64)
@@ -136,7 +135,7 @@ class SpeculativeRejectionSamplerTest(unittest.TestCase):
         tv_delta = 0.5 * float(torch.abs(emp_delta - p_exact).sum().item())
         self.assertLess(tv_delta, 0.02, f"Delta rejection TV distance too large: {tv_delta}")
 
-        # 2. Mismatched explicit draft distribution q (MTP stochastic draft).
+        # 2. Mismatched explicit draft distribution q (stochastic draft).
         q = torch.tensor([0.10, 0.45, 0.25, 0.10, 0.05, 0.05], dtype=torch.float32)
         counts_q = torch.zeros(raw_logits.numel(), dtype=torch.float64)
         for _ in range(n_trials):
@@ -153,50 +152,6 @@ class SpeculativeRejectionSamplerTest(unittest.TestCase):
         self.assertLess(tv_q, 0.02, f"Explicit-q rejection TV distance too large: {tv_q}")
 
 
-class SuffixProposerTest(unittest.TestCase):
-    def test_longest_suffix_match_recent_tiebreak_and_bypass(self):
-        """Verifies longest-match preference, recency tie-break, and None bypass."""
-        proposer = SuffixProposer(num_speculative_tokens=4, min_n=2, max_n=6)
-
-        # Prompt has two occurrences of (10, 20): older followed by [1, 2, 3, 4],
-        # newer with longer context (9, 10, 20) followed by [77, 88, 99, 100].
-        prompt = [10, 20, 1, 2, 3, 4, 9, 10, 20, 77, 88, 99, 100, 50, 9, 10, 20]
-        seq = Sequence(prompt, SamplingParams(temperature=0.0, max_tokens=32))
-        proposal = proposer.propose([seq])
-        self.assertIsNotNone(proposal)
-        self.assertEqual(proposal.draft_tokens[0], [77, 88, 99, 100])
-
-        # Completely novel sequence with no repeating 2-grams -> dynamic bypass (None).
-        novel = Sequence(list(range(1000, 1020)), SamplingParams(temperature=0.0, max_tokens=32))
-        self.assertIsNone(proposer.propose([novel]))
-
-    def test_shared_cross_turn_pool_matches_after_previous_request_finishes(self):
-        """Verifies cross-turn completions feed future requests with >=3-gram matches."""
-        proposer = SuffixProposer(num_speculative_tokens=3, min_n=2, max_n=6)
-        seq1 = Sequence([1, 2, 3, 4], SamplingParams(temperature=0.0, max_tokens=32))
-        # Simulate seq1 emitting a tool call pattern and finishing.
-        from sparseengine.engine.speculative.protocol import VerificationOutcome
-
-        proposer.on_verify_commit(
-            [seq1],
-            [
-                VerificationOutcome(
-                    emitted_tokens=[500, 501, 502, 503, 504, 505],
-                    accepted_draft_tokens=0,
-                    proposed_draft_tokens=0,
-                    retained_kv_slots=6,
-                )
-            ],
-        )
-        proposer.on_sequence_finished(seq1.seq_id)
-
-        # A new request whose tail matches [500, 501, 502] gets [503, 504, 505].
-        seq2 = Sequence([900, 901, 500, 501, 502], SamplingParams(temperature=0.0, max_tokens=32))
-        proposal = proposer.propose([seq2])
-        self.assertIsNotNone(proposal)
-        self.assertEqual(proposal.draft_tokens[0], [503, 504, 505])
-
-
 class SpeculativeConfigValidationTest(unittest.TestCase):
     def _dummy_config(self, **overrides):
         base = dict(
@@ -204,8 +159,6 @@ class SpeculativeConfigValidationTest(unittest.TestCase):
             resolved_speculative_method="",
             num_speculative_tokens=None,
             resolved_num_speculative_tokens=0,
-            speculative_ngram_min_n=2,
-            speculative_ngram_max_n=8,
             speculative_max_batch_size=16,
             hf_config=SimpleNamespace(model_type="qwen3", num_nextn_predict_layers=0),
             resolved_cache_sparse_method="",
@@ -218,19 +171,10 @@ class SpeculativeConfigValidationTest(unittest.TestCase):
         base.update(overrides)
         return SimpleNamespace(**base)
 
-    def test_auto_resolves_mtp_for_glm4_and_suffix_for_qwen3(self):
-        cfg_qwen = self._dummy_config(speculative_method="auto")
-        normalize_speculative(cfg_qwen)
-        self.assertEqual(cfg_qwen.resolved_speculative_method, "suffix")
-        self.assertGreater(cfg_qwen.resolved_num_speculative_tokens, 0)
+    def test_auto_requires_draft_checkpoint(self):
+        with self.assertRaisesRegex(ValueError, "speculative_draft_model"):
+            normalize_speculative(self._dummy_config(speculative_method="auto"))
 
-        cfg_glm = self._dummy_config(
-            speculative_method="auto",
-            hf_config=SimpleNamespace(model_type="glm4_moe_lite", num_nextn_predict_layers=1),
-        )
-        normalize_speculative(cfg_glm)
-        self.assertEqual(cfg_glm.resolved_speculative_method, "mtp")
-        self.assertGreater(cfg_glm.resolved_num_speculative_tokens, 0)
 
     def test_checkpoint_width_binding_and_explicit_family_validation(self):
         import json
@@ -256,29 +200,28 @@ class SpeculativeConfigValidationTest(unittest.TestCase):
                 normalize_speculative(cfg)
 
     def test_explicit_incompatible_modes_fail_fast(self):
-        with self.assertRaises(ValueError):
-            normalize_speculative(self._dummy_config(speculative_method="mtp"))
-        with self.assertRaises(ValueError):
-            normalize_speculative(
-                self._dummy_config(
-                    speculative_method="suffix",
-                    resolved_cache_sparse_method="quest",
-                )
-            )
-        with self.assertRaises(ValueError):
-            normalize_speculative(
-                self._dummy_config(
-                    speculative_method="suffix",
-                    resolved_prefix_cache_mode="chain",
-                )
-            )
-        with self.assertRaises(ValueError):
-            normalize_speculative(
-                self._dummy_config(
-                    speculative_method="suffix",
-                    num_speculative_tokens=0,
-                )
-            )
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+
+        for method in ("mtp", "eagle", "suffix", "ngram"):
+            with self.subTest(method=method), self.assertRaisesRegex(ValueError, "Unsupported speculative_method"):
+                normalize_speculative(self._dummy_config(speculative_method=method))
+        with TemporaryDirectory() as root:
+            (Path(root) / "config.json").write_text('{"architectures":["DFlashDraftModel"]}')
+            for overrides, message in (
+                ({"resolved_cache_sparse_method": "quest"}, "quest"),
+                ({"resolved_cache_sparse_method": "omnikv"}, "omnikv"),
+                ({"resolved_prefix_cache_mode": "chain"}, "chain"),
+                ({"attn_dp_size": 2}, "attn_dp_size"),
+                ({"num_speculative_tokens": 0}, "num_speculative_tokens"),
+                ({"resolved_cache_sparse_method": "h2o", "h2o_decode_eviction": True}, "h2o_decode_eviction"),
+                ({"resolved_cache_sparse_method": "rkv", "rkv_decode_eviction": True}, "rkv_decode_eviction"),
+                ({"resolved_cache_sparse_method": "snapkv", "snapkv_decode_eviction": True}, "snapkv_decode_eviction"),
+            ):
+                with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, message):
+                    normalize_speculative(self._dummy_config(
+                        speculative_method="auto", speculative_draft_model=root, **overrides
+                    ))
 
 
 class ConfidenceSchedulerTest(unittest.TestCase):
@@ -458,129 +401,6 @@ class DFlashDraftModelTest(unittest.TestCase):
         self.assertEqual(tuple(confs.shape), (2, 7))
         self.assertTrue(bool(((confs > 0.0) & (confs <= 1.0)).all().item()))
 
-    def test_sparse_methods_accepted_and_incompatible_decode_eviction_rejected(self):
-        from sparseengine.configs.speculative import normalize_speculative
-
-        for sparse_method in ("snapkv", "streamingllm", "pyramidkv", "h2o", "kvzip", "rkv", "skipkv"):
-            cfg = SimpleNamespace(
-                speculative_method="suffix",
-                speculative_draft_model=None,
-                num_speculative_tokens=None,
-                speculative_ngram_min_n=2,
-                speculative_ngram_max_n=8,
-                speculative_max_batch_size=16,
-                speculative_confidence_scheduling=True,
-                speculative_confidence_threshold=0.0,
-                hf_config=SimpleNamespace(model_type="qwen3", num_nextn_predict_layers=0),
-                resolved_cache_sparse_method=sparse_method,
-                snapkv_decode_eviction=False,
-                h2o_decode_eviction=False,
-                kv_cache_layout="auto",
-                attn_dp_size=1,
-                resolved_prefix_cache_mode="disabled",
-                enable_multimodal=False,
-                runtime_layout=SimpleNamespace(linear_attention_layer_indices=()),
-            )
-            normalize_speculative(cfg)
-            self.assertEqual(cfg.resolved_speculative_method, "suffix")
-
-        # Decode-eviction SnapKV must still fail fast.
-        bad_cfg = SimpleNamespace(
-            speculative_method="suffix",
-            speculative_draft_model=None,
-            num_speculative_tokens=None,
-            speculative_ngram_min_n=2,
-            speculative_ngram_max_n=8,
-            speculative_max_batch_size=16,
-            speculative_confidence_scheduling=True,
-            speculative_confidence_threshold=0.0,
-            hf_config=SimpleNamespace(model_type="qwen3", num_nextn_predict_layers=0),
-            resolved_cache_sparse_method="snapkv",
-            snapkv_decode_eviction=True,
-            h2o_decode_eviction=False,
-            kv_cache_layout="auto",
-            attn_dp_size=1,
-            resolved_prefix_cache_mode="disabled",
-            enable_multimodal=False,
-            runtime_layout=SimpleNamespace(linear_attention_layer_indices=()),
-        )
-        with self.assertRaises(ValueError):
-            normalize_speculative(bad_cfg)
-
-
-class MTPProposerTest(unittest.TestCase):
-    def test_dspark_early_stop_halts_unrolling_on_low_confidence(self):
-        from sparseengine.engine.speculative.confidence_scheduler import ConfidenceScheduler
-        from sparseengine.engine.speculative.mtp import MTPProposer
-        from sparseengine.engine.cache_manager.draft_kv import DraftKVSpec, RingDraftKVStore
-
-        class _TinySharedHead(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.norm = torch.nn.Identity()
-
-        class _TinyMTPLayer(torch.nn.Module):
-            latent_dim = 8
-
-            def __init__(self):
-                super().__init__()
-                self.shared_head = _TinySharedHead()
-                self.calls = 0
-
-                self.self_attn = SimpleNamespace(
-                    kv_lora_rank=8, mla_attention=SimpleNamespace(spec=SimpleNamespace(softmax_scale=1.0))
-                )
-
-            def forward_pre_attn(self, embeds, prev, positions, rotary):
-                self.calls += 1
-                return prev, embeds.unsqueeze(1), embeds
-
-            def forward_post_attn(self, output, residual):
-                return output.squeeze(1) + residual
-
-        class _TinyModel(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.mtp_layer = _TinyMTPLayer()
-                self.model = SimpleNamespace(
-                    embed_tokens=torch.nn.Embedding(32, 8),
-                    rotary_emb=None,
-                )
-                # Zero weights -> uniform logits -> top-1 prob = 1/8 = 0.125 across top-8.
-                self.lm_head = torch.nn.Linear(8, 32, bias=False)
-                torch.nn.init.zeros_(self.lm_head.weight)
-
-        model = _TinyModel()
-        sched = ConfidenceScheduler(available_widths=(2, 4, 5), enabled=True)
-        spec = DraftKVSpec(1, 1, 0, torch.float32, is_mla=True, mla_dim=8, carry_hidden_size=8)
-        store = RingDraftKVStore(spec, 1, 16)
-        store.bind_to_cache_manager(SimpleNamespace(device=torch.device("cpu")))
-        proposer = MTPProposer(
-            model=model,
-            store=store,
-            num_speculative_tokens=4,
-            confidence_scheduler=sched,
-            device=torch.device("cpu"),
-            early_stop_survival_threshold=0.5,  # 0.125 < 0.5 -> stop after step 1!
-        )
-        seq = SimpleNamespace(
-            seq_id=7,
-            max_tokens=32,
-            num_completion_tokens=1,
-            is_recompute_decode=False,
-            decode_input_token=5,
-            decode_input_position=10,
-        )
-        store.write_span(7, 0, torch.arange(10), [torch.zeros(10, 8)], None, None, missing_first=True)
-        store.set_previous_hidden(7, 10, torch.zeros(8))
-        proposal = proposer.propose([seq])
-        self.assertIsNotNone(proposal)
-        # Must stop after 1 unroll call instead of wasting 4 unroll calls!
-        self.assertEqual(model.mtp_layer.calls, 1)
-        assert proposal is not None
-        self.assertEqual(len(proposal.draft_tokens[0]), 1)
-
-
 if __name__ == "__main__":
     unittest.main()
 
@@ -731,9 +551,10 @@ def test_dspark_sample_from_anchor_aligns_query_block_and_hidden_slice():
         v_ctx = [torch.randn(3, 2, 8)]
         store.write_span(1, 0, torch.arange(3), k_ctx, v_ctx, None)
 
-        proposal = proposer.propose([seq])
-        assert proposal is not None
-        assert len(proposal.draft_tokens[0]) == gamma
+        tokens, _ = proposer.run_draft_block(
+            torch.tensor([7]), torch.tensor([3]),
+            store.prepare_draft_attention_view([seq], expected_block), gamma,
+        )
 
         # Independent oracle: run draft_block_batch directly and check start_col alignment.
         with torch.no_grad():
@@ -747,7 +568,7 @@ def test_dspark_sample_from_anchor_aligns_query_block_and_hidden_slice():
                 full_hidden[:, start_col : start_col + gamma], lm_head.weight
             )
             expected_tokens, _ = model.markov_head(expected_logits, torch.tensor([7]))
-        assert proposal.draft_tokens[0] == expected_tokens[0].tolist()
+        torch.testing.assert_close(tokens, expected_tokens)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")

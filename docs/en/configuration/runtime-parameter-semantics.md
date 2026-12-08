@@ -249,7 +249,9 @@ compacted targets use a bounded per-request ring. Set
 `speculative_draft_window_size` to bound draft context explicitly. A
 checkpoint's native sliding window remains its upper limit.
 
-Speculation requires a target attention provider that supports multi-token
-verification. FP8 KV storage and the score-producing OmniKV and SkipKV
-paths currently lack such a provider. R-KV supports verification only when
-decode-time compression cannot occur within the configured context range.
+Supported target KV layouts are dense or FP8 shared slots and per-layer
+tables for SnapKV, StreamingLLM, PyramidKV, H2O, KVzip, R-KV and SkipKV.
+The selected attention provider must support multi-token verification for the
+configured storage and score requirements. Disable decode-time score-based
+eviction. Use radix or disabled prefix caching with text-only targets and
+`attn_dp_size=1`.

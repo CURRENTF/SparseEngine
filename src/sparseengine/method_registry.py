@@ -86,7 +86,6 @@ class SpeculativeVerifySlotMode(Enum):
 
 
 class DraftKVBindingMode(Enum):
-    NONE = auto()
     SHARED_SLOTS = auto()
     BOUNDED_RING = auto()
 
@@ -110,16 +109,16 @@ _NO_VERIFY = SpeculativeVerifyContract(
     SpeculativeVerifySlotMode.UNSUPPORTED, DraftKVBindingMode.BOUNDED_RING,
 )
 _SPECULATIVE_VERIFY_CONTRACTS = {
-    **dict.fromkeys(("", "omnikv", "fp8_kv"), _SHARED_VERIFY),
+    **dict.fromkeys(("", "fp8_kv"), _SHARED_VERIFY),
     **dict.fromkeys(("snapkv", "streamingllm", "pyramidkv", "h2o", "kvzip", "rkv", "skipkv"), _PER_LAYER_VERIFY),
-    **dict.fromkeys(("deepseek_v4", "quest", "retroinfer", "deltakv", "adakv", "pace", "palu", "kivi", "turboquant"), _NO_VERIFY),
+    **dict.fromkeys(("omnikv", "deepseek_v4", "quest", "retroinfer", "deltakv", "adakv", "pace", "palu", "kivi", "turboquant"), _NO_VERIFY),
 }
 if set(_SPECULATIVE_VERIFY_CONTRACTS) != CANONICAL_SPARSE_METHODS:
     raise RuntimeError("Speculative verify contracts must cover every canonical sparse method.")
 
 
 def resolve_speculative_verify_contract(
-    cache_method: str | None, *, speculative_method: str,
+    cache_method: str | None, *,
     draft_sliding_window: int | None = None, explicit_draft_window: int | None = None,
     has_linear_attention: bool = False, prefix_cache_offload: bool = False,
 ) -> SpeculativeVerifyContract:
@@ -128,9 +127,7 @@ def resolve_speculative_verify_contract(
     if base is None or base.slot_mode is SpeculativeVerifySlotMode.UNSUPPORTED:
         raise ValueError(f"Cache method {method!r} does not implement speculative verification.")
     binding = base.default_draft_kv_binding
-    if speculative_method == "suffix":
-        binding = DraftKVBindingMode.NONE
-    elif draft_sliding_window is not None or explicit_draft_window is not None or prefix_cache_offload:
+    if draft_sliding_window is not None or explicit_draft_window is not None or prefix_cache_offload:
         binding = DraftKVBindingMode.BOUNDED_RING
     return replace(
         base, default_draft_kv_binding=binding,

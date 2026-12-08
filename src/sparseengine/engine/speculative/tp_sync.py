@@ -19,7 +19,7 @@ class SpeculativeTpSync:
             self.group.broadcast(retained_counts_gpu)
 
     def broadcast_host(self, value):
-        """Suffix proposals and legacy host commit metadata."""
+        """Synchronize host-side commit metadata."""
         if self.group.size == 1:
             return value
         data = [value]

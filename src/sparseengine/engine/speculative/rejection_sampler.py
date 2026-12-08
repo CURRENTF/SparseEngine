@@ -5,8 +5,7 @@ Supports both:
   bit-for-bit identical tokens to standard 1-token autoregressive decoding.
 - Stochastic decoding (``temperature > 1e-10`` with optional ``top_p``,
   ``top_k``, ``presence_penalty``, ``repetition_penalty``): exact Leviathan /
-  Chen rejection sampling for both point-mass proposals (Suffix/N-gram or
-  greedy drafts) and explicit draft probability distributions (stochastic MTP).
+  Chen rejection sampling for both point-mass proposals (greedy drafts) and explicit draft probability distributions (stochastic drafts).
 """
 from __future__ import annotations
 

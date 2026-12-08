@@ -17,7 +17,6 @@ from sparseengine.engine.sequence import Sequence
 from sparseengine.engine.speculative.confidence_scheduler import ConfidenceScheduler
 from sparseengine.engine.speculative.protocol import (
     GpuSpeculativeProposal,
-    SpeculativeProposal,
     VerificationOutcome,
 )
 from sparseengine.operators.draft_attention import prepare_draft_attention
@@ -883,13 +882,20 @@ class DFlashProposer:
         return eligible
 
     @torch.inference_mode()
-    def propose_gpu(self, seqs: list[Sequence], *, draft_budgets=None, max_allowed_width=None) -> GpuSpeculativeProposal | None:
+    def propose(self, seqs: list[Sequence], *, draft_budgets=None, max_allowed_width=None) -> GpuSpeculativeProposal | None:
         eligible = self._eligible_drafts(seqs, draft_budgets)
         if not eligible:
             return None
-        result = self.graph_runner.run([seq for _, seq, _ in eligible])
-        tokens, anchors, positions = result.tokens, result.anchors, result.positions
-        confidences = result.confidences
+        batch = [seq for _, seq, _ in eligible]
+        if self.graph_runner is None:
+            anchors = torch.tensor([seq.decode_input_token for seq in batch], device=self.device)
+            positions = torch.tensor([seq.decode_input_position for seq in batch], device=self.device)
+            view = self.store.prepare_draft_attention_view(batch, self.block_size)
+            tokens, confidences = self.run_draft_block(anchors, positions, view, self.num_speculative_tokens)
+        else:
+            result = self.graph_runner.run(batch)
+            tokens, anchors, positions = result.tokens, result.anchors, result.positions
+            confidences = result.confidences
         counts = [0] * len(seqs)
         for row, _, count in eligible:
             counts[row] = count
@@ -911,43 +917,6 @@ class DFlashProposer:
         return GpuSpeculativeProposal(tokens, counts_gpu, anchors, positions, width)
 
     @torch.inference_mode()
-    def propose(self, seqs: list[Sequence], *, draft_budgets=None, max_allowed_width=None) -> SpeculativeProposal | None:
-        k_max = self.num_speculative_tokens if max_allowed_width is None else max_allowed_width - 1
-        eligible = self._eligible_drafts(seqs, draft_budgets)
-        if not eligible:
-            return None
-        batch = [seq for _, seq, _ in eligible]
-        max_count = max(count for _, _, count in eligible)
-        if self.graph_runner is not None:
-            result = self.graph_runner.run(batch)
-            tokens, confidence = result.tokens, result.confidences
-        else:
-            anchors = torch.tensor([seq.decode_input_token for seq in batch], device=self.device)
-            positions = torch.tensor([seq.decode_input_position for seq in batch], device=self.device)
-            view = self.store.prepare_draft_attention_view(batch, self.block_size)
-            tokens, confidence = self.run_draft_block(anchors, positions, view, max_count)
-        drafts_batch = [[] for _ in seqs]
-        confidences_batch = [[] for _ in seqs]
-        paths = tokens.tolist()
-        probs = confidence.tolist() if confidence is not None else None
-        for i, (idx, _, count) in enumerate(eligible):
-            drafts_batch[idx] = paths[i][:count]
-            if probs is not None:
-                confidences_batch[idx] = probs[i][:count]
-
-        proposal = SpeculativeProposal(
-            draft_tokens=drafts_batch,
-            max_draft_tokens=k_max,
-            draft_probs=None,
-        )
-        if self.confidence_scheduler is not None:
-            proposal, _ = self.confidence_scheduler.schedule(
-                proposal, confidences_batch, max_allowed_width=max_allowed_width,
-            )
-            if not proposal.has_any_draft:
-                return None
-        return proposal
-
     def run_draft_block(self, anchors, positions, view, count):
         size = anchors.numel()
         ids = torch.full((size, self.block_size), self.draft_model.mask_token_id, device=self.device)

@@ -5,7 +5,6 @@ from sparseengine.engine.sequence import Sequence
 from sparseengine.engine.speculative.protocol import (
     DraftProposer,
     GpuSpeculativeProposal,
-    SpeculativeProposal,
     SpeculativeStats,
     VerificationOutcome,
 )
@@ -34,7 +33,7 @@ class SpeculativeController:
 
     def propose_for_batch(
         self, seqs: list[Sequence], *, reserved_decode_slots=0,
-    ) -> SpeculativeProposal | GpuSpeculativeProposal | None:
+    ) -> GpuSpeculativeProposal | None:
         """Return a proposal for ``seqs`` or ``None`` to bypass to 1-token decode."""
         if not seqs or len(seqs) > self.max_batch_size:
             self.stats.bypass_steps += 1
@@ -59,11 +58,8 @@ class SpeculativeController:
         if not any(budgets):
             self.stats.bypass_steps += 1
             return None
-        if getattr(self.proposer, "graph_runner", None) is not None:
-            proposal = self.proposer.propose_gpu(seqs, draft_budgets=budgets, max_allowed_width=width)
-        else:
-            proposal = self.proposer.propose(seqs, draft_budgets=budgets, max_allowed_width=width)
-        if proposal is None or (isinstance(proposal, SpeculativeProposal) and not proposal.has_any_draft):
+        proposal = self.proposer.propose(seqs, draft_budgets=budgets, max_allowed_width=width)
+        if proposal is None:
             self.stats.bypass_steps += 1
             return None
         return proposal

@@ -112,7 +112,7 @@ class SpeculativeStats:
 
 @runtime_checkable
 class DraftProposer(Protocol):
-    """Protocol implemented by speculative draft proposers (Suffix, MTP, ...)."""
+    """Protocol implemented by fixed-block speculative draft proposers."""
 
     name: str
     num_speculative_tokens: int
@@ -120,7 +120,7 @@ class DraftProposer(Protocol):
     def propose(
         self, seqs: list[Sequence], *, draft_budgets: list[int] | None = None,
         max_allowed_width: int | None = None,
-    ) -> SpeculativeProposal | None: ...
+    ) -> GpuSpeculativeProposal | None: ...
 
     def on_verify_commit(
         self,

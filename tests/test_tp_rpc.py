@@ -786,6 +786,7 @@ def test_model_runner_releases_the_complete_profiling_cache_runtime():
         ),
     )
     runner.sparse_controller = controller
+    runner.recurrent_state_manager = None
     runner.runtime_state = object()
     runner.prefix_cache_coordinator = object()
     runner.chain_cache_coordinator = object()

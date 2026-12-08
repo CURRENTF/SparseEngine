@@ -100,31 +100,6 @@ def test_sparse_verify_publication_preserves_padding_and_layer_mapping():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_native_mtp_paged_latents_match_absorbed_attention():
-    from types import SimpleNamespace
-    from sparseengine.kernels.external.sgl.fa3 import SglFa3DecodeKernel, sgl_fa3_device_support
-    from sparseengine.operators.mla_attention import MlaSglFa3Provider
-
-    if torch.cuda.get_device_capability(0) != (9, 0) or not sgl_fa3_device_support(0)[0]:
-        pytest.skip("requires Hopper MLA FA3")
-    torch.manual_seed(39)
-    device = torch.device("cuda:0")
-    scale, rank = 192 ** -0.5, 512
-    cache = torch.randn(64, 576, device=device, dtype=torch.bfloat16)
-    q = torch.randn(2, 20, 576, device=device, dtype=torch.bfloat16)
-    slots = torch.randperm(64, device=device).int().view(2, 32)
-    rows = torch.tensor([1, 0], device=device, dtype=torch.int32)
-    lengths = torch.tensor([21, 13], device=device, dtype=torch.int32)
-    provider = SimpleNamespace(fa3=SglFa3DecodeKernel(device=device, max_batch_size=2, softmax_scale=scale))
-    out = MlaSglFa3Provider.run_draft_latent(provider, q, cache, slots, rows, lengths, rank)
-    for i, (row, length) in enumerate(zip(rows.tolist(), lengths.tolist())):
-        keys = cache[slots[row, :length].long()].float()
-        scores = q[i].float() @ keys.T * scale
-        torch.testing.assert_close(out[i].float(), scores.softmax(-1) @ keys[:, :rank],
-                                   rtol=.02, atol=.008)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_dflash_grouped_conv_and_selector_match_independent_torch():
     from sparseengine.kernels.triton.speculative.dflash_ops import dflash_grouped_conv, selector_walk_triton
 
