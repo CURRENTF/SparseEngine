@@ -15,6 +15,12 @@ from sparseengine.utils.log import logger
 from sparseengine.utils.profiler import cpu_timing
 
 
+def verify_batch_buckets(max_batch):
+    if max_batch <= 0:
+        raise ValueError("Speculative verify capacity must be positive.")
+    return [size for size in (1, 2, 4, 8, 16, 32, 64) if size < max_batch] + [max_batch]
+
+
 @dataclass(frozen=True)
 class VerifyGraphKey:
     batch_size: int
@@ -203,6 +209,7 @@ class SpeculativeVerifyGraphRunner:
             seqs=seqs,
             recurrent_state_manager=self.runtime_state.recurrent_state_manager,
             verify_width=state.key.verify_width,
+            moe_token_metadata=(state.key.batch_size * state.key.verify_width, None),
             capture_hidden_layer_ids=self.capture_hidden_layer_ids,
         )
         self.cache_manager.set_decode_static_max_context_len(state.context_capacity)

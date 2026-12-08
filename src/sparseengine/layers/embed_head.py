@@ -72,12 +72,15 @@ class ParallelLMHead(VocabParallelEmbedding):
         assert not bias
         super().__init__(num_embeddings, embedding_dim)
 
+    def forward_local_logits(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, self.weight)
+
     def forward(self, x: torch.Tensor):
         context = get_context()
         if context.is_prefill:
             last_indices = context.cu_seqlens_q[1:] - 1
             x = x[last_indices].contiguous()
-        logits = F.linear(x, self.weight)
+        logits = self.forward_local_logits(x)
         if self.tp_size > 1:
             all_logits = self.parallel_context.attn_tp.gather(logits)
             logits = torch.cat(all_logits, -1) if self.tp_rank == 0 else None

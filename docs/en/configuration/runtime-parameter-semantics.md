@@ -254,4 +254,5 @@ tables for SnapKV, StreamingLLM, PyramidKV, H2O, KVzip, R-KV and SkipKV.
 The selected attention provider must support multi-token verification for the
 configured storage and score requirements. Disable decode-time score-based
 eviction. Use radix or disabled prefix caching with text-only targets and
-`attn_dp_size=1`.
+`attn_dp_size=1`. Tensor parallelism, expert parallelism and their combination are supported
+when the target MoE provider supports multi-token verification.

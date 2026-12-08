@@ -1,9 +1,6 @@
 """Consensus on speculative decisions within the attention tensor-parallel group."""
 from __future__ import annotations
 
-import torch.distributed as dist
-
-
 class SpeculativeTpSync:
     def __init__(self, group):
         self.group = group
@@ -17,11 +14,3 @@ class SpeculativeTpSync:
         if self.group.size > 1:
             self.group.broadcast(emitted_tokens_gpu)
             self.group.broadcast(retained_counts_gpu)
-
-    def broadcast_host(self, value):
-        """Synchronize host-side commit metadata."""
-        if self.group.size == 1:
-            return value
-        data = [value]
-        dist.broadcast_object_list(data, src=self.group.ranks[0], group=self.group.process_group)
-        return data[0]

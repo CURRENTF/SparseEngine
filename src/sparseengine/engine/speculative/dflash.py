@@ -1,3 +1,4 @@
+# Adapted from SGLang (python/sglang/srt/models/dflash.py, Apache-2.0).
 """Parallel block-diffusion drafters conditioned on target hidden states."""
 from __future__ import annotations
 
@@ -12,6 +13,9 @@ from safetensors.torch import load_file
 
 from sparseengine.engine.cache_manager.draft_kv import DraftAttentionView, DraftKVSpec, DraftKVStore
 from sparseengine.engine.speculative.dspark_heads import VanillaMarkovHead, DSparkConfidenceHead
+from sparseengine.distributed.parallel_context import ParallelContext, ParallelGroup
+from sparseengine.layers.linear import RowParallelLinear
+from sparseengine.engine.speculative.sharded_verify import candidate_topk, sharded_argmax
 from sparseengine.layers.rotary_embedding import _compute_rope_parameters
 from sparseengine.engine.sequence import Sequence
 from sparseengine.engine.speculative.confidence_scheduler import ConfidenceScheduler
@@ -85,25 +89,18 @@ class _DFlashRotaryEmbedding(nn.Module):
 
 
 class _DFlashMLP(nn.Module):
-    def __init__(self, hidden_size: int, intermediate_size: int) -> None:
+    def __init__(self, hidden_size, intermediate_size, group):
         super().__init__()
-        self.intermediate_size = int(intermediate_size)
-        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
-        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
-        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
-        self._gate_up_weight: torch.Tensor | None = None
+        local_size = intermediate_size // group.size
+        self.gate_up_proj = nn.Linear(hidden_size, 2 * local_size, bias=False)
+        self.down_proj = (
+            RowParallelLinear(intermediate_size, hidden_size) if group.size > 1
+            else nn.Linear(intermediate_size, hidden_size, bias=False)
+        )
 
-    def fuse_weights(self) -> None:
-        self._gate_up_weight = torch.cat(
-            (self.gate_proj.weight.data, self.up_proj.weight.data), dim=0
-        ).contiguous()
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self._gate_up_weight is not None:
-            gate_up = F.linear(x, self._gate_up_weight)
-            gate, up = gate_up.split(self.intermediate_size, dim=-1)
-            return self.down_proj(F.silu(gate) * up)
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+    def forward(self, x):
+        gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
+        return self.down_proj(F.silu(gate) * up)
 
 
 class _DFlashAttention(nn.Module):
@@ -111,6 +108,7 @@ class _DFlashAttention(nn.Module):
         self,
         *,
         hidden_size: int,
+        group: ParallelGroup,
         num_attention_heads: int,
         num_key_value_heads: int,
         head_dim: int,
@@ -130,7 +128,10 @@ class _DFlashAttention(nn.Module):
         self.q_proj = nn.Linear(hidden_size, self.q_dim, bias=attention_bias)
         self.k_proj = nn.Linear(hidden_size, self.kv_dim, bias=attention_bias)
         self.v_proj = nn.Linear(hidden_size, self.kv_dim, bias=attention_bias)
-        self.o_proj = nn.Linear(self.q_dim, hidden_size, bias=attention_bias)
+        self.o_proj = (
+            RowParallelLinear(self.q_dim * group.size, hidden_size, bias=attention_bias)
+            if group.size > 1 else nn.Linear(self.q_dim, hidden_size, bias=attention_bias)
+        )
         self.q_norm = _DFlashRMSNorm(self.head_dim, eps=rms_norm_eps)
         self.k_norm = _DFlashRMSNorm(self.head_dim, eps=rms_norm_eps)
         self._qkv_weight: torch.Tensor | None = None
@@ -372,10 +373,16 @@ class CandidateSelector(nn.Module):
         anchor_ids: torch.Tensor,
         *,
         return_confidences: bool = False,
+        tp_group=None,
+        vocab_start=0,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Trace coherent greedy path across [B, K, V] logits conditioned on anchor_ids [B]."""
         k_top = min(self.top_k, int(logits.shape[-1]))
-        unary, candidates = torch.topk(logits, k_top, dim=-1, sorted=False)
+        if logits.is_cuda:
+            unary, candidates = candidate_topk(logits, self.top_k, vocab_start, tp_group)
+            k_top = candidates.size(-1)
+        else:
+            unary, candidates = torch.topk(logits, k_top, dim=-1, sorted=True)
         h_proj = self.hidden_projection(hidden)  # [B, K, R]
         if hidden.is_cuda:
             from sparseengine.kernels.triton.speculative.dflash_ops import selector_walk_triton
@@ -411,6 +418,7 @@ class _DFlashDecoderLayer(nn.Module):
         *,
         hidden_size: int,
         intermediate_size: int,
+        group: ParallelGroup,
         num_attention_heads: int,
         num_key_value_heads: int,
         head_dim: int,
@@ -422,6 +430,7 @@ class _DFlashDecoderLayer(nn.Module):
     ) -> None:
         super().__init__()
         self.self_attn = _DFlashAttention(
+            group=group,
             hidden_size=hidden_size,
             num_attention_heads=num_attention_heads,
             num_key_value_heads=num_key_value_heads,
@@ -430,7 +439,7 @@ class _DFlashDecoderLayer(nn.Module):
             attention_bias=attention_bias,
             sliding_window=sliding_window,
         )
-        self.mlp = _DFlashMLP(hidden_size, intermediate_size)
+        self.mlp = _DFlashMLP(hidden_size, intermediate_size, group)
         self.input_layernorm = _DFlashRMSNorm(hidden_size, eps=rms_norm_eps)
         self.post_attention_layernorm = _DFlashRMSNorm(hidden_size, eps=rms_norm_eps)
         if conv_kernel_size > 0 and conv_group_size > 0:
@@ -543,8 +552,10 @@ class _DFlashDecoderLayer(nn.Module):
 class DFlashDraftModel(nn.Module):
     """Lightweight 5-layer parallel block-diffusion draft model (DFlash v1/v2)."""
 
-    def __init__(self, cfg: dict[str, Any], device: torch.device, dtype: torch.dtype) -> None:
+    def __init__(self, cfg: dict[str, Any], device: torch.device, dtype: torch.dtype,
+                 parallel_context: ParallelContext | None = None) -> None:
         super().__init__()
+        self.tp_group = parallel_context.attn_tp if parallel_context else ParallelGroup(None, (0,), 0, 1)
         self.raw_config = dict(cfg)
         self._all_layers_kv_weight = None
         self._all_layers_k_norm_weight = None
@@ -555,6 +566,13 @@ class DFlashDraftModel(nn.Module):
         self.num_hidden_layers = int(cfg["num_hidden_layers"])
         self.num_attention_heads = int(cfg["num_attention_heads"])
         self.num_key_value_heads = int(cfg["num_key_value_heads"])
+        tp = self.tp_group.size
+        kv_heads = self.num_key_value_heads
+        if self.num_attention_heads % tp or self.intermediate_size % tp:
+            raise ValueError("Draft query heads and intermediate_size must be divisible by attention TP.")
+        if min(tp, kv_heads) <= 0 or max(tp, kv_heads) % min(tp, kv_heads):
+            raise ValueError("Draft KV heads must evenly shard or replicate over attention TP.")
+        self.local_num_kv_heads = max(1, kv_heads // tp)
         self.head_dim = int(cfg.get("head_dim", self.hidden_size // self.num_attention_heads))
         self.rms_norm_eps = float(cfg.get("rms_norm_eps", 1e-6))
         self.attention_bias = bool(cfg.get("attention_bias", False))
@@ -595,8 +613,9 @@ class DFlashDraftModel(nn.Module):
                 _DFlashDecoderLayer(
                     hidden_size=self.hidden_size,
                     intermediate_size=self.intermediate_size,
-                    num_attention_heads=self.num_attention_heads,
-                    num_key_value_heads=self.num_key_value_heads,
+                    group=self.tp_group,
+                    num_attention_heads=self.num_attention_heads // tp,
+                    num_key_value_heads=self.local_num_kv_heads,
                     head_dim=self.head_dim,
                     rms_norm_eps=self.rms_norm_eps,
                     attention_bias=self.attention_bias,
@@ -655,7 +674,7 @@ class DFlashDraftModel(nn.Module):
     def kv_spec(self):
         windows = {layer.self_attn.sliding_window for layer in self.layers}
         return DraftKVSpec(
-            self.num_hidden_layers, self.num_key_value_heads, self.head_dim, self.fc.weight.dtype,
+            self.num_hidden_layers, self.local_num_kv_heads, self.head_dim, self.fc.weight.dtype,
             block_size=self.block_size, sliding_window=windows.pop() if len(windows) == 1 else None,
         )
 
@@ -666,20 +685,21 @@ class DFlashDraftModel(nn.Module):
         *,
         device: torch.device,
         dtype: torch.dtype,
+        parallel_context: ParallelContext | None = None,
     ) -> DFlashDraftModel:
         root = Path(model_dir)
         cfg_path = root / "config.json"
         if not cfg_path.is_file():
             raise FileNotFoundError(f"DFlash config.json not found in {root}.")
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        model = cls(cfg, device=device, dtype=dtype)
+        model = cls(cfg, device=device, dtype=dtype, parallel_context=parallel_context)
 
         safetensors_files = sorted(root.glob("*.safetensors"))
         if not safetensors_files:
             raise FileNotFoundError(f"No .safetensors weight files found in {root}.")
         state_dict: dict[str, torch.Tensor] = {}
         for sf in safetensors_files:
-            state_dict.update(load_file(str(sf), device=str(device)))
+            state_dict.update(load_file(str(sf), device="cpu"))
 
         # Official DFlash2 checkpoints store candidate_selector.*_codebook directly
         # without the nn.Embedding '.weight' suffix.
@@ -689,6 +709,24 @@ class DFlashDraftModel(nn.Module):
             if src_key in state_dict and dst_key not in state_dict:
                 state_dict[dst_key] = state_dict.pop(src_key)
 
+        group = model.tp_group
+        kv_parts = min(group.size, model.num_key_value_heads)
+        kv_rank = group.rank // (group.size // kv_parts)
+        for idx in range(model.num_hidden_layers):
+            prefix = f"layers.{idx}."
+            for proj, parts, rank in (("q_proj", group.size, group.rank),
+                                      ("k_proj", kv_parts, kv_rank), ("v_proj", kv_parts, kv_rank)):
+                for suffix in ("weight", "bias") if model.attention_bias else ("weight",):
+                    key = f"{prefix}self_attn.{proj}.{suffix}"
+                    state_dict[key] = state_dict[key].chunk(parts, dim=0)[rank]
+            for name in ("self_attn.o_proj", "mlp.down_proj"):
+                key = f"{prefix}{name}.weight"
+                state_dict[key] = state_dict[key].chunk(group.size, dim=1)[group.rank]
+            gate, up = (
+                state_dict.pop(f"{prefix}mlp.{name}_proj.weight").chunk(group.size, dim=0)[group.rank]
+                for name in ("gate", "up")
+            )
+            state_dict[f"{prefix}mlp.gate_up_proj.weight"] = torch.cat((gate, up))
         missing, unexpected = model.load_state_dict(state_dict, strict=False)
         if missing:
             raise RuntimeError(
@@ -761,7 +799,6 @@ class DFlashDraftModel(nn.Module):
         """Fuse QKV/KV and Gate+Up weights per layer to halve GEMM launch overhead."""
         for layer in self.layers:
             layer.self_attn.fuse_weights()
-            layer.mlp.fuse_weights()
         if all(layer.self_attn._kv_weight is not None for layer in self.layers):
             self._all_layers_kv_weight = torch.cat(
                 [layer.self_attn._kv_weight for layer in self.layers], dim=0,
@@ -808,7 +845,12 @@ class DFlashProposer:
     ) -> None:
         self.draft_model = draft_model
         self.embed_tokens = embed_tokens
-        self.lm_head = lm_head
+        self.local_logits = getattr(lm_head, "forward_local_logits", lm_head)
+        self.vocab_start = getattr(lm_head, "vocab_start_idx", 0)
+        if draft_model.markov_head is not None:
+            draft_model.markov_head.configure_tp_shard(
+                self.vocab_start, self.vocab_start + lm_head.weight.size(0), draft_model.tp_group,
+            )
         self.device = device
         self.block_size = int(draft_model.block_size)
         max_draft_tokens = (
@@ -926,7 +968,7 @@ class DFlashProposer:
         ).reshape(size, self.block_size, -1)
         start_col = 0 if self.draft_model.sample_from_anchor else 1
         draft_hidden = hidden[:, start_col : start_col + count]
-        logits = F.linear(draft_hidden, self.lm_head.weight)
+        logits = self.local_logits(draft_hidden)
         use_conf = self.confidence_scheduler is not None and self.confidence_scheduler.enabled
         model = self.draft_model
         if model.markov_head is not None:
@@ -939,11 +981,15 @@ class DFlashProposer:
         if model.candidate_selector is not None:
             return model.candidate_selector.select_greedy(
                 draft_hidden, logits, anchors, return_confidences=use_conf,
+                tp_group=model.tp_group, vocab_start=self.vocab_start,
             )
         if use_conf:
-            values, indices = logits.topk(min(8, logits.shape[-1]), dim=-1)
+            if logits.is_cuda:
+                values, indices = candidate_topk(logits, 8, self.vocab_start, model.tp_group)
+            else:
+                values, indices = logits.topk(min(8, logits.shape[-1]), dim=-1)
             return indices[..., 0], values.float().softmax(-1)[..., 0]
-        return logits.argmax(dim=-1), None
+        return sharded_argmax(logits, self.vocab_start, model.tp_group), None
 
     def on_verify_commit(
         self,

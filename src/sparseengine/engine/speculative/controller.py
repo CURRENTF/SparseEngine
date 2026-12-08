@@ -32,7 +32,7 @@ class SpeculativeController:
         return int(self.proposer.num_speculative_tokens) + 1
 
     def propose_for_batch(
-        self, seqs: list[Sequence], *, reserved_decode_slots=0,
+        self, seqs: list[Sequence], *, reserved_decode_slots=0, forced_rows=(),
     ) -> GpuSpeculativeProposal | None:
         """Return a proposal for ``seqs`` or ``None`` to bypass to 1-token decode."""
         if not seqs or len(seqs) > self.max_batch_size:
@@ -50,7 +50,7 @@ class SpeculativeController:
             min(width - 1, max(0, seq.max_tokens - seq.num_completion_tokens - 1))
             if (
                 not seq.is_recompute_decode and seq.should_publish_sample
-                and seq.benchmark_forced_token_ids is None
+                and seq.seq_id not in forced_rows and seq.benchmark_forced_token_ids is None
                 and (store is None or store.has_context(seq.seq_id))
             ) else 0
             for seq in seqs

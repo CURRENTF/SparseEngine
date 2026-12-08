@@ -390,3 +390,60 @@ def test_gpu_verify_penalties_match_incremental_torch_with_eos_and_logprobs():
                 assert actual_top is None
             else:
                 assert actual_top == pytest.approx(expected_top, abs=1e-6)
+
+
+def _check_vocab_parallel_heads(rank, rendezvous):
+    import torch.distributed as dist
+    from sparseengine.distributed.parallel_context import ParallelGroup
+    from sparseengine.engine.speculative.dspark_heads import VanillaMarkovHead
+    from sparseengine.engine.speculative.sharded_verify import candidate_topk, sharded_argmax
+
+    torch.cuda.set_device(rank)
+    from datetime import timedelta
+    dist.init_process_group("nccl", rank=rank, world_size=2, init_method=rendezvous,
+                            device_id=torch.device("cuda", rank), timeout=timedelta(seconds=60))
+    try:
+        device = torch.device("cuda", rank)
+        group = ParallelGroup(dist.group.WORLD, (0, 1), rank, 2)
+        torch.manual_seed(389)
+        logits = torch.randn(3, 4, 4096, device=device)
+        start = rank * 2048
+        shard = logits[..., start:start + 2048].contiguous()
+        vals, ids = candidate_topk(shard, 7, start, group)
+        ref_vals, ref_ids = logits.topk(7)
+        torch.testing.assert_close(vals, ref_vals, rtol=0, atol=0)
+        torch.testing.assert_close(ids, ref_ids)
+
+        markov = VanillaMarkovHead(4096, 8).to(device)
+        anchors = torch.tensor([9, 504, 3201], device=device)
+        ref_tokens, ref_embeddings = markov(logits, anchors)
+        markov.configure_tp_shard(start, start + 2048, group)
+        tokens, embeddings = markov(shard, anchors)
+        torch.testing.assert_close(tokens, ref_tokens)
+        torch.testing.assert_close(embeddings, ref_embeddings)
+
+        # Equal maxima in different shards, signed zeros, and an invalid score.
+        logits[0, 0].fill_(-torch.inf)
+        logits[0, 0, 26] = -0.0
+        logits[0, 0, 3091] = 0.0
+        logits[0, 0, 2] = torch.nan
+        shard.copy_(logits[..., start:start + 2048])
+        expected = logits.nan_to_num(nan=-torch.inf).argmax(-1)
+        graph = torch.cuda.CUDAGraph()
+        sharded_argmax(shard, start, group)
+        with torch.cuda.graph(graph):
+            result = sharded_argmax(shard, start, group)
+        graph.replay()
+        try:
+            torch.testing.assert_close(result, expected)
+        finally:
+            graph.reset()  # Release captured NCCL work before destroying the communicator.
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
+def test_tp_vocab_heads_match_unsharded_logits_and_graph_replay(tmp_path):
+    torch.multiprocessing.spawn(
+        _check_vocab_parallel_heads, args=((tmp_path / "nccl").as_uri(),), nprocs=2,
+    )

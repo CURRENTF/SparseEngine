@@ -93,7 +93,15 @@ def _moe_workspace_warmup_token_counts(config: Config) -> tuple[int, ...]:
         max_moe_tokens,
         max(1, int(config.max_decoding_seqs)) * token_replicas,
     )
-    return tuple(dict.fromkeys((decode_tokens, max_moe_tokens)))
+    counts = [decode_tokens, max_moe_tokens]
+    if getattr(config, "resolved_speculative_method", ""):
+        from sparseengine.engine.speculative.confidence_scheduler import build_verify_width_buckets
+        from sparseengine.engine.speculative.verify_runner import verify_batch_buckets
+
+        batches = verify_batch_buckets(min(config.max_decoding_seqs, config.speculative_max_batch_size))
+        widths = build_verify_width_buckets(config.resolved_num_speculative_tokens)
+        counts.extend(batch * width for batch in batches for width in widths)
+    return tuple(dict.fromkeys(counts))
 
 
 class _ThroughputIntervalLogger:
@@ -1851,7 +1859,9 @@ class LLMEngine:
             ):
                 with profiler.record("model_run_call"):
                     try:
-                        outcomes = self.model_runner.call("run_speculative_step", seqs)
+                        # TP replicas receive compact sequence metadata without forced-token histories.
+                        forced_rows = {s.seq_id for s in seqs if s.benchmark_forced_token_ids is not None}
+                        outcomes = self.model_runner.call("run_speculative_step", seqs, forced_rows)
                     except Exception:
                         reclaimed_seq_ids = []
                         for seq in seqs:

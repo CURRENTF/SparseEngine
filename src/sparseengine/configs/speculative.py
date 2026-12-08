@@ -97,8 +97,6 @@ def normalize_speculative(config) -> None:
         raise ValueError(
             "Speculative decoding does not support kv_cache_layout='head_slots'."
         )
-    if getattr(config, "tensor_parallel_size", 1) > 1:
-        raise ValueError("Neural draft models currently require tensor_parallel_size=1.")
     if getattr(config, "attn_dp_size", 1) > 1:
         raise ValueError(
             "Speculative decoding currently requires attn_dp_size=1."

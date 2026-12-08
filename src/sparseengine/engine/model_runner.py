@@ -250,6 +250,7 @@ TP_RPC_STATUS_SYNC_METHODS = PREFIX_CACHE_CONTROL_RPC_METHODS | {
     "reset_after_warmup",
     "run",
     "run_speculative_verify",
+    "run_speculative_step",
     "submit_async",
     "collect_async",
     "retire_async",
@@ -401,6 +402,13 @@ class ModelRunner:
             config.decode_graph_capture_sizes,
             int(config.max_decoding_seqs),
         )
+        max_decode_tokens = _resolve_decode_static_batch_capacity(
+            decode_static_capture_sizes, max_decoding_seqs=config.max_decoding_seqs,
+        )
+        if getattr(config, "resolved_speculative_method", ""):
+            verify_batch = min(config.max_decoding_seqs, config.speculative_max_batch_size)
+            max_decode_tokens = max(max_decode_tokens, verify_batch * (config.resolved_num_speculative_tokens + 1))
+            hf_config.moe_max_num_tokens = max(hf_config.moe_max_num_tokens, max_decode_tokens)
         self.collective_runtime = ParallelCollectiveRuntime(
             self.parallel_context,
             cuda_graph=config.decode_graph,
@@ -415,10 +423,7 @@ class ModelRunner:
                 parallel_context=self.parallel_context,
                 collective_runtime=self.collective_runtime,
                 device=self.device,
-                max_decode_tokens=_resolve_decode_static_batch_capacity(
-                    decode_static_capture_sizes,
-                    max_decoding_seqs=config.max_decoding_seqs,
-                ),
+                max_decode_tokens=max_decode_tokens,
             )
             self.collective_runtime.prepare()
         except BaseException:
@@ -526,6 +531,7 @@ class ModelRunner:
 
             self.dflash_draft_model = DFlashDraftModel.from_pretrained(
                 config.speculative_draft_model,
+                parallel_context=self.parallel_context,
                 device=self.device,
                 dtype=config.hf_config.dtype,
             )
@@ -687,7 +693,7 @@ class ModelRunner:
         self.verify_graph_runner = None
         if getattr(runtime_config, "resolved_speculative_method", ""):
             from sparseengine.engine.speculative.verify_runner import (
-                SpeculativeVerifyGraphRunner,
+                SpeculativeVerifyGraphRunner, verify_batch_buckets,
             )
 
             validate_speculative_verify_model(self.model)
@@ -698,14 +704,7 @@ class ModelRunner:
             # Use compact power-of-two batch buckets for verify graphs so
             # multi-width DSpark capture (e.g. 4 widths) does not allocate
             # 60+ independent CUDA Graph pools at startup.
-            preferred_verify_buckets = (1, 2, 4, 8, 16, 32, 64)
-            verify_capture_sizes = [
-                size for size in preferred_verify_buckets if size <= max_spec_batch
-            ]
-            if max_spec_batch > 0 and max_spec_batch not in verify_capture_sizes:
-                verify_capture_sizes.append(max_spec_batch)
-            if not verify_capture_sizes:
-                verify_capture_sizes = [max(1, max_spec_batch)]
+            verify_capture_sizes = verify_batch_buckets(max_spec_batch)
             verify_width = int(runtime_config.resolved_num_speculative_tokens) + 1
             capture_layers = (
                 self.dflash_proposer.target_layer_ids
@@ -973,6 +972,8 @@ class ModelRunner:
         if self.config.decode_graph and self.decode_graph_runner is not None:
             self.decode_graph_runner.clear_captured_graphs()
             self.platform.synchronize()
+        if getattr(self, "draft_graph_runner", None) is not None:
+            self.draft_graph_runner.clear()
         if getattr(self, "verify_graph_runner", None) is not None:
             self.verify_graph_runner.clear()
             self.platform.synchronize()
@@ -2033,6 +2034,12 @@ class ModelRunner:
                     GpuSpeculativeProposal(scratch_drafts, scratch_counts, scratch_anchors, scratch_pos, width),
                     in_buf, pos_buf,
                 )
+        if self.parallel_context.attn_tp_size > 1:
+            from sparseengine.engine.speculative.sharded_verify import sharded_argmax
+
+            head = self.model.lm_head
+            local = head.weight.new_zeros((1, head.weight.size(0)))
+            sharded_argmax(local, head.vocab_start_idx, self.parallel_context.attn_tp)
         recurrent = self.recurrent_state_manager
         if recurrent is not None and hasattr(recurrent, "verify_rows"):
             from sparseengine.kernels.triton.qwen3_5.gdn_verify_commit import (
@@ -2103,7 +2110,8 @@ class ModelRunner:
         with profiler.record("model_run_verify"):
             ctx = get_context()
             hidden_states = self.model(input_ids, positions)
-            logits = self.model.compute_logits(hidden_states)
+            logits = (self.model.lm_head.forward_local_logits(hidden_states)
+                      if self.parallel_context.attn_tp_size > 1 else self.model.compute_logits(hidden_states))
             captured = (
                 torch.cat(ctx.captured_hidden_states, dim=-1)
                 if ctx.captured_hidden_states
@@ -2112,7 +2120,7 @@ class ModelRunner:
         return logits, (hidden_states if return_hidden_states else None), captured
 
     @cpu_timing.timed
-    def run_speculative_step(self, seqs):
+    def run_speculative_step(self, seqs, forced_rows=()):
         from sparseengine.engine.speculative.protocol import GpuSpeculativeProposal, VerificationOutcome
 
         controller = self.speculative_controller
@@ -2128,7 +2136,9 @@ class ModelRunner:
                 excluded = [seq for seq, capacity in zip(seqs, row_capacities) if capacity == 1]
                 verify_seqs = [seq for seq, capacity in zip(seqs, row_capacities) if capacity != 1]
         tp_sync = self.speculative_tp_sync
-        proposal = controller.propose_for_batch(verify_seqs, reserved_decode_slots=len(excluded))
+        proposal = controller.propose_for_batch(
+            verify_seqs, reserved_decode_slots=len(excluded), forced_rows=forced_rows,
+        )
         if proposal is None:
             return None
         if isinstance(proposal, GpuSpeculativeProposal):
@@ -2174,28 +2184,19 @@ class ModelRunner:
                     use_cuda_graph=bool(self.config.decode_graph),
                     return_hidden_states=return_hidden_states,
                 )
-                outcomes = None
-                if self.parallel_context.attn_tp_rank == 0:
-                    outcomes = verify_speculative_batch(
-                        seqs,
-                        verify_logits,
-                        proposal,
-                        default_eos_token_ids=self.config.eos_token_ids,
-                        tp_sync=self.speculative_tp_sync if isinstance(proposal, GpuSpeculativeProposal) else None,
-                    )
-                    retained_counts = [int(o.retained_kv_slots) for o in outcomes]
-                    accepted_inputs = [
-                        [int(seq.decode_input_token)]
-                        + [int(t) for t in o.emitted_tokens[: int(o.retained_kv_slots) - 1]]
-                        for seq, o in zip(seqs, outcomes)
-                    ]
-                    commit_payload = [retained_counts, accepted_inputs]
-                else:
-                    commit_payload = [None, None]
-
-                if self.parallel_context.attn_tp_size > 1:
-                    commit_payload = self.speculative_tp_sync.broadcast_host(commit_payload)
-                retained_counts, accepted_inputs = commit_payload
+                outcomes = verify_speculative_batch(
+                    seqs,
+                    verify_logits,
+                    proposal,
+                    default_eos_token_ids=self.config.eos_token_ids,
+                    tp_sync=self.speculative_tp_sync if isinstance(proposal, GpuSpeculativeProposal) else None,
+                )
+                retained_counts = [int(o.retained_kv_slots) for o in outcomes]
+                accepted_inputs = [
+                    [int(seq.decode_input_token)]
+                    + [int(t) for t in o.emitted_tokens[: int(o.retained_kv_slots) - 1]]
+                    for seq, o in zip(seqs, outcomes)
+                ]
 
                 def write_accepted_draft(committed_slots):
                     if (

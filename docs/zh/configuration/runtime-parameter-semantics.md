@@ -230,4 +230,4 @@ DFlash、DFlash2 或 DSpark。全注意力草稿可以与目标 KV 共享槽位�
 目标 KV 支持稠密或 FP8 共享槽位，以及 SnapKV、StreamingLLM、PyramidKV、H2O、
 KVzip、R-KV 和 SkipKV 的逐层槽位表。所选注意力算子必须支持当前存储格式和分数
 需求下的多 token 验证。请关闭依赖分数的解码期驱逐。目标模型须为纯文本，前缀缓存
-使用 radix 或禁用，并设置 `attn_dp_size=1`。
+使用 radix 或禁用，并设置 `attn_dp_size=1`。支持张量并行、专家并行及两者组合，MoE 目标模型需要支持多 token 验证的算子。

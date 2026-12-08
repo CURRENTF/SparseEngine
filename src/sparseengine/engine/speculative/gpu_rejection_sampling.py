@@ -1,7 +1,7 @@
 """GPU rejection sampling for a batch of causal verification chains."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -191,9 +191,9 @@ def _publish_outcomes(seqs, logits, tokens, kept, accepted, proposed, facts):
     outcomes = []
     for row, (seq, result) in enumerate(zip(seqs, rows, strict=True)):
         keep, accept, propose, *emitted = result
-        logps = [] if seq.logprobs is None else token_lps[row][:keep]
+        logps = [] if not facts.any_logprobs or seq.logprobs is None else token_lps[row][:keep]
         top = []
-        if seq.logprobs is not None:
+        if facts.any_logprobs and seq.logprobs is not None:
             top = [None] * keep
             if seq.logprobs > 0:
                 top = [
@@ -204,11 +204,43 @@ def _publish_outcomes(seqs, logits, tokens, kept, accepted, proposed, facts):
     return outcomes
 
 
+def _sample_shard_topk(seqs, logits, anchors, drafts, lengths, facts, group, vocab):
+    from sparseengine.kernels.triton.speculative.dflash_sparse_verify import (
+        merge_shard_topk, pack_shard_topk, sparse_chain_speculative_sampling,
+    )
+    from sparseengine.engine.speculative.sharded_verify import gather_shards
+
+    ks = [1 if greedy else seq.top_k for seq, greedy in zip(seqs, facts.greedy, strict=True)]
+    k = max(ks)
+    packed = pack_shard_topk(logits.flatten(0, 1).float().contiguous(),
+                             max_top_k=k, col_offset=group.rank * logits.size(-1))
+    gathered = gather_shards(packed, group).flatten(0, 1)
+    vals, ids = merge_shard_topk(gathered, world=group.size, softcap=0.0, max_top_k=k)
+    candidates = torch.cat((anchors[:, None], drafts), dim=1)
+    uniforms = torch.rand(candidates.shape, device=logits.device)
+    group.broadcast(uniforms)
+    temps = [1.0 if g else seq.temperature for seq, g in zip(seqs, facts.greedy, strict=True)]
+    accepted, bonus = sparse_chain_speculative_sampling(
+        sup_vals=vals, sup_ids=ids, candidates=candidates, lengths=lengths,
+        q_ids=drafts.unsqueeze(-1), q_vals=torch.ones_like(drafts, dtype=torch.float32).unsqueeze(-1),
+        temperatures=logits.new_tensor(temps, dtype=torch.float32),
+        top_ks=logits.new_tensor(ks, dtype=torch.int32), max_top_k=k, vocab_size=vocab,
+        uniform_samples=uniforms[:, :-1], uniform_samples_final=uniforms[:, -1].contiguous(),
+    )
+    tokens = torch.cat((drafts, bonus[:, None]), dim=1)
+    tokens.scatter_(1, accepted.long()[:, None], bonus[:, None])
+    return tokens, accepted
+
+
 def verify_gpu_batch(
     seqs, logits, anchors, drafts, proposed, draft_probs, *, default_eos_token_ids, generator, tp_sync=None,
 ):
     _, width, vocab = logits.shape
     device = logits.device
+    group = tp_sync.group if tp_sync is not None else None
+    parallel = group is not None and group.size > 1
+    if parallel:
+        vocab *= group.size
     facts = SamplingFacts.inspect(seqs, vocab, draft_probs)
     budget = torch.tensor(
         [max(1, seq.max_tokens - seq.num_completion_tokens) for seq in seqs], dtype=torch.int32, device=device,
@@ -219,21 +251,45 @@ def verify_gpu_batch(
     if width > 1:
         first_invalid = torch.where(valid, width - 1, positions).amin(-1)
         lengths = torch.minimum(lengths, first_invalid)
-    if facts.any_penalties:
-        logits = _apply_penalties(seqs, logits, drafts)
-    if facts.all_greedy:
-        tokens = logits.argmax(-1)
-        accepted = lengths
-        if width > 1:
-            first_mismatch = torch.where(drafts == tokens[:, :-1], width - 1, positions).amin(-1)
-            accepted = torch.minimum(accepted, first_mismatch)
+    sharded = parallel and not facts.any_penalties and not facts.any_logprobs
+    sparse_topk = (sharded and not facts.all_greedy and not facts.any_top_p
+                   and not facts.has_explicit_draft_probs
+                   and all(g or 0 < s.top_k <= 64 for s, g in zip(seqs, facts.greedy, strict=True)))
+    gathered = parallel and not (sharded and facts.all_greedy or sparse_topk)
+    if gathered:
+        shards = group.gather(logits.contiguous())
+        if group.rank == 0:
+            logits = torch.cat(shards, dim=-1)
+    if gathered and group.rank != 0:
+        tokens = drafts.new_empty((len(seqs), width))
+        accepted = lengths.new_empty(lengths.shape)
+    elif sparse_topk:
+        tokens, accepted = _sample_shard_topk(
+            seqs, logits, anchors, drafts, lengths, facts, group, vocab,
+        )
     else:
-        target = _target_distributions(seqs, logits, facts)
-        safe_drafts = drafts.clamp(0, vocab - 1)
-        if facts.has_explicit_draft_probs and width > 1:
-            tokens, accepted = _sample_explicit(target, safe_drafts, lengths, draft_probs, generator)
+        if facts.any_penalties:
+            logits = _apply_penalties(seqs, logits, drafts)
+        if facts.all_greedy:
+            if sharded:
+                from sparseengine.engine.speculative.sharded_verify import sharded_argmax
+                tokens = sharded_argmax(logits, group.rank * logits.size(-1), group)
+            else:
+                tokens = logits.argmax(-1)
+            accepted = lengths
+            if width > 1:
+                first_mismatch = torch.where(drafts == tokens[:, :-1], width - 1, positions).amin(-1)
+                accepted = torch.minimum(accepted, first_mismatch)
         else:
-            tokens, accepted = _sample_point_mass(target, anchors, safe_drafts, lengths, generator)
+            target = _target_distributions(seqs, logits, facts)
+            safe_drafts = drafts.clamp(0, vocab - 1)
+            if facts.has_explicit_draft_probs and width > 1:
+                tokens, accepted = _sample_explicit(target, safe_drafts, lengths, draft_probs, generator)
+            else:
+                tokens, accepted = _sample_point_mass(target, anchors, safe_drafts, lengths, generator)
+    if gathered:
+        tokens = tokens.long()
+        group.broadcast(accepted)
     forced = [(row, resolve_forced_completion_token(seq, vocab)) for row, seq in enumerate(seqs)
               if getattr(seq, "benchmark_forced_token_ids", None) is not None]
     if forced:
@@ -241,7 +297,10 @@ def verify_gpu_batch(
         tokens[rows, 0] = values.to(tokens.dtype)
         accepted[rows] = 0
     kept = _clip_eos(seqs, tokens, accepted + 1, default_eos_token_ids)
-    if tp_sync is not None:
+    if parallel:
+        tokens = tokens.long()
         tp_sync.broadcast_accept(tokens, kept)
     accepted = torch.minimum(accepted, kept)
+    if gathered and group.rank != 0 and facts.any_logprobs:
+        facts = replace(facts, any_logprobs=False)
     return _publish_outcomes(seqs, logits, tokens, kept, accepted, proposed, facts)
