@@ -87,25 +87,21 @@ def sharded_argmax(logits, start, group, temperatures=None, noise=None, step=0):
     return keys_to_tokens(gather_shards(keys, group)).reshape(logits.shape[:-1])
 
 
+# Adapted from SGLang (python/sglang/srt/speculative/dflash_candidate_topk.py, Apache-2.0).
 def candidate_topk(logits, k, start, group):
     """Exchange only K values and global token IDs per shard and position."""
     from flashinfer import top_k
 
     flat = logits.reshape(-1, logits.shape[-1]).contiguous()
     local_k = min(k, flat.size(1))
-    values, ids = top_k(flat, local_k, sorted=True, deterministic=True, tie_break=1)
+    values, ids = top_k(flat, local_k, sorted=True, deterministic=True)
     ids = ids + start
     if group is not None and group.size > 1:
         packed = torch.stack((values.float().view(torch.int32), ids.int()), dim=-1)
         gathered = gather_shards(packed, group).transpose(0, 1).reshape(flat.size(0), -1, 2)
         scores = gathered[..., 0].contiguous().view(torch.float32)
-        # Rank-major gather and unstable topk can pick a different tied token
-        # when the same vocabulary is partitioned over a different TP count.
-        by_id = gathered[..., 1].argsort(dim=-1)
-        scores = scores.gather(1, by_id)
-        values, order = scores.sort(dim=-1, descending=True, stable=True)
         count = min(k, scores.size(1))
-        values = values[:, :count]
-        ids = gathered[..., 1].gather(1, by_id.gather(1, order[:, :count])).long()
+        values, order = torch.topk(scores, count, dim=-1)
+        ids = gathered[..., 1].gather(1, order).long()
     shape = (*logits.shape[:-1], values.size(-1))
     return values.to(logits.dtype).reshape(shape), ids.reshape(shape)

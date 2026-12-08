@@ -160,9 +160,9 @@ class Sampler(nn.Module):
             token_ids = None
             top_ks = None
         elif candidate_count < vocab_size:
-            values, token_ids = top_k(logits, candidate_count, sorted=True, deterministic=True, tie_break=1)
+            values, token_ids = top_k(logits, candidate_count, sorted=True, deterministic=True)
         else:
-            values, token_ids = torch.sort(logits, dim=-1, descending=True, stable=True)
+            values, token_ids = torch.sort(logits, dim=-1, descending=True)
         batch_size, width = values.shape
         filter_p = not all_unfiltered and max_top_k is None
         block_size = min(triton.next_power_of_2(width), _NUCLEUS_TILE_SIZE)
@@ -217,7 +217,7 @@ class Sampler(nn.Module):
         logits = logits.float()
         greedy_mask = temperatures <= 1e-10
         safe_temperatures = torch.where(greedy_mask, torch.ones_like(temperatures), temperatures)
-        sampled_logits = (logits - logits.amax(dim=1, keepdim=True)) / safe_temperatures[:, None]
+        sampled_logits = logits.div(safe_temperatures.unsqueeze(dim=1))
 
         if all_unfiltered:
             # The host already owns these sampling parameters; do not read a
@@ -228,14 +228,7 @@ class Sampler(nn.Module):
 
         if max_top_k is not None:
             # Host-selected top-k-only batch; retain per-row truncation.
-            # Use the low word for ascending token-ID tie breaks while retaining
-            # bounded top-k selection on backends without the FlashInfer kernel.
-            bits = (sampled_logits + 0.).contiguous().view(torch.int32)
-            ordered = torch.where(bits < 0, bits ^ 0x7fffffff, bits).long()
-            ids = torch.arange(logits.size(1), device=logits.device)
-            keys = (ordered << 32) | (0xffffffff - ids)
-            indices = keys.topk(max_top_k, dim=-1).indices
-            values = sampled_logits.gather(1, indices)
+            values, indices = torch.topk(sampled_logits, k=max_top_k, dim=-1)
             positions = torch.arange(max_top_k, device=logits.device)
             limits = torch.where(greedy_mask, max_top_k, top_ks)
             values = values.masked_fill(positions[None, :] >= limits[:, None], -torch.inf)
@@ -244,7 +237,7 @@ class Sampler(nn.Module):
             tokens = indices.gather(1, chosen[:, None]).squeeze(1)
             return torch.where(greedy_mask, logits.argmax(-1), tokens)
 
-        sorted_logits, sorted_indices = torch.sort(sampled_logits, dim=-1, descending=True, stable=True)
+        sorted_logits, sorted_indices = torch.sort(sampled_logits, dim=-1, descending=True)
         vocab_size = sorted_logits.shape[-1]
         top_k_limits = torch.where(
             top_ks <= 0,
