@@ -119,6 +119,41 @@ def test_speculative_acceptance_weights_requests_and_proposals_across_batches():
     assert result["draft_acceptance_rate"] == .25
 
 
+@pytest.mark.parametrize("backend", ["sglang-spec", "sparseengine-spec"])
+def test_quality_acceptance_counts_returned_tokens_after_prefill(tmp_path, backend):
+    from benchmark.efficiency.speculative_quality import write_quality_acceptance
+
+    path = tmp_path / "acceptance.json"
+    raw = [{"status": "invalid_input"}]
+    if backend == "sglang-spec":
+        outputs = [
+            dict(output_ids=[1, 2, 3, 4], meta_info=dict(spec_verify_ct=2, spec_num_correct_drafts=3)),
+            dict(output_ids=[5, 6], meta_info=dict(spec_verify_ct=1, spec_num_correct_drafts=0)),
+            dict(output_ids=[7], meta_info={}), dict(output_ids=[], meta_info={}),
+        ]
+    else:
+        path.write_text(json.dumps(dict(verified_sequences=3, total_emitted_tokens=3, avg_accept_len=1)))
+        outputs = [dict(token_ids=ids) for ids in ([1, 2, 3, 4], [5, 6], [7], [])]
+    raw.extend(dict(status="success", output=out) for out in outputs)
+    write_quality_acceptance(tmp_path, backend, raw)
+    result = json.loads(path.read_text())
+    assert result["avg_accept_len"] == (2 if backend == "sglang-spec" else 1)
+    assert result["successful_requests"] == 4
+    assert result["returned_postprefill_tokens"] == 4
+    assert result["returned_postprefill_tokens_per_verify"] == pytest.approx(4 / 3)
+
+
+def test_quality_acceptance_has_no_rate_before_first_verification(tmp_path):
+    from benchmark.efficiency.speculative_quality import write_quality_acceptance
+
+    write_quality_acceptance(tmp_path, "sglang-spec", [
+        dict(status="success", output=dict(output_ids=[1], meta_info={})),
+    ])
+    result = json.loads((tmp_path / "acceptance.json").read_text())
+    assert result["verified_sequences"] == 0
+    assert result["returned_postprefill_tokens_per_verify"] is None
+
+
 @pytest.mark.parametrize("corrupt", [False, True])
 def test_speculative_window_counts_each_rows_emission_and_checks_next_context(corrupt):
     from benchmark.efficiency.metrics import PipelinedDecodeWindow

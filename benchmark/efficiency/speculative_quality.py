@@ -23,6 +23,33 @@ def read_rows(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
+def write_quality_acceptance(folder, backend, raw):
+    """Retain backend counters and expose one output-based cross-engine metric."""
+    path = folder / "acceptance.json"
+    outputs = [row["output"] for row in raw if row["status"] == "success"]
+    if backend == "sglang-spec":
+        lengths = [len(output["output_ids"]) for output in outputs]
+        # SGLang omits speculative counters for requests that finish at prefill.
+        meta = [output["meta_info"] for output, length in zip(outputs, lengths)
+                if length > 1 or "spec_verify_ct" in output["meta_info"]]
+        verified = sum(m["spec_verify_ct"] for m in meta)
+        accepted = sum(m["spec_num_correct_drafts"] for m in meta)
+        counts = dict(verified_sequences=verified, accepted_draft_tokens=accepted,
+                      avg_accept_len=1 + accepted / verified if verified else None)
+    else:
+        if not path.exists():
+            return  # The native worker exited before publishing its final counters.
+        counts = json.loads(path.read_text())
+        verified = counts["verified_sequences"]
+        lengths = [len(output["token_ids"]) for output in outputs]
+    # Count only returned IDs past the first token. This includes bypass output
+    # and excludes verified tokens clipped by EOS or the request length limit.
+    postprefill = sum(max(length - 1, 0) for length in lengths)
+    counts.update(successful_requests=len(outputs), returned_postprefill_tokens=postprefill,
+                  returned_postprefill_tokens_per_verify=postprefill / verified if verified else None)
+    path.write_text(json.dumps(counts))
+
+
 def prepare_inputs(args):
     from transformers import AutoTokenizer
 
@@ -186,12 +213,8 @@ def main():
                error=f"Worker ended with exit code {process.returncode} before publishing result")) for r in data]
         write_rows(folder / "raw.jsonl", raw)
         partial.unlink(missing_ok=True)
-        if args.backend == "sglang-spec":
-            meta = [r["output"]["meta_info"] for r in raw if r["status"] == "success"]
-            n = sum(m["spec_verify_ct"] for m in meta)
-            accepted = sum(m["spec_num_correct_drafts"] for m in meta)
-            (folder / "acceptance.json").write_text(json.dumps(dict(verified_sequences=n, accepted_draft_tokens=accepted,
-                                                        avg_accept_len=1 + accepted / n if n else None)))
+        if args.backend.endswith("-spec"):
+            write_quality_acceptance(folder, args.backend, raw)
         parsed, samples = zip(*(score(row, result) for row, result in zip(data, raw, strict=True)))
         write_rows(folder / "parsed.jsonl", parsed)
         write_rows(folder / "samples.jsonl", samples)
