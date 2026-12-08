@@ -17,6 +17,14 @@ from sparseengine.sampling_params import SamplingParams
 
 
 class SpeculativeRejectionSamplerTest(unittest.TestCase):
+    def test_eos_preserves_device_commit_count_dtype(self):
+        from sparseengine.engine.speculative.gpu_rejection_sampling import _clip_eos
+
+        seqs = [SimpleNamespace(ignore_eos=ignore, eos_token_ids=(5, 7)) for ignore in (False, True)]
+        tokens = torch.tensor([[11, 7, 5], [5, 7, 11]], dtype=torch.long)
+        counts = _clip_eos(seqs, tokens, torch.tensor([3, 3], dtype=torch.int32), ())
+        torch.testing.assert_close(counts, torch.tensor([2, 3], dtype=torch.int32))
+
     def test_greedy_exactness_partial_full_and_zero_accept_with_eos_and_budget(self):
         """Catches greedy divergence, bonus-token drops, and KV-slot accounting bugs."""
         vocab = 32

@@ -209,7 +209,7 @@ def _clip_eos(seqs, tokens, lengths, default_eos_token_ids):
     eos = torch.tensor(
         [(*ids, *([-1] * (max_eos - len(ids)))) for ids in eos_rows], dtype=torch.long, device="cpu",
     ).to(tokens.device, non_blocking=True)
-    positions = torch.arange(1, tokens.size(1) + 1, device=tokens.device)
+    positions = torch.arange(1, tokens.size(1) + 1, device=tokens.device, dtype=lengths.dtype)
     matches = (tokens[:, :, None] == eos[:, None, :]) & (eos[:, None, :] >= 0)
     end = torch.where(matches.any(-1), positions, tokens.size(1)).amin(-1)
     return torch.minimum(lengths, end)
