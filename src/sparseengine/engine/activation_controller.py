@@ -73,7 +73,10 @@ class SkipKVActivationController(ActivationController):
         self._steering_layer = self._normalize_layer(
             int(getattr(config, "skipkv_steering_layer", -1))
         )
-        self._load_steering_vector()
+        self._capture_sentence = bool(config.skipkv_enable_sentence_scoring)
+        self._apply_steering = bool(config.skipkv_enable_activation_steering)
+        if self._apply_steering:
+            self._load_steering_vector()
 
     def _normalize_layer(self, layer_idx: int) -> int:
         num_layers = int(getattr(self.config.hf_config, "num_hidden_layers", 0) or 0)
@@ -145,6 +148,8 @@ class SkipKVActivationController(ActivationController):
                 setter(self._non_execution_token_ids)
 
     def prepare_forward(self, seqs: list[Sequence], is_prefill: bool):
+        if not (self._capture_sentence or self._apply_steering):
+            return
         self._seqs = list(seqs)
         self._is_prefill = bool(is_prefill)
         self._active_real_batch = len(seqs)
@@ -196,7 +201,7 @@ class SkipKVActivationController(ActivationController):
         context,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         del context
-        if self._is_prefill or hidden_states.dim() != 2:
+        if self._is_prefill or hidden_states.dim() != 2 or not (self._capture_sentence or self._apply_steering):
             return hidden_states, residual
 
         hidden_size = int(hidden_states.shape[-1])
@@ -208,7 +213,7 @@ class SkipKVActivationController(ActivationController):
             alpha = self._steering_alpha[: hidden_states.shape[0]].to(dtype=hidden_states.dtype)
             hidden_states = hidden_states + alpha[:, None] * vector[None, :]
 
-        if int(layer_idx) == self._hidden_capture_layer:
+        if self._capture_sentence and int(layer_idx) == self._hidden_capture_layer:
             assert self._hidden_capture is not None
             layer_output = hidden_states if residual is None else hidden_states + residual
             self._hidden_capture[: layer_output.shape[0]].copy_(layer_output.detach())

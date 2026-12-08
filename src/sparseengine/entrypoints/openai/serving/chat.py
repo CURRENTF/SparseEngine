@@ -82,9 +82,9 @@ async def serve_chat_completion(
         request.stream,
         len(request.messages),
         sampling_params.max_tokens,
-        request.temperature,
-        request.top_p,
-        request.top_k,
+        sampling_params.temperature,
+        sampling_params.top_p,
+        sampling_params.top_k,
     )
     stop = _normalize_stop(request.stop)
     try:
@@ -426,7 +426,7 @@ async def _chat_completion_stream(
                 if parser is not None:
                     parser_text = item.get("raw_text", item["text"])
                     deltas = parser.feed(parser_text[raw_text_len:])
-                    deltas.extend(parser.finish())
+                    deltas.extend(parser.finish(truncated=item["finish_reason"] == "length"))
                 else:
                     parser_text = item["text"]
                     suffix = parser_text[visible_text_len:]

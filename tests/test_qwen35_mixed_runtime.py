@@ -3074,3 +3074,30 @@ def test_joint_prefix_budget_includes_shared_draft_kv_slots():
     assert block_cap == manager.config.prefix_cache_max_blocks
     assert manager.config.prefix_recurrent_capacity_bytes == block_cap * 400
     assert kv_allocatable_bytes == block_cap * 400
+
+
+def test_optimistic_verify_drains_before_mixed_snapshot_and_final_token():
+    from sparseengine.engine.runtime_state import RuntimeState
+    from sparseengine.engine.sequence import Sequence
+    from sparseengine.sampling_params import SamplingParams
+
+    seq = Sequence([1, 2, 3], SamplingParams(max_tokens=40))
+    seq.append_token(4)
+    slots = 8
+    manager = SimpleNamespace(
+        verify_row_capacity=lambda s: 32,
+        can_verify_speculative_batch=lambda seqs, w, **kw: len(seqs) * w + kw.get("reserved_decode_slots", 0) <= slots)
+    coordinator = SimpleNamespace(prefix_cache_block_size=16, step_reclaimable_slots=lambda: 0)
+    state = RuntimeState(SimpleNamespace(max_model_len=64), manager, prefix_cache_coordinator=coordinator)
+    assert state.can_submit_speculative_async([seq], 4)
+    slots -= 4
+    assert state.can_submit_speculative_async([seq], 4, inflight_width=4)
+    slots -= 1
+    assert not state.can_submit_speculative_async([seq], 4, inflight_width=4)
+    slots += 1
+    for _ in range(5):
+        seq.append_token(5)
+    assert not state.can_submit_speculative_async([seq], 4, inflight_width=4)
+    state.prefix_cache_coordinator = None
+    seq.max_tokens = seq.num_completion_tokens + 8
+    assert not state.can_submit_speculative_async([seq], 4, inflight_width=4)

@@ -130,6 +130,10 @@ def debug_sparse_state_summary(runner) -> dict[str, object]:
         },
         "state": state,
         "decode_graph": graph_summary,
+        "verify_graph": {
+            key: getattr(getattr(runner, "verify_graph_runner", None), key, 0)
+            for key in ("capture_count", "replay_count", "eager_count")
+        },
         "last_logits": (
             _debug_tensor_summary(runner.debug_last_logits)
             if hasattr(runner, "debug_last_logits")

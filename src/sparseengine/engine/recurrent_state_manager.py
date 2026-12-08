@@ -190,7 +190,6 @@ class RecurrentStateManager(VerifyParticipant):
         self.verify_k = conv.new_empty((*prefix, key_heads, key_dim), dtype=torch.float32)
         self.verify_g = conv.new_empty((*prefix, value_heads), dtype=torch.float32)
         self.verify_raw_conv = conv.new_empty((*prefix, conv.shape[-2]))
-        self.verify_work_conv = conv.new_empty((max_batch, *conv.shape[2:]))
         self.verify_conv_indices = torch.arange(max_batch, dtype=torch.int32, device=self.device)
         self.verify_has_initial = torch.ones(max_batch, dtype=torch.bool, device=self.device)
         pin_memory = self.device.type != "cpu" and platforms.current_platform.supports_pin_memory()
@@ -202,7 +201,7 @@ class RecurrentStateManager(VerifyParticipant):
         if not hasattr(self, "verify_rows"):
             return 0
         tensors = (
-            self.verify_u, self.verify_k, self.verify_g, self.verify_raw_conv, self.verify_work_conv,
+            self.verify_u, self.verify_k, self.verify_g, self.verify_raw_conv,
             self.verify_rows, self.verify_conv_indices, self.verify_has_initial, *self.verify_cu.values(),
         )
         return sum(t.numel() * t.element_size() for t in tensors)
@@ -222,10 +221,12 @@ class RecurrentStateManager(VerifyParticipant):
                 for idx in self.layer_buffers:
                     self._materialize_pending_prefix_layer(seq.seq_id, idx)
         rows += [self.scratch_row] * (graph_batch_size - len(seqs))
-        rows_np = self._verify_rows_host.numpy()
+        allocator = getattr(self, "_step_host_allocator", None)
+        host = self._verify_rows_host if allocator is None else allocator.acquire_host_tensor(self._verify_rows_host)
+        rows_np = host.numpy()
         rows_np[:graph_batch_size] = rows
         self.verify_rows[:graph_batch_size].copy_(
-            self._verify_rows_host[:graph_batch_size],
+            host[:graph_batch_size],
             non_blocking=self._verify_rows_host.is_pinned(),
         )
         key = graph_batch_size, verify_width
@@ -237,7 +238,7 @@ class RecurrentStateManager(VerifyParticipant):
         local = self.layer_idx_to_local[idx]
         return (
             self.layer_buffers[idx], self.verify_rows[:batch], self.verify_cu[batch, width],
-            self.verify_work_conv[:batch], self.verify_raw_conv[local, :batch, :width],
+            self.verify_raw_conv[local, :batch, :width],
             (self.verify_u[local], self.verify_k[local], self.verify_g[local]),
         )
 

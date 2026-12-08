@@ -259,6 +259,40 @@ class RuntimeState:
             budget["reserved_decode_slots"] = reserved_decode_slots
         return self.cache_manager.can_verify_speculative_batch(seqs, verify_width, **budget)
 
+    def can_submit_speculative_async(self, seqs, width, *, inflight_width=0):
+        # Cache managers already count the predecessor's optimistic slots.
+        if not self.can_verify_speculative_batch(seqs, width):
+            return False
+        total_width = inflight_width + width
+        block = self.prefix_cache_coordinator.prefix_cache_block_size if self.prefix_cache_coordinator else 0
+        minimum_remaining = total_width + 1 if inflight_width else 2
+        return all(self.cache_manager.verify_row_capacity(seq) >= width
+                   and self.config.max_model_len - seq.decode_input_position >= total_width
+                   and seq.max_tokens - seq.num_completion_tokens >= minimum_remaining
+                   and (not block or seq.decode_input_position % block + total_width < block)
+                   for seq in seqs)
+
+    def commit_verify_recurrent_device(self, seqs, counts):
+        if self.recurrent_state_manager is not None:
+            self.recurrent_state_manager.commit_verify(seqs, counts)
+
+    def detach_device_verify(self):
+        batch = self._verify_batch
+        allocation = self.cache_manager.detach_verify_allocation()
+        self._verify_batch = None
+        return batch, allocation
+
+    def shift_detached_device_verify(self, record, shortfall):
+        batch, allocation = record
+        return batch, self.cache_manager.shift_detached_verify_allocation(allocation, shortfall)
+
+    def resume_device_verify(self, record):
+        batch, allocation = record
+        if self._verify_batch is not None:
+            raise RuntimeError("Cannot resume verify over an active transaction.")
+        self.cache_manager.resume_verify_allocation(allocation)
+        self._verify_batch = batch
+
     def verify_row_capacity(self, seq):
         logical = int(self.config.max_model_len) - seq.decode_input_position
         physical = self.cache_manager.verify_row_capacity(seq)
@@ -302,7 +336,8 @@ class RuntimeState:
     def prepare_verify_graph_in(self, **inputs):
         self.cache_manager.prepare_verify_graph_in(**inputs)
 
-    def commit_verify_step(self, seqs, retained_counts, accepted_input_tokens, *, write_draft=None):
+    def commit_verify_step(self, seqs, retained_counts, accepted_input_tokens, *, write_draft=None,
+                           device_committed=False, preserve_next_slots=False, next_inflight_width=0, discarded=()):
         if self._verify_batch is None:
             raise RuntimeError("No pending verify transaction.")
         ids, width = self._verify_batch
@@ -311,10 +346,15 @@ class RuntimeState:
         for count, tokens in zip(retained_counts, accepted_input_tokens, strict=True):
             if not 1 <= count <= width or len(tokens) != count:
                 raise ValueError("Accepted inputs must match the retained verify span.")
-        slots = self.cache_manager.commit_verify_step(seqs, retained_counts, accepted_input_tokens)
+        slots = self.cache_manager.commit_verify_step(
+            seqs, retained_counts, accepted_input_tokens,
+            **({"preserve_next_slots": preserve_next_slots, "next_inflight_width": next_inflight_width}
+               if preserve_next_slots or next_inflight_width else {}),
+            **({"discarded": discarded} if discarded else {}),
+        )
         recurrent = self.recurrent_state_manager
         coordinator = self.prefix_cache_coordinator
-        if recurrent is not None and coordinator is None:
+        if recurrent is not None and coordinator is None and not device_committed:
             recurrent.commit_verify(seqs, retained_counts)
         # Request cleanup discards pending blocks on failure. Publish only once
         # both the target and its slot-aligned draft payload are usable.
@@ -322,8 +362,9 @@ class RuntimeState:
             write_draft(slots)
         if coordinator is not None:
             try:
-                if recurrent is None:
-                    coordinator.record_verify_tokens(seqs, accepted_input_tokens)
+                if recurrent is None or device_committed:
+                    live = [(s, t) for s, t in zip(seqs, accepted_input_tokens, strict=True) if s.seq_id not in discarded]
+                    coordinator.record_verify_tokens([s for s, _ in live], [t for _, t in live])
                 else:
                     self._commit_mixed_verify(seqs, retained_counts, accepted_input_tokens, recurrent, coordinator)
                 coordinator.commit_pending_blocks(seqs)

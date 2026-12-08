@@ -34,6 +34,12 @@ class ParallelGroup:
             dist.all_reduce(tensor, op=op, group=self.process_group)
         return tensor
 
+    def all_gather_into_tensor(self, output: torch.Tensor, local: torch.Tensor) -> None:
+        if self.size == 1:
+            output.view_as(local).copy_(local)
+        else:
+            dist.all_gather_into_tensor(output, local, group=self.process_group)
+
     def broadcast(self, tensor: torch.Tensor, *, src_rank: int = 0) -> torch.Tensor:
         if not 0 <= src_rank < self.size:
             raise ValueError(

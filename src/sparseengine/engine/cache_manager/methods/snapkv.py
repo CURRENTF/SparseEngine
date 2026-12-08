@@ -125,6 +125,9 @@ class SnapKVCacheManager(CacheManager):
         allocation_budget_bytes: int | None = None,
     ):
         self._decode_query_cache_enabled = self._needs_decode_query_cache(config)
+        if self._decode_query_cache_enabled and getattr(config, "resolved_speculative_method", ""):
+            raise ValueError("Multi-token verify requires static KV retention. Increase "
+                             "decode_eviction_interval beyond the maximum request length.")
         super().__init__(
             config,
             parallel_context,
@@ -807,7 +810,7 @@ class SnapKVCacheManager(CacheManager):
                 trigger_len = int(budget) + int(
                     getattr(self.config, "decode_eviction_interval", 1024)
                 )
-            elif method in ("rkv", "skipkv"):
+            elif method == "skipkv" or (method == "rkv" and getattr(self.config, "rkv_decode_eviction", True)):
                 budget = (
                     int(self.config.sink_keep_tokens)
                     + int(self.config.decode_keep_tokens)
@@ -3960,6 +3963,8 @@ class SnapKVCacheManager(CacheManager):
             verify_width,
         )
 
+        host_layer_context_lens = self.acquire_step_host_buffer(host_layer_context_lens)
+        host_layer_req_indices = self.acquire_step_host_buffer(host_layer_req_indices)
         host_ctx_np = host_layer_context_lens.numpy()
         host_req_np = host_layer_req_indices.numpy()
         for layer_id in layer_ids:
@@ -3999,6 +4004,10 @@ class SnapKVCacheManager(CacheManager):
         layer_req_indices.copy_(host_layer_req_indices, non_blocking=non_blocking)
         context_lens.copy_(host_context_lens, non_blocking=non_blocking)
         req_indices.copy_(host_req_indices, non_blocking=non_blocking)
+        if isinstance(draft_tokens_batch, GpuSpeculativeProposal) and draft_tokens_batch.previous_shortfall is not None:
+            correction = draft_tokens_batch.previous_shortfall
+            context_lens[:real_batch_size].sub_(correction)
+            layer_context_lens[:, :real_batch_size].sub_(correction)
         active_mask.copy_(host_active_mask, non_blocking=non_blocking)
         slot_mapping.copy_(layer_slot_mapping[first_layer])
         self._decode_query_active_mask = active_mask
@@ -4042,12 +4051,27 @@ class SnapKVCacheManager(CacheManager):
             active_mask, verify_width,
         )
 
+    def detach_verify_allocation(self):
+        allocation = self._pending_verify_allocation
+        self._pending_verify_allocation = None
+        return allocation
+
+    def shift_detached_verify_allocation(self, allocation, shortfall):
+        layers, rows, old, slots, width = allocation
+        return layers, rows, {layer: old[layer] - shortfall for layer in layers}, slots, width
+
+    def resume_verify_allocation(self, allocation):
+        if self._pending_verify_allocation is not None:
+            raise RuntimeError("A speculative slot reservation is already active.")
+        self._pending_verify_allocation = allocation
+
     @torch.no_grad()
     def commit_verify_step(
         self,
         seqs: list[Sequence],
         retained_counts: list[int],
         accepted_input_tokens: list[list[int]],
+        *, preserve_next_slots: bool = False, next_inflight_width: int = 0, discarded=(),
     ) -> None:
         """Retain accepted per-layer sparse KV slots and recycle rejected slots."""
         del accepted_input_tokens
@@ -4057,6 +4081,8 @@ class SnapKVCacheManager(CacheManager):
         layer_ids, layer_rows, layer_old_lens, allocated, width = pending
         if len(retained_counts) != len(seqs) or not all(1 <= k <= width for k in retained_counts):
             raise ValueError("Invalid retained counts for the sparse verify allocation.")
+        if next_inflight_width < 0 or preserve_next_slots != (next_inflight_width > 0):
+            raise ValueError("Preserving successor slots requires its positive verify width.")
         rejected = [i * width + j for i, keep in enumerate(retained_counts) for j in range(keep, width)]
         indices = torch.tensor(rejected, device=self.device, dtype=torch.long) if rejected else None
         for layer in layer_ids:
@@ -4068,9 +4094,10 @@ class SnapKVCacheManager(CacheManager):
                                    out=self.free_slots_stack[layer][ptr:ptr + len(rejected)])
                 table = self.buffer_req_to_token_slots[layer]
                 for row, start, keep in zip(rows, old_lens, retained_counts):
-                    if keep < width:
-                        table[row, start + keep:start + width] = 0
-            self.row_seq_lens[layer][rows] = old_lens + retained_counts
+                    end = start + keep + next_inflight_width
+                    if end < start + width:
+                        table[row, end:start + width] = 0
+            self.row_seq_lens[layer][rows] = old_lens + retained_counts + next_inflight_width
         for layer in layer_ids:
             self._num_free_slots[layer] += len(rejected)
         self._pending_verify_allocation = None

@@ -22,6 +22,8 @@ Prefill 保持串行；已有的 shared expert 融合路径继续使用融合。
 该优化自动启用，独立于 `async_scheduling`。支持的 decode CUDA Graph 会捕获分支依赖，
 不改变请求调度，以及各模型的门控、归一化和规约顺序。
 
+聊天补全和 Responses 接口从模型的 `generation_config.json` 读取请求中省略的 `temperature`、`top_p`、`top_k` 和 `repetition_penalty`。请求显式传入的值优先，包括用于贪心解码的 `temperature=0` 和关闭 top-k 截断的 `top_k=0`。模型文件未声明的字段使用接口默认值。
+
 ## 调度与 Token 预算
 
 | 参数 | 类型 | 默认值 | 说明 |
@@ -226,6 +228,12 @@ R-KV 要求 `rkv_similarity_threshold=0.5` 和 `rkv_recent_similar_keep=1`。
 DFlash、DFlash2 或 DSpark。全注意力草稿可以与目标 KV 共享槽位。滑动窗口草稿和
 逐层压缩 KV 的目标模型使用有界的请求级环形缓存。`speculative_draft_window_size`
 可显式限制草稿上下文。滑动窗口检查点自身的窗口大小是上限。
+默认按检查点的块宽验证。设置 `speculative_confidence_scheduling=True` 后，调度器可根据草稿置信度缩短验证块。
+R-KV 默认在解码时淘汰 KV。使用投机验证时，请设置 `rkv_decode_eviction=False`，保留完整的解码历史。
+PyramidKV 和 SkipKV 启用依赖分数的驱逐时，最小逐层保留预算加驱逐间隔必须大于最大请求长度。
+SkipKV 还要求设置 `skipkv_enable_sentence_scoring=False` 和 `skipkv_enable_activation_steering=False`。
 
-投机解码要求目标注意力算子支持多 token 验证。FP8 KV 存储以及需要输出注意力分数的
-OmniKV、SkipKV 路径目前缺少对应算子。R-KV 仅在配置的上下文范围内不会触发解码压缩时支持验证。
+目标 KV 支持稠密或 FP8 共享槽位，以及 SnapKV、StreamingLLM、PyramidKV、H2O、
+KVzip、R-KV 和 SkipKV 的逐层槽位表。所选注意力算子必须支持当前存储格式和分数
+需求下的多 token 验证。请关闭依赖分数的解码期驱逐。目标模型须为纯文本，前缀缓存
+使用 radix 或禁用，并设置 `attn_dp_size=1`。支持张量并行、专家并行及两者组合，MoE 目标模型需要支持多 token 验证的算子。

@@ -49,6 +49,26 @@ class ConfidenceScheduler:
         self.min_survival_threshold = float(min_survival_threshold)
         self.ridge_tokens = int(ridge_tokens)
         self.compute_slope = float(compute_slope)
+        self.published_width = None
+        self.decision_stream = None
+        self._decision_hosts = None
+        self._decision_slot = 0
+        self._last_width = None
+        self._device_widths = None
+
+    def prepare_device(self, device):
+        self._device_widths = torch.tensor(self.available_widths, dtype=torch.int32, device=device)
+        if device.type == "cuda" and self.enabled and len(self.available_widths) > 1:
+            self._decision_hosts = torch.empty((2, 1), device="cpu", dtype=torch.int32, pin_memory=True)
+
+    def reset_device_decision(self):
+        self.published_width = None
+        self._last_width = None
+
+    def retire_device_decision(self, decision):
+        if decision is not None:
+            host, _ = decision
+            self._last_width = int(host[0])
 
     def _step_cost(self, batch_size: int, width: int) -> float:
         total_tokens = int(batch_size) * int(width)
@@ -215,7 +235,8 @@ class ConfidenceScheduler:
             ),
         )
 
-    def schedule_gpu(self, counts, confidences, max_draft_tokens, *, max_allowed_width=None):
+    def schedule_gpu(self, counts, confidences, max_draft_tokens, *, max_allowed_width=None,
+                     lagged=False, use_retired_decision=False):
         """Select the same width from survival curves without reading draft tokens."""
         widths_cpu = self.available_widths
         if max_allowed_width is not None:
@@ -238,11 +259,11 @@ class ConfidenceScheduler:
             eligible &= survival >= self.min_survival_threshold
             counts = eligible.sum(-1, dtype=torch.int32)
         survival = torch.where(eligible, survival, 0.0).sum(0)
-        widths = torch.tensor(widths_cpu, dtype=torch.int32, device=device)
-        costs = torch.tensor(
-            [self._step_cost(batch_size, width) for width in widths_cpu],
-            dtype=torch.float64, device=device,
-        )
+        if self._device_widths is None:
+            self.prepare_device(device)
+        widths = self._device_widths[:len(widths_cpu)]
+        excess = (batch_size * widths - self.ridge_tokens).clamp_min(0)
+        costs = 1.0 + self.compute_slope * excess.double()
         expected = batch_size + (survival * (positions < widths[:, None] - 1)).sum(-1)
         max_count = counts.max()
         previous_limits = torch.cat((widths.new_zeros(1), widths[:-1] - 1))
@@ -252,7 +273,30 @@ class ConfidenceScheduler:
         allowed = max_count > 0
         if batch_size >= 4:
             allowed = allowed & (scores.gather(0, best) / batch_size >= 1.05)
-        width = int(torch.where(allowed, selected, 0).item())
+        decision = torch.where(allowed, selected, 0)
+        if lagged:
+            previous = self.published_width
+            if previous is not None and not use_retired_decision:
+                last, ready = previous
+                if ready.query():
+                    self._last_width = int(last[0])
+            self._decision_slot ^= 1
+            host = self._decision_hosts[self._decision_slot]
+            stream = self.decision_stream or torch.cuda.current_stream(device)
+            stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(stream):
+                host.copy_(decision, non_blocking=True)
+                decision.record_stream(stream)
+                self.published_width = host, stream.record_event()
+            width = widths_cpu[-1]
+            if self._last_width is not None:
+                width = max((w for w in widths_cpu if w <= self._last_width), default=0)
+            if width == 0 and use_retired_decision:
+                # This proposal will not produce a retirement. Let the next
+                # submission start with the widest admissible bucket again.
+                self._last_width = None
+        else:
+            width = int(decision.item())
         return counts.clamp_max(max(0, width - 1)), width
 
 

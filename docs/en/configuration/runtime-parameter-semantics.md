@@ -24,6 +24,8 @@ This optimization is automatic and independent of `async_scheduling`. Supported
 decode CUDA Graphs capture the branch dependencies. Request scheduling and each
 model's gating, normalization, and reduction order are preserved.
 
+The chat completions and Responses APIs resolve omitted `temperature`, `top_p`, `top_k`, and `repetition_penalty` from the model’s `generation_config.json`. Explicit request values take precedence, including `temperature=0` for greedy decoding and `top_k=0` for unrestricted sampling. Fields absent from the checkpoint use the API defaults.
+
 ## Scheduling and Token Budgets
 
 | Parameter | Type | Default | Description |
@@ -248,8 +250,20 @@ drafts can share target KV slot IDs. Sliding-window drafts and per-layer
 compacted targets use a bounded per-request ring. Set
 `speculative_draft_window_size` to bound draft context explicitly. A
 checkpoint's native sliding window remains its upper limit.
+Verification uses the checkpoint block width by default. Set
+`speculative_confidence_scheduling=True` to let the scheduler shorten blocks
+using draft confidence.
+R-KV uses decode-time eviction by default. Set `rkv_decode_eviction=False`
+to retain the full decode history for speculative verification. For PyramidKV
+and SkipKV, the smallest per-layer retention budget plus the decode eviction
+interval must exceed the maximum request length when score-based eviction is
+enabled. SkipKV also requires `skipkv_enable_sentence_scoring=False` and
+`skipkv_enable_activation_steering=False`.
 
-Speculation requires a target attention provider that supports multi-token
-verification. FP8 KV storage and the score-producing OmniKV and SkipKV
-paths currently lack such a provider. R-KV supports verification only when
-decode-time compression cannot occur within the configured context range.
+Supported target KV layouts are dense or FP8 shared slots and per-layer
+tables for SnapKV, StreamingLLM, PyramidKV, H2O, KVzip, R-KV and SkipKV.
+The selected attention provider must support multi-token verification for the
+configured storage and score requirements. Disable decode-time score-based
+eviction. Use radix or disabled prefix caching with text-only targets and
+`attn_dp_size=1`. Tensor parallelism, expert parallelism and their combination are supported
+when the target MoE provider supports multi-token verification.

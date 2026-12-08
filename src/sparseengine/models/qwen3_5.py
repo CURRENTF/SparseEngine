@@ -760,15 +760,15 @@ class Qwen35LinearAttention(nn.Module):
     def _verify_gdn(self, mixed_qkv, z, b, a, context, manager):
         width = context.verify_width
         batch = mixed_qkv.shape[0] // width
-        buffers, rows, cu, work, raw_conv, tuples = manager.get_verify_layer_buffers(
+        buffers, rows, cu, raw_conv, tuples = manager.get_verify_layer_buffers(
             context.now_layer_idx, batch, width,
         )
         raw_conv.copy_(mixed_qkv.unflatten(0, (batch, width)))
-        torch.index_select(buffers["conv_state"], 0, rows, out=work)
         post = self.gated_delta_rule_op.run_prefill_conv(
             mixed_qkv=mixed_qkv, weight=self.conv1d.weight, bias=self.conv1d.bias,
-            query_start_loc=cu, cache_indices=manager.verify_conv_indices[:batch],
-            has_initial_state=manager.verify_has_initial[:batch], conv_states=work, activation=self.activation,
+            query_start_loc=cu, cache_indices=rows, conv_states=buffers["conv_state"],
+            has_initial_state=manager.verify_has_initial[:batch], activation=self.activation,
+            write_state=False, pad_slot_id=None,
         )
         q, k, v = post.split((self.tp_key_dim, self.tp_key_dim, self.tp_value_dim), dim=-1)
         output = self.gated_delta_rule_op.run_verify(

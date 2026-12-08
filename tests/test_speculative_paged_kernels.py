@@ -100,31 +100,6 @@ def test_sparse_verify_publication_preserves_padding_and_layer_mapping():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_native_mtp_paged_latents_match_absorbed_attention():
-    from types import SimpleNamespace
-    from sparseengine.kernels.external.sgl.fa3 import SglFa3DecodeKernel, sgl_fa3_device_support
-    from sparseengine.operators.mla_attention import MlaSglFa3Provider
-
-    if torch.cuda.get_device_capability(0) != (9, 0) or not sgl_fa3_device_support(0)[0]:
-        pytest.skip("requires Hopper MLA FA3")
-    torch.manual_seed(39)
-    device = torch.device("cuda:0")
-    scale, rank = 192 ** -0.5, 512
-    cache = torch.randn(64, 576, device=device, dtype=torch.bfloat16)
-    q = torch.randn(2, 20, 576, device=device, dtype=torch.bfloat16)
-    slots = torch.randperm(64, device=device).int().view(2, 32)
-    rows = torch.tensor([1, 0], device=device, dtype=torch.int32)
-    lengths = torch.tensor([21, 13], device=device, dtype=torch.int32)
-    provider = SimpleNamespace(fa3=SglFa3DecodeKernel(device=device, max_batch_size=2, softmax_scale=scale))
-    out = MlaSglFa3Provider.run_draft_latent(provider, q, cache, slots, rows, lengths, rank)
-    for i, (row, length) in enumerate(zip(rows.tolist(), lengths.tolist())):
-        keys = cache[slots[row, :length].long()].float()
-        scores = q[i].float() @ keys.T * scale
-        torch.testing.assert_close(out[i].float(), scores.softmax(-1) @ keys[:, :rank],
-                                   rtol=.02, atol=.008)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_dflash_grouped_conv_and_selector_match_independent_torch():
     from sparseengine.kernels.triton.speculative.dflash_ops import dflash_grouped_conv, selector_walk_triton
 
@@ -364,6 +339,180 @@ def test_gpu_speculative_filters_match_reference_without_host_sync():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("vocab", [4096, 65536])
+def test_target_distributions_match_fp64_reference(vocab):
+    from sparseengine.engine.sequence import Sequence
+    from sparseengine.engine.speculative.gpu_rejection_sampling import SamplingFacts, _target_distributions
+    from sparseengine.sampling_params import SamplingParams
+
+    settings = [(0., 0, 1.), (.7, 20, 1.), (.7, 0, .9), (.7, 40, .9), (1e-4, 0, 1.)]
+    seqs = [Sequence([0], SamplingParams(temperature=t, top_k=k, top_p=p)) for t, k, p in settings]
+    logits = torch.randn(len(seqs), 2, vocab, generator=torch.Generator().manual_seed(83))
+    logits[-1, :, 7] = 1e4
+    logits[-1, :, 9] = 1e4
+    cuda_logits = logits.cuda()
+    actual = _target_distributions(seqs, cuda_logits, SamplingFacts.inspect(seqs, vocab, None))
+    torch.testing.assert_close(actual.sum(-1), torch.ones_like(actual[..., 0]), rtol=0, atol=1e-5)
+    assert torch.isfinite(actual).all()
+
+    for actual_row, row, (temp, k, p) in zip(actual, logits.double(), settings, strict=True):
+        if temp == 0:
+            expected = torch.zeros_like(row).scatter_(1, row.argmax(-1, keepdim=True), 1.)
+        else:
+            values, ids = row.sort(descending=True)
+            if k:
+                values[:, k:] = -torch.inf
+            probs = (values / temp).softmax(-1)
+            if p < 1:
+                prefix = torch.nn.functional.pad(probs.cumsum(-1)[:, :-1], (1, 0))
+                probs.masked_fill_(prefix >= p, 0.)
+                probs /= probs.sum(-1, keepdim=True)
+            expected = torch.zeros_like(probs).scatter_(1, ids, probs)
+        torch.testing.assert_close(actual_row.cpu().double(), expected, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_ring_verify_slots_can_be_queued_without_host_synchronization():
+    from types import SimpleNamespace
+
+    from sparseengine.engine.cache_manager.draft_kv import DraftKVSpec, RingDraftKVStore
+
+    store = RingDraftKVStore(DraftKVSpec(1, 1, 1, torch.float32, block_size=4), 2, 4)
+    store.bind_to_cache_manager(SimpleNamespace(device=torch.device("cuda")))
+    positions = torch.tensor([[0, 1], [10, 11]], dtype=torch.int32, device="cuda")
+    counts = torch.tensor([2, 1], dtype=torch.int32, device="cuda")
+    seqs = [SimpleNamespace(seq_id=13), SimpleNamespace(seq_id=19)]
+    previous = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        slots = store.device_verify_slots(seqs, positions, counts)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
+    rows = list(reversed(store.free_rows))
+    expected = 1 + torch.tensor(rows)[:, None] * store.ring_cap + positions.cpu()
+    torch.testing.assert_close(slots.cpu().long(), expected.long())
+    assert not store.rows
+
+
+@pytest.mark.parametrize("sparse_method", ["", "snapkv"], ids=["shared", "ring"])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_speculative_steady_state_does_not_allocate_pinned_host_memory(tmp_path, monkeypatch, sparse_method):
+    import json
+    import socket
+    from safetensors.torch import save_file
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast, Qwen3Config
+
+    from sparseengine import LLM, SamplingParams
+    from sparseengine.engine.async_scheduling.execution import AsyncExecution
+    from sparseengine.kernels.external.sgl.fa3 import sgl_fa3_device_support
+
+    if not sgl_fa3_device_support(0)[0]:
+        pytest.skip("requires paged FA3")
+    target_path, draft_path = tmp_path / "target", tmp_path / "draft"
+    draft_path.mkdir()
+    draft = _synthetic_dflash(torch.device("cpu"), "dflash")
+    config = draft.raw_config
+    config.update(architectures=["DFlashDraftModel"])
+    config["dflash_config"]["target_layer_ids"] = [0, 1]
+    (draft_path / "config.json").write_text(json.dumps(config))
+    weights = dict(draft.state_dict())
+    for layer in range(draft.num_hidden_layers):
+        prefix = f"layers.{layer}.mlp."
+        gate, up = weights.pop(prefix + "gate_up_proj.weight").chunk(2)
+        weights[prefix + "gate_proj.weight"] = gate.clone()
+        weights[prefix + "up_proj.weight"] = up.clone()
+    save_file(weights, str(draft_path / "model.safetensors"))
+    target_config = Qwen3Config(
+        vocab_size=96, hidden_size=256, intermediate_size=384, num_hidden_layers=2,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=128, max_position_embeddings=256,
+        eos_token_id=95, dtype="bfloat16",
+    )
+    target_config.save_pretrained(target_path)
+    override = tmp_path / "tiny.json"
+    override.write_text(json.dumps({
+        field: getattr(target_config, field)
+        for field in ("num_hidden_layers", "hidden_size", "intermediate_size")
+    }))
+    tokenizer = Tokenizer(WordLevel({str(i): i for i in range(96)}, unk_token="0"))
+    PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token="0", eos_token="95").save_pretrained(target_path)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    monkeypatch.setenv("SPARSEENGINE_MASTER_PORT", str(port))
+
+    engine = LLM(
+        str(target_path), tiny_random=True, tiny_random_config=str(override), speculative_method="auto",
+        speculative_draft_model=str(draft_path), async_scheduling=True, async_max_inflight=2,
+        enable_prefix_caching=False, sparse_method=sparse_method,
+        max_model_len=192, max_num_batched_tokens=192, max_decoding_seqs=1, max_num_seqs_in_batch=1,
+        max_num_seqs_in_gpu=1, speculative_max_batch_size=1, gpu_memory_utilization=0.05,
+        decode_graph=True, decode_graph_capture_sizes=[1],
+    )
+    try:
+        engine.admit_request([7, 8, 9, 10], SamplingParams(
+            temperature=0., max_tokens=160, eos_token_ids=(94, 95),
+        ))
+        submit = AsyncExecution.submit_speculative
+        submissions = []
+
+        def guarded_submit(self, *args):
+            previous = torch.cuda.get_sync_debug_mode()
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                result = submit(self, *args)
+            finally:
+                torch.cuda.set_sync_debug_mode(previous)
+            submissions.append(result)
+            return result
+
+        monkeypatch.setattr(AsyncExecution, "submit_speculative", guarded_submit)
+        engine.step()  # prefill
+        engine.step()
+        overlap = engine._async_scheduler
+        execution = engine.model_runner._async_execution
+        predecessor = overlap.pending[0]
+        verify = engine.model_runner.verify_graph_runner
+        original = verify.run
+        free_before = engine.model_runner.cache_manager.num_free_slots
+
+        def fail_after_reservation(*args, **kwargs):
+            original(*args, **kwargs)
+            raise RuntimeError("injected successor failure")
+
+        with monkeypatch.context() as failure:
+            failure.setattr(verify, "run", fail_after_reservation)
+            with pytest.raises(RuntimeError, match="injected successor failure"):
+                engine.step()
+        assert list(overlap.pending) == [predecessor]
+        assert list(execution.results) == [predecessor.ticket]
+        assert engine.model_runner.cache_manager.num_free_slots == free_before
+        engine.step()  # warm both in-flight staging buffers
+        engine.step()  # the failed ticket's uploads have now retired
+        assert submissions
+        submissions.clear()
+        pinned_allocations = []
+
+        def count_pinned(factory):
+            def call(*args, **kwargs):
+                if kwargs.get("pin_memory"):
+                    pinned_allocations.append(factory.__name__)
+                return factory(*args, **kwargs)
+            return call
+
+        for name in ("empty", "empty_like", "tensor"):
+            monkeypatch.setattr(torch, name, count_pinned(getattr(torch, name)))
+        for _ in range(16):
+            finished, emitted = engine.step()
+            assert not finished and emitted < 0
+        assert len(submissions) == 16 and all(submissions)
+        assert pinned_allocations == []
+    finally:
+        engine.exit()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_gpu_verify_penalties_match_incremental_torch_with_eos_and_logprobs():
     from sparseengine.engine.sequence import Sequence
     from sparseengine.engine.speculative.gpu_rejection_sampling import _apply_penalties
@@ -415,3 +564,224 @@ def test_gpu_verify_penalties_match_incremental_torch_with_eos_and_logprobs():
                 assert actual_top is None
             else:
                 assert actual_top == pytest.approx(expected_top, abs=1e-6)
+
+
+def _check_vocab_parallel_heads(rank, rendezvous):
+    import torch.distributed as dist
+    from sparseengine.distributed.parallel_context import ParallelGroup
+    from sparseengine.engine.speculative.dspark_heads import VanillaMarkovHead
+    from sparseengine.engine.speculative.sharded_verify import candidate_topk, sharded_argmax
+
+    torch.cuda.set_device(rank)
+    from datetime import timedelta
+    dist.init_process_group("nccl", rank=rank, world_size=2, init_method=rendezvous,
+                            device_id=torch.device("cuda", rank), timeout=timedelta(seconds=60))
+    try:
+        device = torch.device("cuda", rank)
+        group = ParallelGroup(dist.group.WORLD, (0, 1), rank, 2)
+        torch.manual_seed(389)
+        logits = torch.randn(3, 4, 4096, device=device)
+        start = rank * 2048
+        shard = logits[..., start:start + 2048].contiguous()
+        vals, ids = candidate_topk(shard, 7, start, group)
+        ref_vals, ref_ids = logits.topk(7)
+        torch.testing.assert_close(vals, ref_vals, rtol=0, atol=0)
+        torch.testing.assert_close(ids, ref_ids)
+
+        # The last positions in K can tie across both vocabulary shards.
+        tied = torch.full_like(shard, -1.)
+        tied[..., ::128] = 1.
+        tied_values, tied_ids = candidate_topk(tied, 23, start, group)
+        torch.testing.assert_close(tied_values, torch.ones_like(tied_values))
+        assert ((0 <= tied_ids) & (tied_ids < logits.size(-1)) & (tied_ids % 128 == 0)).all()
+        assert tied_ids.sort(dim=-1).values.diff(dim=-1).ne(0).all()
+        for result in (tied_values, tied_ids):
+            gathered = [torch.empty_like(result) for _ in range(group.size)]
+            dist.all_gather(gathered, result)
+            torch.testing.assert_close(gathered[0], gathered[1], rtol=0, atol=0)
+
+        markov = VanillaMarkovHead(4096, 8).to(device)
+        anchors = torch.tensor([9, 504, 3201], device=device)
+        ref_tokens, ref_embeddings = markov(logits, anchors)
+        markov.configure_tp_shard(start, start + 2048, group)
+        tokens, embeddings = markov(shard, anchors)
+        torch.testing.assert_close(tokens, ref_tokens)
+        torch.testing.assert_close(embeddings, ref_embeddings)
+
+        # Equal maxima in different shards, signed zeros, and an invalid score.
+        logits[0, 0].fill_(-torch.inf)
+        logits[0, 0, 26] = -0.0
+        logits[0, 0, 3091] = 0.0
+        logits[0, 0, 2] = torch.nan
+        shard.copy_(logits[..., start:start + 2048])
+        expected = logits.nan_to_num(nan=-torch.inf).argmax(-1)
+        graph = torch.cuda.CUDAGraph()
+        sharded_argmax(shard, start, group)
+        with torch.cuda.graph(graph):
+            result = sharded_argmax(shard, start, group)
+        graph.replay()
+        try:
+            torch.testing.assert_close(result, expected)
+        finally:
+            graph.reset()  # Release captured NCCL work before destroying the communicator.
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
+def test_tp_vocab_heads_match_unsharded_logits_and_graph_replay(tmp_path):
+    torch.multiprocessing.spawn(
+        _check_vocab_parallel_heads, args=((tmp_path / "nccl").as_uri(),), nprocs=2,
+    )
+
+
+def _check_sampled_chain_distribution(rank, world, rendezvous, result_file, bounded, draft_kind):
+    import json
+    from datetime import timedelta
+    from pathlib import Path
+    import torch.distributed as dist
+    from sparseengine.distributed.parallel_context import ParallelGroup
+    from sparseengine.engine.sequence import Sequence
+    from sparseengine.engine.speculative.gpu_rejection_sampling import VerifySamplingWorkspace, verify_gpu_batch
+    from sparseengine.engine.speculative.tp_sync import SpeculativeTpSync
+    from sparseengine.sampling_params import SamplingParams
+
+    trials, vocab = 5000, 128
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    group = ParallelGroup(None, tuple(range(world)), rank, world)
+    if world > 1:
+        dist.init_process_group("nccl", rank=rank, world_size=world, init_method=rendezvous,
+                                device_id=device, timeout=timedelta(seconds=90))
+    try:
+        raw = torch.linspace(-3., 3., vocab)
+        penalty, p = (0., 1.) if bounded else (.5, .9)
+        seq = Sequence([5], SamplingParams(temperature=.7, top_k=40, top_p=p, presence_penalty=penalty,
+                                           max_tokens=4, ignore_eos=True))
+        seq.append_token(125)
+        greedy = Sequence([5], SamplingParams(temperature=0, max_tokens=4, ignore_eos=True))
+        seqs = [seq] * trials + [greedy] * 9
+        batch = len(seqs)
+        shard = raw.chunk(world)[rank].to(device).expand(batch, 2, -1).contiguous()
+        work = VerifySamplingWorkspace(batch, vocab, device, seed=9151)
+        from sparseengine.engine.speculative.protocol import DraftDistribution
+        from sparseengine.engine.speculative.rng import DraftNoise
+
+        draft_ids = torch.full((batch, 1), 125, dtype=torch.long, device=device)
+        distribution = None
+        if draft_kind != "point_mass":
+            q_scores = (raw * .4 + (torch.arange(vocab) % 3 == 0)).float()
+            support = torch.arange(0, vocab, 3) if draft_kind == "selector" else torch.arange(vocab)
+            q = torch.softmax(q_scores[support] / .7, 0)
+            draws = torch.multinomial(q, trials, replacement=True, generator=torch.Generator().manual_seed(2026))
+            draft_ids[:trials, 0] = support[draws].to(device)
+            if draft_kind == "selector":
+                values = q.to(device).expand(batch, 1, -1).clone()
+                values[trials:] = 0
+                values[trials:, 0, -1] = 1
+                draft_ids[trials:] = support[-1]
+                distribution = DraftDistribution(values, support.to(device).expand_as(values))
+            else:
+                distribution = DraftDistribution(q_scores.chunk(world)[rank].to(device).expand(batch, 1, -1))
+        if world > 1:
+            draft_noise = DraftNoise(9151, device)
+            for noise in (draft_noise, work.noise):
+                draws = noise.uniforms(16, 19)
+                peer_draws = draws.clone()
+                dist.broadcast(peer_draws, src=0)
+                torch.testing.assert_close(draws, peer_draws, rtol=0, atol=0)
+        out = verify_gpu_batch(
+            seqs, shard, torch.full((batch,), 125, dtype=torch.long, device=device),
+            draft_ids, torch.ones(batch, dtype=torch.int32, device=device), distribution, default_eos_token_ids=(),
+            generator=None, tp_sync=SpeculativeTpSync(group), workspace=work,
+        )
+        observed = torch.tensor([o.emitted_tokens[0] for o in out])
+        assert (observed[trials:] == raw.argmax()).all()
+        if bounded:
+            # A large finite maximum still has probability one after temperature scaling.
+            extreme = torch.zeros((1, 2, vocab), device=device)
+            extreme[..., 85] = 3e38
+            logits = extreme.chunk(world, dim=-1)[rank].contiguous()
+            choice = torch.full((1, 1), 85, device=device, dtype=torch.long)
+            q = DraftDistribution(logits[:, :1]) if draft_kind == "markov" else None
+            outcome = verify_gpu_batch(
+                [seq], logits, choice[:, 0], choice, torch.ones(1, device=device, dtype=torch.int32), q,
+                default_eos_token_ids=(), generator=None, tp_sync=SpeculativeTpSync(group), workspace=work,
+            )[0]
+            assert outcome.emitted_tokens == [85, 85]
+        if world > 1:
+            # Compare every emitted token and retained count on every rank.
+            payload = torch.tensor([[*o.emitted_tokens, *([-1] * (2-len(o.emitted_tokens))),
+                                     o.retained_kv_slots] for o in out], device=device)
+            peer = payload.clone()
+            dist.broadcast(peer, src=0)
+            torch.testing.assert_close(payload, peer)
+        if world == 2 and not bounded and draft_kind == "point_mass":
+            # A winning token on the remote vocabulary shard ends row 0.
+            # Row 1 is forced after verification. Both ranks commit the same
+            # clipped counts, and only rank zero owns the requested logprobs.
+            eos = Sequence([5], SamplingParams(temperature=0, max_tokens=3, eos_token_ids=[100], logprobs=2))
+            forced = Sequence([5], SamplingParams(temperature=0, max_tokens=3, ignore_eos=True,
+                                                  benchmark_forced_token_ids=(7, 8, 9)))
+            logits = torch.zeros((2, 3, vocab), device=device)
+            for pos in range(3):
+                logits[:, pos, 100 + pos] = 10
+            def publish(packed, kept, tokens):
+                assert kept.dtype == torch.int32 and kept.is_contiguous()
+                assert tokens.tolist()[0][0] == 100
+                assert tokens.tolist()[1][0] == 7
+                event = torch.cuda.Event()
+                host = packed.cpu()
+                event.record()
+                return host, event
+            clipped = verify_gpu_batch(
+                [eos, forced], logits.chunk(world, dim=-1)[rank].contiguous(),
+                torch.tensor([5, 5], device=device), torch.tensor([[100, 101], [100, 101]], device=device),
+                torch.full((2,), 2, dtype=torch.int32, device=device), None,
+                default_eos_token_ids=(), generator=None, tp_sync=SpeculativeTpSync(group),
+                workspace=work, on_publish=publish,
+            ).outcomes()
+            assert [row.emitted_tokens for row in clipped] == [[100], [7]]
+            assert [row.retained_kv_slots for row in clipped] == [1, 1]
+            assert bool(clipped[0].token_logprobs) == (rank == 0)
+        scores = raw.double()
+        scores[125] -= penalty
+        ordered, ids = scores.topk(40)
+        mass = torch.softmax(ordered / .7, dim=0)
+        keep = (mass.cumsum(0) - mass) < p
+        target = torch.zeros_like(scores)
+        target[ids[keep]] = mass[keep] / mass[keep].sum()
+        counts = observed[:trials].bincount(minlength=vocab)
+        assert counts[target == 0].sum() == 0
+        tv = float(.5 * (counts / trials - target).abs().sum())
+        support = target > 0
+        expected = trials * target[support]
+        chi = ((counts[support] - expected).square() / expected).sum()
+        dof = support.sum().double() - 1
+        p_value = float(torch.special.gammaincc(dof / 2, chi / 2))
+        if rank == 0:
+            Path(result_file).write_text(json.dumps(dict(
+                trials=trials, world=world, draft_kind=draft_kind, temperature=.7, top_k=40, top_p=p, presence_penalty=penalty,
+                tv=tv, chi_square=float(chi), p_value=p_value,
+                counts=counts.tolist(), target=target.tolist(),
+            )))
+        assert tv < .05 and p_value > .001, (tv, chi)
+    finally:
+        if world > 1:
+            dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("draft_kind", ["point_mass", "selector", "markov"])
+@pytest.mark.parametrize("world,bounded", [(1, False), (2, False), (2, True)])
+def test_mixed_sampling_matches_exact_target_and_commits_identically(world, bounded, draft_kind, tmp_path, record_property):
+    import json
+
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"requires {world} CUDA devices")
+    result = tmp_path / "result.json"
+    args = (world, (tmp_path / "group").as_uri(), str(result), bounded, draft_kind)
+    if world == 1:
+        _check_sampled_chain_distribution(0, *args)
+    else:
+        torch.multiprocessing.spawn(_check_sampled_chain_distribution, args=args, nprocs=world)
+    record_property("distribution", json.dumps(json.loads(result.read_text())))

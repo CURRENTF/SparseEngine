@@ -310,11 +310,18 @@ def test_recompute_discards_observations_and_reserves_uncompressed_growth():
     assert manager.decode_window_costs(seqs[0], 32) == {"layer_0": 32, "layer_1": 32}
 
 
-def test_speculative_rkv_rejects_decode_compression_without_transactional_observations():
+def test_speculative_rkv_rejects_decode_compression_without_transactional_observations(tmp_path):
+    from sparseengine.configs.speculative import normalize_speculative
+    (tmp_path / "config.json").write_text('{"architectures":["DFlashDraftModel"]}')
     config = SimpleNamespace(
         max_model_len=128, rkv_observation_tokens=4, rkv_compression_interval=16,
         sink_keep_tokens=8, decode_keep_tokens=16, recent_keep_tokens=8,
-        resolved_speculative_method="dflash",
+        resolved_cache_sparse_method="rkv", rkv_decode_eviction=True,
+        speculative_method="auto", speculative_draft_model=tmp_path,
     )
-    with pytest.raises(ValueError, match="Transactional query observation"):
-        RKVCacheManager(config, None)
+    with pytest.raises(ValueError, match="rkv_decode_eviction=False"):
+        normalize_speculative(config)
+    assert RKVCacheManager._query_cache_needed_for_config(config)
+    config.rkv_decode_eviction = False
+    normalize_speculative(config)
+    assert not RKVCacheManager._query_cache_needed_for_config(config)

@@ -1,4 +1,4 @@
-"""Unit tests for lossless speculative verification, suffix proposing, and config validation."""
+"""Unit tests for lossless speculative verification and config validation."""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -13,11 +13,18 @@ from sparseengine.engine.speculative.rejection_sampler import (
     target_probabilities_1d,
     verify_speculative_batch,
 )
-from sparseengine.engine.speculative.suffix_proposer import SuffixProposer
 from sparseengine.sampling_params import SamplingParams
 
 
 class SpeculativeRejectionSamplerTest(unittest.TestCase):
+    def test_eos_preserves_device_commit_count_dtype(self):
+        from sparseengine.engine.speculative.gpu_rejection_sampling import _clip_eos
+
+        seqs = [SimpleNamespace(ignore_eos=ignore, eos_token_ids=(5, 7)) for ignore in (False, True)]
+        tokens = torch.tensor([[11, 7, 5], [5, 7, 11]], dtype=torch.long)
+        counts = _clip_eos(seqs, tokens, torch.tensor([3, 3], dtype=torch.int32), ())
+        torch.testing.assert_close(counts, torch.tensor([2, 3], dtype=torch.int32))
+
     def test_greedy_exactness_partial_full_and_zero_accept_with_eos_and_budget(self):
         """Catches greedy divergence, bonus-token drops, and KV-slot accounting bugs."""
         vocab = 32
@@ -124,7 +131,7 @@ class SpeculativeRejectionSamplerTest(unittest.TestCase):
             ),
         )
 
-        # 1. Point-mass delta draft (Suffix / greedy draft): draft=1 every time.
+        # 1. Point-mass delta draft (greedy draft): draft=1 every time.
         gen = torch.Generator(device="cpu").manual_seed(12345)
         n_trials = 12000
         counts_delta = torch.zeros(raw_logits.numel(), dtype=torch.float64)
@@ -136,7 +143,7 @@ class SpeculativeRejectionSamplerTest(unittest.TestCase):
         tv_delta = 0.5 * float(torch.abs(emp_delta - p_exact).sum().item())
         self.assertLess(tv_delta, 0.02, f"Delta rejection TV distance too large: {tv_delta}")
 
-        # 2. Mismatched explicit draft distribution q (MTP stochastic draft).
+        # 2. Mismatched explicit draft distribution q (stochastic draft).
         q = torch.tensor([0.10, 0.45, 0.25, 0.10, 0.05, 0.05], dtype=torch.float32)
         counts_q = torch.zeros(raw_logits.numel(), dtype=torch.float64)
         for _ in range(n_trials):
@@ -153,50 +160,6 @@ class SpeculativeRejectionSamplerTest(unittest.TestCase):
         self.assertLess(tv_q, 0.02, f"Explicit-q rejection TV distance too large: {tv_q}")
 
 
-class SuffixProposerTest(unittest.TestCase):
-    def test_longest_suffix_match_recent_tiebreak_and_bypass(self):
-        """Verifies longest-match preference, recency tie-break, and None bypass."""
-        proposer = SuffixProposer(num_speculative_tokens=4, min_n=2, max_n=6)
-
-        # Prompt has two occurrences of (10, 20): older followed by [1, 2, 3, 4],
-        # newer with longer context (9, 10, 20) followed by [77, 88, 99, 100].
-        prompt = [10, 20, 1, 2, 3, 4, 9, 10, 20, 77, 88, 99, 100, 50, 9, 10, 20]
-        seq = Sequence(prompt, SamplingParams(temperature=0.0, max_tokens=32))
-        proposal = proposer.propose([seq])
-        self.assertIsNotNone(proposal)
-        self.assertEqual(proposal.draft_tokens[0], [77, 88, 99, 100])
-
-        # Completely novel sequence with no repeating 2-grams -> dynamic bypass (None).
-        novel = Sequence(list(range(1000, 1020)), SamplingParams(temperature=0.0, max_tokens=32))
-        self.assertIsNone(proposer.propose([novel]))
-
-    def test_shared_cross_turn_pool_matches_after_previous_request_finishes(self):
-        """Verifies cross-turn completions feed future requests with >=3-gram matches."""
-        proposer = SuffixProposer(num_speculative_tokens=3, min_n=2, max_n=6)
-        seq1 = Sequence([1, 2, 3, 4], SamplingParams(temperature=0.0, max_tokens=32))
-        # Simulate seq1 emitting a tool call pattern and finishing.
-        from sparseengine.engine.speculative.protocol import VerificationOutcome
-
-        proposer.on_verify_commit(
-            [seq1],
-            [
-                VerificationOutcome(
-                    emitted_tokens=[500, 501, 502, 503, 504, 505],
-                    accepted_draft_tokens=0,
-                    proposed_draft_tokens=0,
-                    retained_kv_slots=6,
-                )
-            ],
-        )
-        proposer.on_sequence_finished(seq1.seq_id)
-
-        # A new request whose tail matches [500, 501, 502] gets [503, 504, 505].
-        seq2 = Sequence([900, 901, 500, 501, 502], SamplingParams(temperature=0.0, max_tokens=32))
-        proposal = proposer.propose([seq2])
-        self.assertIsNotNone(proposal)
-        self.assertEqual(proposal.draft_tokens[0], [503, 504, 505])
-
-
 class SpeculativeConfigValidationTest(unittest.TestCase):
     def _dummy_config(self, **overrides):
         base = dict(
@@ -204,8 +167,6 @@ class SpeculativeConfigValidationTest(unittest.TestCase):
             resolved_speculative_method="",
             num_speculative_tokens=None,
             resolved_num_speculative_tokens=0,
-            speculative_ngram_min_n=2,
-            speculative_ngram_max_n=8,
             speculative_max_batch_size=16,
             hf_config=SimpleNamespace(model_type="qwen3", num_nextn_predict_layers=0),
             resolved_cache_sparse_method="",
@@ -218,19 +179,10 @@ class SpeculativeConfigValidationTest(unittest.TestCase):
         base.update(overrides)
         return SimpleNamespace(**base)
 
-    def test_auto_resolves_mtp_for_glm4_and_suffix_for_qwen3(self):
-        cfg_qwen = self._dummy_config(speculative_method="auto")
-        normalize_speculative(cfg_qwen)
-        self.assertEqual(cfg_qwen.resolved_speculative_method, "suffix")
-        self.assertGreater(cfg_qwen.resolved_num_speculative_tokens, 0)
+    def test_auto_requires_draft_checkpoint(self):
+        with self.assertRaisesRegex(ValueError, "speculative_draft_model"):
+            normalize_speculative(self._dummy_config(speculative_method="auto"))
 
-        cfg_glm = self._dummy_config(
-            speculative_method="auto",
-            hf_config=SimpleNamespace(model_type="glm4_moe_lite", num_nextn_predict_layers=1),
-        )
-        normalize_speculative(cfg_glm)
-        self.assertEqual(cfg_glm.resolved_speculative_method, "mtp")
-        self.assertGreater(cfg_glm.resolved_num_speculative_tokens, 0)
 
     def test_checkpoint_width_binding_and_explicit_family_validation(self):
         import json
@@ -256,29 +208,28 @@ class SpeculativeConfigValidationTest(unittest.TestCase):
                 normalize_speculative(cfg)
 
     def test_explicit_incompatible_modes_fail_fast(self):
-        with self.assertRaises(ValueError):
-            normalize_speculative(self._dummy_config(speculative_method="mtp"))
-        with self.assertRaises(ValueError):
-            normalize_speculative(
-                self._dummy_config(
-                    speculative_method="suffix",
-                    resolved_cache_sparse_method="quest",
-                )
-            )
-        with self.assertRaises(ValueError):
-            normalize_speculative(
-                self._dummy_config(
-                    speculative_method="suffix",
-                    resolved_prefix_cache_mode="chain",
-                )
-            )
-        with self.assertRaises(ValueError):
-            normalize_speculative(
-                self._dummy_config(
-                    speculative_method="suffix",
-                    num_speculative_tokens=0,
-                )
-            )
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+
+        for method in ("mtp", "eagle", "suffix", "ngram"):
+            with self.subTest(method=method), self.assertRaisesRegex(ValueError, "Unsupported speculative_method"):
+                normalize_speculative(self._dummy_config(speculative_method=method))
+        with TemporaryDirectory() as root:
+            (Path(root) / "config.json").write_text('{"architectures":["DFlashDraftModel"]}')
+            for overrides, message in (
+                ({"resolved_cache_sparse_method": "quest"}, "quest"),
+                ({"resolved_cache_sparse_method": "omnikv"}, "omnikv"),
+                ({"resolved_prefix_cache_mode": "chain"}, "chain"),
+                ({"attn_dp_size": 2}, "attn_dp_size"),
+                ({"num_speculative_tokens": 0}, "num_speculative_tokens"),
+                ({"resolved_cache_sparse_method": "h2o", "h2o_decode_eviction": True}, "h2o_decode_eviction"),
+                ({"resolved_cache_sparse_method": "rkv", "rkv_decode_eviction": True}, "rkv_decode_eviction"),
+                ({"resolved_cache_sparse_method": "snapkv", "snapkv_decode_eviction": True}, "snapkv_decode_eviction"),
+            ):
+                with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, message):
+                    normalize_speculative(self._dummy_config(
+                        speculative_method="auto", speculative_draft_model=root, **overrides
+                    ))
 
 
 class ConfidenceSchedulerTest(unittest.TestCase):
@@ -458,129 +409,6 @@ class DFlashDraftModelTest(unittest.TestCase):
         self.assertEqual(tuple(confs.shape), (2, 7))
         self.assertTrue(bool(((confs > 0.0) & (confs <= 1.0)).all().item()))
 
-    def test_sparse_methods_accepted_and_incompatible_decode_eviction_rejected(self):
-        from sparseengine.configs.speculative import normalize_speculative
-
-        for sparse_method in ("snapkv", "streamingllm", "pyramidkv", "h2o", "kvzip", "rkv", "skipkv"):
-            cfg = SimpleNamespace(
-                speculative_method="suffix",
-                speculative_draft_model=None,
-                num_speculative_tokens=None,
-                speculative_ngram_min_n=2,
-                speculative_ngram_max_n=8,
-                speculative_max_batch_size=16,
-                speculative_confidence_scheduling=True,
-                speculative_confidence_threshold=0.0,
-                hf_config=SimpleNamespace(model_type="qwen3", num_nextn_predict_layers=0),
-                resolved_cache_sparse_method=sparse_method,
-                snapkv_decode_eviction=False,
-                h2o_decode_eviction=False,
-                kv_cache_layout="auto",
-                attn_dp_size=1,
-                resolved_prefix_cache_mode="disabled",
-                enable_multimodal=False,
-                runtime_layout=SimpleNamespace(linear_attention_layer_indices=()),
-            )
-            normalize_speculative(cfg)
-            self.assertEqual(cfg.resolved_speculative_method, "suffix")
-
-        # Decode-eviction SnapKV must still fail fast.
-        bad_cfg = SimpleNamespace(
-            speculative_method="suffix",
-            speculative_draft_model=None,
-            num_speculative_tokens=None,
-            speculative_ngram_min_n=2,
-            speculative_ngram_max_n=8,
-            speculative_max_batch_size=16,
-            speculative_confidence_scheduling=True,
-            speculative_confidence_threshold=0.0,
-            hf_config=SimpleNamespace(model_type="qwen3", num_nextn_predict_layers=0),
-            resolved_cache_sparse_method="snapkv",
-            snapkv_decode_eviction=True,
-            h2o_decode_eviction=False,
-            kv_cache_layout="auto",
-            attn_dp_size=1,
-            resolved_prefix_cache_mode="disabled",
-            enable_multimodal=False,
-            runtime_layout=SimpleNamespace(linear_attention_layer_indices=()),
-        )
-        with self.assertRaises(ValueError):
-            normalize_speculative(bad_cfg)
-
-
-class MTPProposerTest(unittest.TestCase):
-    def test_dspark_early_stop_halts_unrolling_on_low_confidence(self):
-        from sparseengine.engine.speculative.confidence_scheduler import ConfidenceScheduler
-        from sparseengine.engine.speculative.mtp import MTPProposer
-        from sparseengine.engine.cache_manager.draft_kv import DraftKVSpec, RingDraftKVStore
-
-        class _TinySharedHead(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.norm = torch.nn.Identity()
-
-        class _TinyMTPLayer(torch.nn.Module):
-            latent_dim = 8
-
-            def __init__(self):
-                super().__init__()
-                self.shared_head = _TinySharedHead()
-                self.calls = 0
-
-                self.self_attn = SimpleNamespace(
-                    kv_lora_rank=8, mla_attention=SimpleNamespace(spec=SimpleNamespace(softmax_scale=1.0))
-                )
-
-            def forward_pre_attn(self, embeds, prev, positions, rotary):
-                self.calls += 1
-                return prev, embeds.unsqueeze(1), embeds
-
-            def forward_post_attn(self, output, residual):
-                return output.squeeze(1) + residual
-
-        class _TinyModel(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.mtp_layer = _TinyMTPLayer()
-                self.model = SimpleNamespace(
-                    embed_tokens=torch.nn.Embedding(32, 8),
-                    rotary_emb=None,
-                )
-                # Zero weights -> uniform logits -> top-1 prob = 1/8 = 0.125 across top-8.
-                self.lm_head = torch.nn.Linear(8, 32, bias=False)
-                torch.nn.init.zeros_(self.lm_head.weight)
-
-        model = _TinyModel()
-        sched = ConfidenceScheduler(available_widths=(2, 4, 5), enabled=True)
-        spec = DraftKVSpec(1, 1, 0, torch.float32, is_mla=True, mla_dim=8, carry_hidden_size=8)
-        store = RingDraftKVStore(spec, 1, 16)
-        store.bind_to_cache_manager(SimpleNamespace(device=torch.device("cpu")))
-        proposer = MTPProposer(
-            model=model,
-            store=store,
-            num_speculative_tokens=4,
-            confidence_scheduler=sched,
-            device=torch.device("cpu"),
-            early_stop_survival_threshold=0.5,  # 0.125 < 0.5 -> stop after step 1!
-        )
-        seq = SimpleNamespace(
-            seq_id=7,
-            max_tokens=32,
-            num_completion_tokens=1,
-            is_recompute_decode=False,
-            decode_input_token=5,
-            decode_input_position=10,
-        )
-        store.write_span(7, 0, torch.arange(10), [torch.zeros(10, 8)], None, None, missing_first=True)
-        store.set_previous_hidden(7, 10, torch.zeros(8))
-        proposal = proposer.propose([seq])
-        self.assertIsNotNone(proposal)
-        # Must stop after 1 unroll call instead of wasting 4 unroll calls!
-        self.assertEqual(model.mtp_layer.calls, 1)
-        assert proposal is not None
-        self.assertEqual(len(proposal.draft_tokens[0]), 1)
-
-
 if __name__ == "__main__":
     unittest.main()
 
@@ -731,9 +559,10 @@ def test_dspark_sample_from_anchor_aligns_query_block_and_hidden_slice():
         v_ctx = [torch.randn(3, 2, 8)]
         store.write_span(1, 0, torch.arange(3), k_ctx, v_ctx, None)
 
-        proposal = proposer.propose([seq])
-        assert proposal is not None
-        assert len(proposal.draft_tokens[0]) == gamma
+        tokens, _ = proposer.run_draft_block(
+            torch.tensor([7]), torch.tensor([3]),
+            store.prepare_draft_attention_view([seq], expected_block), gamma,
+        )
 
         # Independent oracle: run draft_block_batch directly and check start_col alignment.
         with torch.no_grad():
@@ -747,7 +576,7 @@ def test_dspark_sample_from_anchor_aligns_query_block_and_hidden_slice():
                 full_hidden[:, start_col : start_col + gamma], lm_head.weight
             )
             expected_tokens, _ = model.markov_head(expected_logits, torch.tensor([7]))
-        assert proposal.draft_tokens[0] == expected_tokens[0].tolist()
+        torch.testing.assert_close(tokens, expected_tokens)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
@@ -830,3 +659,277 @@ def test_unpublished_verify_row_advances_replay_and_forced_row_publishes_recorde
     assert not replay.is_recompute_replay
     assert forced.completion_token_ids == [7, 8]
     assert active.completion_token_ids == [2, 3]
+
+
+def test_retiring_first_verify_preserves_optimistic_successor_slots():
+    import numpy as np
+    from sparseengine.engine.speculative.verify_runner import VerifyGraphBuffers
+    from test_prefix_cache import _make_standard_manager_for_prefix
+
+    manager = _make_standard_manager_for_prefix()
+    manager.prefix_cache = None
+    manager.enable_prefix_caching = False
+    manager.row_logical_lens = np.zeros_like(manager.row_seq_lens)
+    seq = Sequence([1, 2, 3])
+    original = manager.num_free_slots
+    prompt_slots = manager._allocate(seq.seq_id, 3)
+    seq.append_token(4)
+    row = manager.seq_id_to_row[seq.seq_id]
+    width = 4
+    def reserve():
+        buf = VerifyGraphBuffers.allocate(batch_capacity=1, verify_width=width,
+                                          device=torch.device("cpu"), pin_memory=False)
+        args = {k: v for k, v in vars(buf).items() if k not in ("batch_capacity", "cu_seqlens_q")}
+        manager.prepare_verify_graph_step([seq], [[5, 6, 7]], **args, publish_slots_outside_graph=True)
+        return manager.detach_verify_allocation(), buf.slot_mapping.clone()
+
+    first, first_slots = reserve()
+    second, second_slots = reserve()
+    assert not torch.isin(second_slots, first_slots).any()
+    # The successor graph sees the first acceptance on device before either CPU commit.
+    manager.buffer_req_to_token_slots[row, 5:9] = second_slots
+    manager.resume_verify_allocation(first)
+    manager.commit_verify_step([seq], [2], [[4, 5]], preserve_next_slots=True, next_inflight_width=width)
+    assert manager.row_seq_lens[row] == 5 + width
+    manager.resume_verify_allocation(manager.shift_detached_verify_allocation(second, np.array([2], dtype=np.int32)))
+    manager.commit_verify_step([seq], [3], [[6, 7, 8]])
+    assert manager.row_seq_lens[row] == 8
+    torch.testing.assert_close(manager.buffer_req_to_token_slots[row, :8],
+                               torch.cat((prompt_slots, first_slots[:2], second_slots[:3])))
+    manager.free_seq(seq.seq_id)
+    assert manager.num_free_slots == original
+
+
+def test_speculative_scheduler_keeps_a_continuous_window_and_drains_boundaries():
+    from collections import deque
+
+    from sparseengine.engine.async_scheduling.scheduler import AsyncScheduler
+    from sparseengine.engine.scheduler import Scheduler
+    from sparseengine.engine.sequence import SequenceStatus
+    from sparseengine.engine.speculative.protocol import VerificationOutcome
+
+    requests = [
+        Sequence([1, 2, 3], SamplingParams(max_tokens=256, eos_token_ids=[99])),
+        Sequence([1, 2, 3], SamplingParams(max_tokens=256)),
+    ]
+    for seq in requests:
+        seq.status = SequenceStatus.RUNNING
+        seq.append_token(4)
+
+    waiting = deque()
+    decoding = deque(requests)
+    launches = []
+    completions = []
+    released = []
+    scheduled = []
+    widths = (8, 4, 8, 2, 6)
+    tickets = {}
+    fail_next = False
+
+    def call(method, ticket, seqs=None):
+        nonlocal fail_next
+        if method == "submit_speculative":
+            if fail_next:
+                fail_next = False
+                raise ValueError("failed verify submission")
+            index = len(launches)
+            width = widths[index % len(widths)]
+            launches.append((ticket, width))
+            tickets[ticket] = (index, width, seqs)
+            return width
+        if method == "collect_speculative":
+            index, width, batch = tickets.pop(ticket)
+            completions.append(ticket)
+            assert list(seqs) == ([requests[0].seq_id] if index == 8 else [])
+            keep = index % width + 1
+            return [
+                VerificationOutcome([99] if index == 7 and seq is requests[0] else [5] * keep,
+                                    keep - 1, width - 1, keep)
+                for seq in batch
+            ]
+        assert method == "retire_async"
+        released.extend(ticket)
+
+    def schedule():
+        row = ([waiting.popleft()], True, []) if waiting else (list(decoding), False, [])
+        scheduled.append(row)
+        return row
+
+    scheduler = SimpleNamespace(
+        waiting=waiting, decoding=decoding, schedule=schedule, eos_token_ids=(),
+        prefill_execution_mode_counts=lambda: dict(chunked=0, full=0, raw_offload=0),
+    )
+    scheduler.postprocess_multi_token = lambda *args: Scheduler.postprocess_multi_token(scheduler, *args)
+    runtime = SimpleNamespace(can_submit_speculative_async=lambda *args, **kwargs: True)
+    runner = SimpleNamespace(
+        runtime_state=runtime, call=call, speculative_controller=SimpleNamespace(max_batch_size=2),
+        dflash_proposer=SimpleNamespace(num_speculative_tokens=7, store=SimpleNamespace(has_context=lambda _: True)),
+    )
+    sync = []
+    engine = SimpleNamespace(
+        model_runner=runner, scheduler=scheduler,
+        config=SimpleNamespace(async_max_inflight=4, resolved_speculative_method="dspark"),
+        _throughput_logger=SimpleNamespace(record_step=lambda *_: None, record_state=lambda *_: None),
+        _step_sync=lambda *, scheduled: sync.append(scheduled),
+    )
+    overlap = AsyncScheduler(engine)
+    overlap.step()
+    assert len(launches) == 2 and len(completions) == 1
+    assert overlap.pending[0].spec_width == 4
+
+    import pytest
+    fail_next = True
+    with pytest.raises(ValueError, match="failed verify submission"):
+        overlap.step()
+    assert len(overlap.pending) == len(tickets) == 1
+    assert all(seq.num_pending_outputs == 1 for seq in requests)
+
+    for index in range(1, 24):
+        before = len(launches), len(completions)
+        overlap.step()
+        if index == 8:
+            assert len(launches) == before[0] and not overlap.pending
+            assert released == [requests[0].seq_id]
+        else:
+            assert len(launches) == before[0] + (2 if index == 9 else 1)
+            assert len(overlap.pending) == 1
+        assert len(completions) == before[1] + 1
+
+    waiting.append(Sequence([77]))
+    previous = len(launches)
+    overlap.step()  # a waiting prefill drains the in-flight successor
+    assert not overlap.pending and len(launches) == previous
+    overlap.step()
+    assert sync[-1] is scheduled[-1] and sync[-1][1]
+    overlap.step()
+    previous = len(launches)
+    overlap.step(drain=True)
+    assert not overlap.pending and len(launches) == previous
+    assert not tickets
+    assert all(seq.num_pending_outputs == 0 for seq in requests)
+
+
+def test_variable_width_reservations_match_sequential_slot_history(monkeypatch):
+    import numpy as np
+    from collections import deque
+    from sparseengine.engine.cache_manager import standard
+    from sparseengine.engine.cache_manager.methods import snapkv
+    from sparseengine.engine.speculative.verify_runner import VerifyGraphBuffers
+    from test_prefix_cache import _make_standard_manager_for_prefix
+
+    class CpuProposal(list):
+        def __init__(self, width, shortfall):
+            super().__init__([[5] * (width - 1)])
+            self.previous_shortfall = torch.tensor([shortfall], dtype=torch.int32)
+
+    def pack_cpu_inputs(*_args):
+        # Exercise the real cache preparation in CPU mode without the CUDA input kernel.
+        pass
+
+    for module in (standard, snapkv):
+        monkeypatch.setattr(module, "GpuSpeculativeProposal", CpuProposal)
+        monkeypatch.setattr(module, "pack_verify_inputs", pack_cpu_inputs)
+
+    for sparse in (False, True):
+        seq = Sequence([1, 2, 3], SamplingParams(max_tokens=256))
+        seq.append_token(4)
+        device = torch.device("cpu")
+        if sparse:
+            manager = object.__new__(snapkv.SnapKVCacheManager)
+            manager.device = device
+            manager.max_model_len = 256
+            manager.num_layers = 2
+            manager.kv_transformer_layer_indices = lambda: (0, 1)
+            manager.buffer_req_to_token_slots = torch.zeros(2, 1, 256, dtype=torch.int32)
+            manager.seq_id_to_row = [{seq.seq_id: 0} for _ in range(2)]
+            manager.row_seq_lens = [np.asarray([3], dtype=np.int32) for _ in range(2)]
+            manager.layer_batch_states = [SimpleNamespace(), SimpleNamespace()]
+            manager._verify_static_buffers = {}
+            manager._verify_layer_ids = None
+            manager.free_rows = [deque(), deque()]
+            manager.free_slots_stack = torch.stack([torch.arange(1, 257, dtype=torch.int32)] * 2)
+            manager._num_free_slots = [253, 253]
+            manager.buffer_req_to_token_slots[:, 0, :3] = torch.tensor([254, 255, 256])
+            manager.reset_prefill_execution_state = lambda _: None
+            manager._clear_prefill_attention_scores = lambda _: None
+            manager._clear_decode_query_rows = lambda *_: None
+            manager._raw_kv_prefetcher = SimpleNamespace(clear=lambda: None)
+            manager.raw_kv_offload_buffer = SimpleNamespace(release_layer=lambda **_: None)
+            manager._pyramidkv_long_prefill_offload_kind = lambda: None
+            tables = list(manager.buffer_req_to_token_slots[:, 0])
+            lengths = manager.row_seq_lens
+        else:
+            manager = _make_standard_manager_for_prefix()
+            manager.prefix_cache = None
+            manager.enable_prefix_caching = False
+            manager.buffer_req_to_token_slots = torch.zeros(2, 256, dtype=torch.int32)
+            manager.row_logical_lens = np.zeros_like(manager.row_seq_lens)
+            manager.free_slots_stack = torch.arange(1, 257, dtype=torch.int32)
+            manager._num_free_slots = 256
+            manager._allocate(seq.seq_id, 3)
+            row = manager.seq_id_to_row[seq.seq_id]
+            tables = [manager.buffer_req_to_token_slots[row]]
+            lengths = [manager.row_seq_lens[row:row + 1], manager.row_logical_lens[row:row + 1]]
+        assert manager.num_free_slots == 253
+        committed = [table[:3].tolist() for table in tables]
+        widths = ([8, 4, 8, 2, 6, 3] * 4)
+        counts = [1 + (height + i) % height for i, height in enumerate(widths)]
+        pending = None
+
+        def reserve(width, correction, expected_start):
+            buf = VerifyGraphBuffers.allocate(batch_capacity=1, verify_width=width, device=device, pin_memory=False)
+            args = {key: value for key, value in vars(buf).items()
+                    if key not in ("batch_capacity", "cu_seqlens_q")}
+            manager.prepare_verify_graph_step([seq], CpuProposal(width, correction), **args,
+                                              publish_slots_outside_graph=False)
+            assert buf.context_lens.item() == expected_start + width
+            if sparse:
+                slots, context, *_ = manager._get_verify_static_buffers(1, width)
+                assert context.flatten().tolist() == [expected_start + width] * len(tables)
+            else:
+                slots = buf.slot_mapping.unsqueeze(0)
+            for table, ids in zip(tables, slots, strict=True):
+                table[expected_start:expected_start + width] = ids
+            return manager.detach_verify_allocation(), slots.clone()
+
+        for index, (width, keep) in enumerate(zip(widths, counts, strict=True)):
+            old = len(committed[0])
+            if pending is None:
+                pending = reserve(width, 0, old)
+            allocation, slots = pending
+            if index == 5:
+                # A failed successor after reservation must leave its predecessor intact.
+                failed, _ = reserve(widths[index + 1], width - keep, old + keep)
+                manager.resume_verify_allocation(failed)
+                manager.rollback_verify_step()
+                assert all(length.item() == old + width for length in lengths)
+                # The successor may have written into the predecessor's rejected tail.
+                assert all(table[old:old + keep].tolist() == ids[:keep].tolist()
+                           for table, ids in zip(tables, slots, strict=True))
+
+            next_width = widths[index + 1] if index + 1 < len(widths) else 0
+            if next_width:
+                successor, successor_slots = reserve(next_width, width - keep, old + keep)
+                assert all(not torch.isin(new, prior).any()
+                           for new, prior in zip(successor_slots, slots, strict=True))
+            manager.resume_verify_allocation(allocation)
+            assert seq.decode_input_position == old
+            manager.commit_verify_step([seq], [keep], [[4] * keep], preserve_next_slots=bool(next_width),
+                                       next_inflight_width=next_width)
+            for _ in range(keep):
+                seq.append_token(4)
+            for layer, (expected, table, selected) in enumerate(zip(committed, tables, slots, strict=True)):
+                expected.extend(selected[:keep].tolist())
+                tail = successor_slots[layer].tolist() if next_width else []
+                covered = len(expected) + next_width
+                assert table[:covered].tolist() == expected + tail
+                assert torch.count_nonzero(table[covered:]) == 0
+            assert all(length.item() == len(committed[0]) + next_width for length in lengths)
+            assert manager.num_free_slots == 256 - len(committed[0]) - next_width
+            if next_width:
+                pending = (manager.shift_detached_verify_allocation(
+                    successor, np.asarray([width - keep], dtype=np.int32),
+                ), successor_slots)
+        assert seq.decode_input_position == len(committed[0])
+        manager.free_seq(seq.seq_id)
+        assert manager.num_free_slots == 256

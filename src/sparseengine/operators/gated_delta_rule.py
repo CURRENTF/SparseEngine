@@ -92,6 +92,8 @@ class GatedDeltaRuleProvider:
         has_initial_state: torch.Tensor,
         conv_states: torch.Tensor,
         activation: str,
+        write_state: bool = True,
+        pad_slot_id: int | None = -1,
     ) -> torch.Tensor:
         from sparseengine.kernels.triton.qwen3_5.causal_conv1d import (
             causal_conv1d_fn,
@@ -105,7 +107,7 @@ class GatedDeltaRuleProvider:
             cache_indices=cache_indices,
             has_initial_state=has_initial_state,
             conv_states=conv_states,
-            activation=activation,
+            activation=activation, write_state=write_state, pad_slot_id=pad_slot_id,
         ).transpose(0, 1)
 
     def prepare_decode_inputs(self, **kwargs) -> tuple[torch.Tensor, ...]:

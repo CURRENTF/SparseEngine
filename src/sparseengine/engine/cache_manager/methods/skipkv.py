@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, replace
 
 import torch
 
+from sparseengine.method_registry import skipkv_can_reach_decode_eviction
 from sparseengine.config import Config
 from sparseengine.distributed import ParallelContext
 from sparseengine.engine.sequence import Sequence
@@ -47,6 +48,13 @@ class SkipKVCacheManager(SnapKVCacheManager):
         *,
         allocation_budget_bytes: int | None = None,
     ):
+        if getattr(config, "resolved_speculative_method", ""):
+            if config.skipkv_enable_sentence_scoring or config.skipkv_enable_activation_steering:
+                raise ValueError("Multi-token verify requires skipkv_enable_sentence_scoring=False "
+                                 "and skipkv_enable_activation_steering=False.")
+            if skipkv_can_reach_decode_eviction(config):
+                raise ValueError("Multi-token verify requires static SkipKV retention. Increase "
+                                 "skipkv_compression_interval beyond the maximum request length.")
         super().__init__(
             config,
             parallel_context,

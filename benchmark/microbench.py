@@ -18,7 +18,9 @@ src_path = str(REPO_ROOT / "src")
 if src_path not in sys.path:
     sys.path.insert(0, src_path)
 
-from benchmark.efficiency.metrics import PipelinedDecodeWindow, decode_window_fields, stage_throughput
+from benchmark.efficiency.metrics import (
+    PipelinedDecodeWindow, decode_window_fields, speculative_acceptance_metrics, stage_throughput,
+)
 from benchmark.efficiency.workload import context_boundary_kwargs, context_compaction_evidence
 from sparseengine.method_registry import (
     CANONICAL_SPARSE_METHODS,
@@ -271,6 +273,8 @@ def _artifact_records(args, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         record.setdefault("max_new_tokens", int(args.output_len))
         record.setdefault("sampling_temperature", float(args.temperature))
         record.setdefault("sampling_top_p", float(args.top_p))
+        record.setdefault("sampling_top_k", getattr(args, "top_k", 0))
+        record.setdefault("sampling_seed", getattr(args, "sampling_seed", None))
         record.setdefault(
             "synchronize_step_timing",
             bool(getattr(args, "synchronize_step_timing", False)),
@@ -427,6 +431,8 @@ def _resolved_engine_config(llm) -> dict[str, Any]:
     keys = (
         "sparse_method",
         "prefill_schedule_policy",
+        "async_scheduling",
+        "resolved_speculative_method",
         "engine_prefill_chunk_size",
         "long_prefill_offload_threshold",
         "decode_graph",
@@ -602,12 +608,19 @@ def benchmark_task(method, length, bs, args, results_dict):
                               if normalized_method == "kvzip" else None)
         resolved_engine_config = _resolved_engine_config(llm)
         prefix_cache_stats_before = _cache_stats(llm)
+        sampling_seed = getattr(args, "sampling_seed", None)
+        if sampling_seed is not None:
+            # Start each workload from the requested seed after CUDA graph warmup.
+            torch.manual_seed(sampling_seed)
 
         prompt_token_ids = [[100] * length for _ in range(bs)]
         sampling_params = [
             SamplingParams(
                 temperature=float(args.temperature),
                 top_p=float(args.top_p),
+                top_k=getattr(args, "top_k", 0),
+                presence_penalty=getattr(args, "presence_penalty", 0.),
+                repetition_penalty=getattr(args, "repetition_penalty", 1.),
                 ignore_eos=True,
                 max_tokens=args.output_len,
             )
@@ -671,17 +684,25 @@ def benchmark_task(method, length, bs, args, results_dict):
 
         window = None
         window_graphs = []
+        window_spec_stats = []
+        window_peak_inflight = 0
+        window_sync_fallback_steps = 0
+        speculative = bool(getattr(getattr(llm, "config", None), "resolved_speculative_method", ""))
         if getattr(args, "decode_window_steps", 0):
             def window_sync():
+                if getattr(getattr(llm, "_async_scheduler", None), "pending", ()):
+                    raise RuntimeError("Native decode measurement edge has outstanding work")
                 window_graphs[:] = [
-                    {"capture_count": r["decode_graph"]["capture_count"],
-                     "replay_count": r["decode_graph"]["replay_count"],
+                    {"capture_count": r["decode_graph"]["capture_count"] + r.get("verify_graph", {}).get("capture_count", 0),
+                     "replay_count": r["decode_graph"]["replay_count"] + r.get("verify_graph", {}).get("replay_count", 0),
                      "eager_decode_count": r["decode_graph"]["eager_static_count"]
-                                           + r["decode_graph"]["force_eager_count"]}
+                                           + r["decode_graph"]["force_eager_count"] + r.get("verify_graph", {}).get("eager_count", 0)}
                     for r in llm.debug_sparse_state_summaries(synchronize=True)]
+                if speculative:
+                    window_spec_stats.append(llm.speculative_stats())
             window = PipelinedDecodeWindow(bs, args.decode_window_steps,
                 decode_warmup_steps_after_full, synchronize=window_sync,
-                clock=perf_counter, graph_stats=lambda: [dict(r) for r in window_graphs])
+                clock=perf_counter, graph_stats=lambda: [dict(r) for r in window_graphs], variable_width=speculative)
 
         has_queued = False
         zero_steps = 0
@@ -707,21 +728,31 @@ def benchmark_task(method, length, bs, args, results_dict):
                 window_contexts = [len(seq) for seq in window_seqs]
                 window_admitted = next_request_idx == bs and not llm.scheduler.waiting
             step_start = perf_counter()
-            finished_outputs, num_tokens = llm.step()
+            async_scheduler = getattr(llm, "_async_scheduler", None)
+            drain = (window is not None and window.result is None and getattr(async_scheduler, "pending", ())
+                     and (window.warmed + 1 == window.warmup_steps if window.started is None
+                          else window.steps + 1 == window.target_steps))
+            finished_outputs, num_tokens = async_scheduler.step(drain=True) if drain else llm.step()
             if synchronize_step_timing:
                 torch.cuda.synchronize()
             step_dt = perf_counter() - step_start
             if strict_batch and int(getattr(llm.scheduler, "total_preemptions", 0)):
                 raise RuntimeError("Full decode batch capacity exceeded: scheduler preemption")
             if window is not None:
+                if speculative and async_scheduler is not None and window.started is not None and window.result is None:
+                    inflight = async_scheduler.last_speculative_inflight
+                    window_peak_inflight = max(window_peak_inflight, inflight)
+                    window_sync_fallback_steps += int(num_tokens < 0 and inflight == 0)
                 ticket = window.submit(is_decode=num_tokens < 0, request_ids=window_ids,
-                    tokens=abs(num_tokens), admission_complete=window_admitted,
+                    tokens=len(window_ids) if num_tokens < 0 and speculative else abs(num_tokens), admission_complete=window_admitted,
                     context_lengths=window_contexts,
                     preemptions=int(getattr(llm.scheduler, "total_preemptions", 0)))
                 actual_tokens = sum(len(tokens) for _, tokens in llm.last_step_token_outputs) if num_tokens < 0 else None
-                window.complete(ticket, decode_tokens=actual_tokens)
+                emissions = {sid: len(ids) for sid, ids in llm.last_step_token_outputs}
+                window.complete(ticket, decode_tokens=actual_tokens, emitted_counts=emissions)
             completed_requests += len(finished_outputs)
-            actual_decode_peak = max(actual_decode_peak, -num_tokens)
+            active_rows = len(llm.last_step_token_outputs) if num_tokens < 0 else 0
+            actual_decode_peak = max(actual_decode_peak, active_rows)
             if strict_batch:
                 completed_outputs.extend(finished_outputs)
                 step_rows.append({"tokens": num_tokens, "elapsed_s": step_dt, "measured": False})
@@ -746,14 +777,14 @@ def benchmark_task(method, length, bs, args, results_dict):
                 decode_steps_since_last_wave += 1
                 decode_times.append(step_dt)
                 decode_tokens += (-num_tokens)
-                if full_admission_reached and (not strict_batch or -num_tokens == bs):
+                if full_admission_reached and (not strict_batch or active_rows == bs):
                     decode_steps_after_full += 1
                     if decode_steps_after_full > decode_warmup_steps_after_full:
                         if strict_batch:
                             step_rows[-1]["measured"] = True
                         decode_times_after_full.append(step_dt)
                         decode_tokens_after_full += (-num_tokens)
-                        decode_bs_after_full.append(-num_tokens)
+                        decode_bs_after_full.append(active_rows)
                 zero_steps = 0
                 # Fallback: if output_len==0/1 or internal behavior changes, ensure TTFT is set.
                 if ttft is None:
@@ -783,6 +814,19 @@ def benchmark_task(method, length, bs, args, results_dict):
         if window is not None:
             window.boundary()
             window_result = window.require_result()
+            if speculative:
+                before, after = window_spec_stats
+                counts = {name: after[name] - before[name] for name in (
+                    "verify_steps", "verified_sequences", "bypass_steps", "total_emitted_tokens",
+                    "total_accepted_draft_tokens", "total_proposed_tokens",
+                )}
+                window_result["speculative_acceptance"] = {
+                    **counts,
+                    **speculative_acceptance_metrics([counts]),
+                    "bypass_rate": counts["bypass_steps"] / window_result["decode_steps"],
+                }
+            if speculative and getattr(llm, "_async_scheduler", None) is not None:
+                window_result.update(peak_inflight=window_peak_inflight, sync_fallback_steps=window_sync_fallback_steps)
             case_path = Path(args.output_dir) / f"{method}-{length}-{bs}"
             (case_path / "window.json").parent.mkdir(parents=True, exist_ok=True)
             (case_path / "window.json").write_text(json.dumps(window_result, indent=2) + "\n")
@@ -934,6 +978,8 @@ def benchmark_task(method, length, bs, args, results_dict):
         if window is not None:
             result = dict(results_dict[(method, length, bs)])
             result.update(decode_window_fields(window_result))
+            if speculative:
+                result["speculative_stats"] = llm.speculative_stats()
             results_dict[(method, length, bs)] = result
             _write_jsonl_rows(case_path / "window_steps.jsonl", window.records)
 
@@ -973,6 +1019,8 @@ def main():
     parser.add_argument("--backend_label", default=None)
     parser.add_argument("--require_full_decode_batch", action="store_true",
                         help="Measure only pure decode steps with all requested sequences resident; require complete outputs and no preemption.")
+    parser.add_argument("--presence_penalty", type=float, default=0.)
+    parser.add_argument("--repetition_penalty", type=float, default=1.)
     parser.add_argument("--decode_window_steps", type=int, default=0,
                         help="Opt-in continuous decode window with boundary-only synchronization; mutually exclusive with synchronized steps.")
     parser.add_argument("--lengths", type=str, default="16000,32000,64000", help="Context lengths to test")
@@ -1009,6 +1057,8 @@ def main():
         default=1.0,
         help="Nucleus sampling top-p. Only used when temperature > 0.",
     )
+    parser.add_argument("--top_k", type=int, default=0, help="Top-k cutoff. Zero disables it.")
+    parser.add_argument("--sampling_seed", type=int, help="Sampling RNG seed set after model warmup.")
     parser.add_argument(
         "--admission_wave_size",
         type=int,

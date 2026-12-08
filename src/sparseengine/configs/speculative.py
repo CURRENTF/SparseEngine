@@ -7,23 +7,7 @@ from pathlib import Path
 from sparseengine.method_registry import resolve_speculative_verify_contract
 
 _DRAFT_ARCHITECTURES = {"DFlashDraftModel": "dflash", "DFlash2DraftModel": "dflash2", "DSparkDraftModel": "dspark"}
-_VALID_SPECULATIVE_METHODS = frozenset(
-    {"", "auto", "dflash", "dflash2", "dspark", "mtp", "suffix", "ngram"}
-)
-_MTP_SUPPORTED_MODEL_TYPES = frozenset({"glm4_moe_lite"})
-_DEFAULT_MTP_DRAFT_TOKENS = 3
-_DEFAULT_SUFFIX_DRAFT_TOKENS = 5
-
-
-def _model_supports_native_mtp(config) -> bool:
-    hf_config = getattr(config, "hf_config", None)
-    if hf_config is None:
-        return False
-    model_type = str(getattr(hf_config, "model_type", "") or "").lower()
-    if model_type not in _MTP_SUPPORTED_MODEL_TYPES:
-        return False
-    num_mtp = int(getattr(hf_config, "num_nextn_predict_layers", 0) or 0)
-    return num_mtp > 0
+_VALID_SPECULATIVE_METHODS = frozenset({"", "auto", "dflash", "dflash2", "dspark"})
 
 
 def normalize_speculative(config) -> None:
@@ -36,12 +20,12 @@ def normalize_speculative(config) -> None:
     if method not in _VALID_SPECULATIVE_METHODS:
         raise ValueError(
             "Unsupported speculative_method="
-            f"{raw_method!r}; expected one of None, 'auto', 'dflash', 'dflash2', 'dspark', 'mtp', 'suffix', 'ngram'."
+            f"{raw_method!r}; expected one of None, 'auto', 'dflash', 'dflash2', 'dspark'."
         )
 
     raw = {}
     draft_window = None
-    if method in _DRAFT_ARCHITECTURES.values() or (method == "auto" and draft_model):
+    if method:
         if not draft_model:
             raise ValueError(f"speculative_method={method!r} requires speculative_draft_model.")
         raw = json.loads((Path(draft_model) / "config.json").read_text(encoding="utf-8"))
@@ -59,43 +43,20 @@ def normalize_speculative(config) -> None:
             if type(draft_window) is not int or draft_window <= 0:
                 raise ValueError("Sliding attention draft requires a positive sliding_window.")
 
-    if method == "ngram":
-        method = "suffix"
-    elif method == "auto":
-        if _model_supports_native_mtp(config):
-            method = "mtp"
-        else:
-            method = "suffix"
-
     config.resolved_speculative_method = method
 
     if not method:
         config.resolved_num_speculative_tokens = 0
         return
 
-    if method == "mtp" and not _model_supports_native_mtp(config):
-        model_type = getattr(getattr(config, "hf_config", None), "model_type", None)
-        num_mtp = getattr(
-            getattr(config, "hf_config", None), "num_nextn_predict_layers", 0
-        )
-        raise ValueError(
-            "speculative_method='mtp' requires a model with supported native MTP "
-            f"weights; got model_type={model_type!r}, num_nextn_predict_layers={num_mtp}."
-        )
-
     raw_k = getattr(config, "num_speculative_tokens", None)
-    checkpoint_k = None
-    if raw:
-        draft_config = raw.get("dspark_config") or raw.get("dflash_config") or {}
-        width = draft_config.get("block_size", raw.get("block_size", 16))
-        checkpoint_k = width if method == "dspark" else width - 1
+    draft_config = raw.get("dspark_config") or raw.get("dflash_config") or {}
+    width = draft_config.get("block_size", raw.get("block_size", 16))
+    if type(width) is not int:
+        raise ValueError("Draft checkpoint block_size must be an integer.")
+    checkpoint_k = width if method == "dspark" else width - 1
     if raw_k is None:
-        if checkpoint_k is not None:
-            k = checkpoint_k
-        elif method == "mtp":
-            k = _DEFAULT_MTP_DRAFT_TOKENS
-        else:
-            k = _DEFAULT_SUFFIX_DRAFT_TOKENS
+        k = checkpoint_k
     else:
         if isinstance(raw_k, bool) or not isinstance(raw_k, int) or not (1 <= raw_k <= 31):
             raise ValueError(
@@ -104,17 +65,10 @@ def normalize_speculative(config) -> None:
         k = int(raw_k)
     if not 1 <= k <= 31:
         raise ValueError(f"Draft width requires num_speculative_tokens in [1, 31], got {k}.")
-    if checkpoint_k is not None and k > checkpoint_k:
+    if k > checkpoint_k:
         raise ValueError(f"Requested {k} draft tokens exceeds checkpoint capacity {checkpoint_k}.")
     config.resolved_num_speculative_tokens = k
 
-    min_n = int(getattr(config, "speculative_ngram_min_n", 2))
-    max_n = int(getattr(config, "speculative_ngram_max_n", 8))
-    if min_n < 2 or max_n < min_n:
-        raise ValueError(
-            "speculative_ngram_min_n must be >= 2 and <= speculative_ngram_max_n, "
-            f"got min_n={min_n}, max_n={max_n}."
-        )
     max_bs = int(getattr(config, "speculative_max_batch_size", 16))
     if max_bs <= 0:
         raise ValueError(
@@ -132,7 +86,7 @@ def normalize_speculative(config) -> None:
     if window is not None and (type(window) is not int or window <= 0):
         raise ValueError("speculative_draft_window_size must be a positive integer.")
     contract = resolve_speculative_verify_contract(
-        cache_method, speculative_method=method, draft_sliding_window=draft_window,
+        cache_method, draft_sliding_window=draft_window,
         explicit_draft_window=window, prefix_cache_offload=getattr(config, "enable_prefix_cache_offload", False),
         has_linear_attention=bool(getattr(getattr(config, "runtime_layout", None), "linear_attention_layer_indices", ())),
     )
@@ -143,11 +97,9 @@ def normalize_speculative(config) -> None:
         raise ValueError(
             "Speculative decoding does not support kv_cache_layout='head_slots'."
         )
-    if method != "suffix" and getattr(config, "tensor_parallel_size", 1) > 1:
-        raise ValueError("Neural draft models currently require tensor_parallel_size=1.")
     if getattr(config, "attn_dp_size", 1) > 1:
         raise ValueError(
-            "Speculative decoding currently requires data_parallel_size=1."
+            "Speculative decoding currently requires attn_dp_size=1."
         )
     if getattr(config, "resolved_prefix_cache_mode", "disabled") == "chain":
         raise ValueError(

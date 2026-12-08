@@ -36,6 +36,20 @@ class SpeculativeProposal:
 
 
 @dataclass(slots=True)
+class DraftDistribution:
+    """Selector support probabilities, or DSpark temperature-unscaled local logits."""
+
+    values: torch.Tensor
+    ids: torch.Tensor | None = None
+
+    def select_rows(self, rows):
+        return DraftDistribution(
+            self.values.index_select(0, rows),
+            None if self.ids is None else self.ids.index_select(0, rows),
+        )
+
+
+@dataclass(slots=True)
 class GpuSpeculativeProposal:
     """A verified-width proposal with GPU-resident inputs and per-request lengths."""
 
@@ -44,6 +58,10 @@ class GpuSpeculativeProposal:
     anchors_gpu: torch.Tensor
     positions_gpu: torch.Tensor
     verify_width: int
+    distribution: DraftDistribution | None = None
+
+    # Upper-bound reserved tail from the preceding, unretired iteration.
+    previous_shortfall: torch.Tensor | None = None
 
     def __post_init__(self):
         tokens = self.draft_tokens_gpu
@@ -102,6 +120,7 @@ class SpeculativeStats:
             "verified_sequences": self.verified_sequences,
             "avg_accept_len": self.total_emitted_tokens / self.verified_sequences if self.verified_sequences else 0.0,
             "bypass_steps": int(self.bypass_steps),
+            "bypass_rate": self.bypass_steps / max(1, self.verify_steps + self.bypass_steps),
             "total_proposed_tokens": int(self.total_proposed_tokens),
             "total_accepted_draft_tokens": int(self.total_accepted_draft_tokens),
             "total_emitted_tokens": int(self.total_emitted_tokens),
@@ -112,7 +131,7 @@ class SpeculativeStats:
 
 @runtime_checkable
 class DraftProposer(Protocol):
-    """Protocol implemented by speculative draft proposers (Suffix, MTP, ...)."""
+    """Protocol implemented by fixed-block speculative draft proposers."""
 
     name: str
     num_speculative_tokens: int
@@ -120,7 +139,7 @@ class DraftProposer(Protocol):
     def propose(
         self, seqs: list[Sequence], *, draft_budgets: list[int] | None = None,
         max_allowed_width: int | None = None,
-    ) -> SpeculativeProposal | None: ...
+    ) -> GpuSpeculativeProposal | None: ...
 
     def on_verify_commit(
         self,

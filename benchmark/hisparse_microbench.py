@@ -91,7 +91,7 @@ def measured_vortex_scheduler_process(*args, **kwargs):
 
 
 def measured_window_process(Scheduler, run_process, *args, window_backend="hisparse",
-                            window_rank=0, window_tp=1, **kwargs):
+                            window_rank=0, window_tp=1, variable_width=False, **kwargs):
     """Use the native overlap loop; drain its queue only at measurement edges."""
     import torch
     from benchmark.efficiency.metrics import PipelinedDecodeWindow
@@ -107,6 +107,7 @@ def measured_window_process(Scheduler, run_process, *args, window_backend="hispa
     original_process = Scheduler.process_batch_result
     tickets = {}
     peak = 0
+    verify_steps = bypass_steps = 0
 
     def capture(*a, **kw):
         graph["capture_count"] += 1
@@ -128,20 +129,25 @@ def measured_window_process(Scheduler, run_process, *args, window_backend="hispa
 
     window = PipelinedDecodeWindow(int(os.environ["HISPARSE_STAGE_BATCH"]),
         int(os.environ["HISPARSE_WINDOW_STEPS"]), int(os.environ["HISPARSE_STAGE_WARMUP"]),
-        synchronize=synchronize, clock=perf_counter, graph_stats=graph_stats)
+        synchronize=synchronize, clock=perf_counter, graph_stats=graph_stats, variable_width=variable_width)
 
     def next_batch(self, *a, **kw):
-        if not self.enable_overlap:
+        overlap = hasattr(self, "result_queue") if window_backend == "sglang" else self.enable_overlap
+        if not overlap and window_backend != "sglang":
             raise RuntimeError(f"Paper {window_backend} window requires native overlap scheduling")
         if window.needs_boundary:
             # kwargs still contain last_batch for the normal merge/filter path.
             # Clearing the loop's field prevents processing that result twice.
-            while self.result_queue:
+            while overlap and self.result_queue:
                 batch, result = self.result_queue.popleft()
                 self.process_batch_result(batch, result)
-            self.last_batch = None
+            if overlap:
+                self.last_batch = None
             window.boundary()
             if window.result is not None:
+                window.result.update(overlap_scheduling=overlap, peak_allocated_bytes=torch.cuda.max_memory_allocated())
+                if variable_width:
+                    window.result.update(verify_steps=verify_steps, bypass_steps=bypass_steps)
                 (output.parent / "window.json").write_text(json.dumps(window.result, indent=2) + "\n")
                 (output.parent / "window_steps.jsonl").write_text(
                     "".join(json.dumps(r) + "\n" for r in window.records))
@@ -156,7 +162,8 @@ def measured_window_process(Scheduler, run_process, *args, window_backend="hispa
             # Full-residency growth occurs before the measured window. Retain
             # positive capacity evidence if admission never reaches the target.
             (output.parent / "window_progress.json").write_text(json.dumps(dict(actual_decode_peak=peak)))
-        contexts = batch.seq_lens_cpu.tolist()
+        contexts = ([len(r.origin_input_ids) + len(r.output_ids) for r in batch.reqs]
+                    if variable_width else batch.seq_lens_cpu.tolist())
         preemptions = sum(r.retraction_count for r in batch.reqs)
         if preemptions:
             raise RuntimeError("Full decode batch capacity exceeded: scheduler preemption")
@@ -171,11 +178,21 @@ def measured_window_process(Scheduler, run_process, *args, window_backend="hispa
         return result
 
     def process_result(self, batch, result, *a, **kw):
+        nonlocal verify_steps, bypass_steps
         ticket, pure = tickets.pop(id(result))
-        before = sum(len(r.output_ids) for r in batch.reqs)
+        measured = variable_width and pure and ticket is not None and window.pending[ticket]["measured"]
+        if measured:
+            previous_verify = [r.spec_verify_ct for r in batch.reqs]
+        before = {r.rid: len(r.output_ids) for r in batch.reqs}
+        contexts = {r.rid: before[r.rid] + len(r.origin_input_ids) for r in batch.reqs} if variable_width else None
         ret = original_process(self, batch, result, *a, **kw)
-        actual = sum(len(r.output_ids) for r in batch.reqs) - before
-        window.complete(ticket, decode_tokens=actual if pure else None)
+        if measured:
+            verified = any(r.spec_verify_ct > n for r, n in zip(batch.reqs, previous_verify, strict=True))
+            verify_steps += int(verified)
+            bypass_steps += int(not verified)
+        emitted = {r.rid: len(r.output_ids) - before[r.rid] for r in batch.reqs}
+        window.complete(ticket, decode_tokens=sum(emitted.values()) if pure else None,
+                        emitted_counts=emitted, logical_contexts=contexts)
         return ret
 
     torch.cuda.CUDAGraph.capture_begin = capture

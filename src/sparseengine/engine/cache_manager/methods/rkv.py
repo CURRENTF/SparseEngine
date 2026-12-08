@@ -22,11 +22,6 @@ class RKVCacheManager(SnapKVCacheManager):
         allocation_budget_bytes: int | None = None,
     ):
         self._rkv_query_cache_enabled = self._query_cache_needed_for_config(config)
-        if self._rkv_query_cache_enabled and getattr(config, "resolved_speculative_method", ""):
-            raise ValueError(
-                "R-KV speculative verification requires a context range without "
-                "decode-time compression. Transactional query observation is not implemented."
-            )
         super().__init__(
             config,
             parallel_context,
@@ -75,7 +70,7 @@ class RKVCacheManager(SnapKVCacheManager):
     @staticmethod
     def _query_cache_needed_for_config(config: Config) -> bool:
         obs = int(getattr(config, "rkv_observation_tokens", 0) or 0)
-        if obs <= 0:
+        if not getattr(config, "rkv_decode_eviction", True) or obs <= 0:
             return False
         budget = (
             int(getattr(config, "sink_keep_tokens", 0) or 0)

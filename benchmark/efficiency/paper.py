@@ -91,7 +91,7 @@ def run_paper_decode(args):
     explicit = dict(tensor_parallel_size=args.tensor_parallel_size,
         expert_parallel_size=args.expert_parallel_size, data_parallel_size=1,
         gpu_memory_utilization=args.gpu_memory_utilization, decode_graph=True,
-        enable_prefix_caching=False, max_num_batched_tokens=args.max_num_batched_tokens)
+        enable_prefix_caching=args.enable_prefix_caching, max_num_batched_tokens=args.max_num_batched_tokens)
     hp.setdefault("engine_prefill_chunk_size",
                   8192 if args.engine == "sparseengine" else args.max_num_batched_tokens)
     for key, value in explicit.items():
@@ -145,6 +145,12 @@ def run_paper_decode(args):
                             "--decode_window_steps", str(args.decode_only_steps),
                             "--decode_warmup_steps_after_full", str(args.decode_only_warmup_steps),
                             "--output_dir", str(case)]
+                        if args.engine == "sparseengine":
+                            command += ["--temperature", str(args.temperature), "--top_p", str(args.top_p),
+                                        "--top_k", str(getattr(args, "top_k", 0)),
+                                        "--sampling_seed", str(args.seed),
+                                        "--presence_penalty", str(args.presence_penalty),
+                                        "--repetition_penalty", str(args.repetition_penalty)]
                         if args.prefill_wave_size:
                             command += ["--admission_wave_size", str(args.prefill_wave_size),
                                         "--wave_decode_gap_steps", str(args.wave_decode_gap_steps)]

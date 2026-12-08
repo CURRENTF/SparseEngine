@@ -90,6 +90,7 @@ class SparseMethodConfig:
     # Exclusive physical RoPE position bound; 0 when positions are unbounded.
     pace_resolved_position_limit: int = field(default=0, init=False)
 
+    rkv_decode_eviction: bool = True
     rkv_compression_interval: int = 128
     rkv_observation_tokens: int = 8
     rkv_alpha: float = 0.1
@@ -199,7 +200,7 @@ class DeltaKVConfig:
 
 @dataclass(kw_only=True)
 class SpeculativeConfig:
-    """Lossless speculative decoding settings (DFlash/DFlash2, MTP, Suffix, DSpark scheduling)."""
+    """Lossless speculative decoding settings (DFlash, DFlash2 and DSpark)."""
 
     speculative_method: str | None = None
     resolved_speculative_method: str = field(default="", init=False)
@@ -209,10 +210,8 @@ class SpeculativeConfig:
     speculative_draft_model: str | None = None
     num_speculative_tokens: int | None = None
     resolved_num_speculative_tokens: int = field(default=0, init=False)
-    speculative_ngram_min_n: int = 2
-    speculative_ngram_max_n: int = 8
     speculative_max_batch_size: int = 16
-    speculative_confidence_scheduling: bool = True
+    speculative_confidence_scheduling: bool = False
     speculative_confidence_threshold: float = 0.0
 
 

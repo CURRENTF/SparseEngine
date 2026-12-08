@@ -15,6 +15,12 @@ from sparseengine.utils.log import logger
 from sparseengine.utils.profiler import cpu_timing
 
 
+def verify_batch_buckets(max_batch):
+    if max_batch <= 0:
+        raise ValueError("Speculative verify capacity must be positive.")
+    return [size for size in (1, 2, 4, 8, 16, 32, 64) if size < max_batch] + [max_batch]
+
+
 @dataclass(frozen=True)
 class VerifyGraphKey:
     batch_size: int
@@ -177,6 +183,9 @@ class SpeculativeVerifyGraphRunner:
         publish_slots_outside_graph: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         buf = state.buffers
+        allocator = getattr(self.cache_manager, "_step_host_allocator", None)
+        def stage(tensor):
+            return allocator.acquire_host_tensor(tensor) if allocator is not None else tensor
         self.cache_manager.set_decode_static_max_context_len(state.context_capacity)
         input_ids, positions = self.runtime_state.begin_verify_step(
             seqs,
@@ -188,11 +197,11 @@ class SpeculativeVerifyGraphRunner:
             context_lens=buf.context_lens,
             req_indices=buf.req_indices,
             active_mask=buf.active_mask,
-            host_input_ids=buf.host_input_ids,
-            host_positions=buf.host_positions,
-            host_context_lens=buf.host_context_lens,
-            host_req_indices=buf.host_req_indices,
-            host_active_mask=buf.host_active_mask,
+            host_input_ids=stage(buf.host_input_ids),
+            host_positions=stage(buf.host_positions),
+            host_context_lens=stage(buf.host_context_lens),
+            host_req_indices=stage(buf.host_req_indices),
+            host_active_mask=stage(buf.host_active_mask),
             context_capacity=state.context_capacity,
             publish_slots_outside_graph=publish_slots_outside_graph,
         )
@@ -203,6 +212,7 @@ class SpeculativeVerifyGraphRunner:
             seqs=seqs,
             recurrent_state_manager=self.runtime_state.recurrent_state_manager,
             verify_width=state.key.verify_width,
+            moe_token_metadata=(state.key.batch_size * state.key.verify_width, None),
             capture_hidden_layer_ids=self.capture_hidden_layer_ids,
         )
         self.cache_manager.set_decode_static_max_context_len(state.context_capacity)

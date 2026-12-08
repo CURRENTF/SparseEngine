@@ -182,15 +182,15 @@ def response_parser_prefix(
     return prefix
 
 
-def _caused_by_json_decode_error(exc: BaseException) -> bool:
+def _json_decode_error(exc: BaseException) -> json.JSONDecodeError | None:
     current: BaseException | None = exc
     seen: set[int] = set()
     while current is not None and id(current) not in seen:
         if isinstance(current, json.JSONDecodeError):
-            return True
+            return current
         seen.add(id(current))
         current = current.__cause__ or current.__context__
-    return False
+    return None
 
 
 @dataclass(frozen=True)
@@ -274,7 +274,7 @@ class TransformersResponseParser:
         except ResponseParseError:
             raise
         except ValueError as exc:
-            if _caused_by_json_decode_error(exc):
+            if _json_decode_error(exc) is not None:
                 raise ModelOutputParseError(str(exc)) from exc
             raise ResponseParseError(str(exc)) from exc
         except (AttributeError, KeyError, TypeError) as exc:
@@ -315,11 +315,17 @@ class TransformersResponseStreamParser:
         except (KeyError, TypeError, ValueError) as exc:
             raise ResponseParseError(str(exc)) from exc
 
-    def finish(self) -> list[dict[str, Any]]:
+    def finish(self, *, truncated: bool = False) -> list[dict[str, Any]]:
         try:
             _message, events = self._parser.finalize()
             return self._events_to_deltas(events)
         except (KeyError, TypeError, ValueError) as exc:
+            if truncated and self._parse_tools:
+                incomplete = _json_decode_error(exc)
+                if incomplete is not None:
+                    # Finalization closes an open JSON region at the token limit.
+                    # Its unparsed body has not been emitted as a tool call or content.
+                    return [{"content": incomplete.doc}] if incomplete.doc else []
             raise ResponseParseError(str(exc)) from exc
 
     def _events_to_deltas(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:

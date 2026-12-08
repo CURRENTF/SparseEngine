@@ -93,7 +93,15 @@ def _moe_workspace_warmup_token_counts(config: Config) -> tuple[int, ...]:
         max_moe_tokens,
         max(1, int(config.max_decoding_seqs)) * token_replicas,
     )
-    return tuple(dict.fromkeys((decode_tokens, max_moe_tokens)))
+    counts = [decode_tokens, max_moe_tokens]
+    if getattr(config, "resolved_speculative_method", ""):
+        from sparseengine.engine.speculative.confidence_scheduler import build_verify_width_buckets
+        from sparseengine.engine.speculative.verify_runner import verify_batch_buckets
+
+        batches = verify_batch_buckets(min(config.max_decoding_seqs, config.speculative_max_batch_size))
+        widths = build_verify_width_buckets(config.resolved_num_speculative_tokens)
+        counts.extend(batch * width for batch in batches for width in widths)
+    return tuple(dict.fromkeys(counts))
 
 
 class _ThroughputIntervalLogger:
@@ -339,6 +347,14 @@ class LLMEngine:
         # 注册退出钩子，确保程序崩溃或结束时能正确释放多进程资源
         self._atexit_callback = self.exit
         atexit.register(self._atexit_callback)
+
+        if (config.resolved_speculative_method and config.async_scheduling
+                and self.model_runner.sparse_controller.requires_committed_token_history):
+            if kwargs.get("async_scheduling") is True:
+                self.exit()
+                raise ValueError("Async speculative verification requires a sparse runtime "
+                                 "independent of committed token history.")
+            config.async_scheduling = False
 
         # Startup requests only exercise kernels and capacity profiles. They
         # must not consume persistent ChainCache identities across warmup
@@ -1786,7 +1802,7 @@ class LLMEngine:
         asynchronous = getattr(self, "_async_scheduler", None)
         return asynchronous.step() if asynchronous is not None else self._step_sync()
 
-    def _step_sync(self):
+    def _step_sync(self, *, scheduled=None):
         """
         执行单个推理步进（一个 Batch）。
         包含：调度、抢占处理、模型前向计算、状态更新、资源回收。
@@ -1797,7 +1813,7 @@ class LLMEngine:
             self.last_step_logprob_outputs = []
             # 1. 调度：决定哪些序列进入本次 Batch
             with profiler.record("schedule"):
-                seqs, is_prefill, preempted_seqs = self.scheduler.schedule()
+                seqs, is_prefill, preempted_seqs = self.scheduler.schedule() if scheduled is None else scheduled
             if is_prefill:
                 self.last_step_prompt_cache_hits = [
                     (int(seq.seq_id), int(seq.prefix_cache_hit_len))
@@ -1851,7 +1867,9 @@ class LLMEngine:
             ):
                 with profiler.record("model_run_call"):
                     try:
-                        outcomes = self.model_runner.call("run_speculative_step", seqs)
+                        # TP replicas receive compact sequence metadata without forced-token histories.
+                        forced_rows = {s.seq_id for s in seqs if s.benchmark_forced_token_ids is not None}
+                        outcomes = self.model_runner.call("run_speculative_step", seqs, forced_rows)
                     except Exception:
                         reclaimed_seq_ids = []
                         for seq in seqs:

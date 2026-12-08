@@ -307,7 +307,10 @@ def fused_recurrent_gated_delta_rule_fwd(
     a_raw, stride_a_tok = _ensure_gate_token_strided(a_raw, HV)
     b_raw, stride_b_tok = _ensure_gate_token_strided(b_raw, HV)
     BK = triton.next_power_of_2(K)
-    if T == 1:
+    if T == 1 or cache_u_tuples is not None:
+        # Verify carries the single-token recurrence across the draft block.
+        # Match its reduction tree; small BF16 differences before an FP8
+        # projection can change subsequent per-group quantization scales.
         # Decode path: use larger BV to reduce kernel instances (4 blocks instead of 16)
         # and more warps for better SM utilization at T=1 where there's no pipelining benefit
         BV = min(triton.next_power_of_2(V), 32)

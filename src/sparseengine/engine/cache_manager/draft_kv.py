@@ -17,15 +17,12 @@ class DraftKVSpec:
     num_kv_heads: int
     head_dim: int
     dtype: torch.dtype
-    is_mla: bool = False
-    mla_dim: int = 0
     block_size: int = 16
     sliding_window: int | None = None
-    carry_hidden_size: int = 0
 
     @property
     def bytes_per_slot(self) -> int:
-        elements = self.mla_dim if self.is_mla else 2 * self.num_kv_heads * self.head_dim
+        elements = 2 * self.num_kv_heads * self.head_dim
         return self.num_layers * elements * self.dtype.itemsize
 
 
@@ -64,11 +61,13 @@ class DraftKVStore(Protocol):
     ) -> DraftAttentionView: ...
 
     def prepare_verify_write_slots(self, seqs, retained_counts, width): ...
+    def device_verify_slots(self, seqs, positions, counts): ...
+    def finish_verify_write(self, seqs, counts): ...
 
     def write_span(
         self, seq_id: int, start: int, positions: torch.Tensor,
         k_layers: list[torch.Tensor], v_layers: list[torch.Tensor] | None,
-        target_slots: torch.Tensor | None, *, missing_first: bool = False,
+        target_slots: torch.Tensor | None,
     ) -> None: ...
 
     def write_prefill_kv(
@@ -81,13 +80,12 @@ class DraftKVStore(Protocol):
         retained_counts: list[int], positions: torch.Tensor, committed_target_slots: list[torch.Tensor] | None,
     ) -> None: ...
 
-    def previous_hidden(self, seq_id: int, position: int) -> torch.Tensor | None: ...
-    def set_previous_hidden(self, seq_id: int, position: int, hidden: torch.Tensor) -> None: ...
 
 
 class _DraftKVStore(DraftKVStore):
     binding_mode: DraftKVBindingMode
     window_size: int | None = None
+    manager = None
 
     def __init__(self, spec: DraftKVSpec, max_batch_size: int):
         self.spec = spec
@@ -99,75 +97,54 @@ class _DraftKVStore(DraftKVStore):
         slots = self.fixed_slots
         if self.extra_bytes_per_target_slot():
             slots += cache_manager.config.num_kvcache_slots
-        dims = (self.spec.mla_dim,) if self.spec.is_mla else (self.spec.num_kv_heads, self.spec.head_dim)
+        dims = (self.spec.num_kv_heads, self.spec.head_dim)
         self.k_cache = torch.empty(
             (self.spec.num_layers, slots, *dims), dtype=self.spec.dtype, device=self.device
         )
-        self.v_cache = None if self.spec.is_mla else torch.empty_like(self.k_cache)
-        if self.spec.carry_hidden_size:
-            # A prefix hit can omit the predecessor hidden for the first newly computed token.
-            self.valid = torch.zeros(slots, dtype=torch.bool, device=self.device)
-            self.carry_hidden = self.k_cache.new_empty((self.max_batch_size, self.spec.carry_hidden_size))
-            self._reset_carry()
+        self.v_cache = torch.empty_like(self.k_cache)
         pin_memory = self.device.type != "cpu" and platforms.current_platform.supports_pin_memory()
+        self._view_meta_host = torch.empty((self.max_batch_size, 3), dtype=torch.int32, device="cpu", pin_memory=pin_memory)
         self._commit_meta_host = torch.empty((self.max_batch_size, 4), dtype=torch.int32, device="cpu", pin_memory=pin_memory)
         self._commit_meta_gpu = torch.empty((self.max_batch_size, 4), dtype=torch.int32, device=self.device)
 
     def release_cache_binding(self):
         self.manager = None
         self.k_cache = self.v_cache = None
+        self._view_meta_host = None
         self._commit_meta_host = self._commit_meta_gpu = None
-        if self.spec.carry_hidden_size:
-            self.valid = self.carry_hidden = None
+
+    def _stage_rows(self, rows, scratch):
+        allocator = getattr(self.manager, "_step_host_allocator", None)
+        if allocator is None:
+            host = scratch[:len(rows)]
+        else:
+            host = allocator.acquire_host_tensor(scratch[:len(rows)])
+        host.numpy()[...] = rows
+        return host
 
     @property
     def slot_bytes(self):
-        return self.spec.bytes_per_slot + int(bool(self.spec.carry_hidden_size))
+        return self.spec.bytes_per_slot
 
     def exact_reserved_bytes(self):
-        carry_bytes = self.max_batch_size * self.spec.carry_hidden_size * self.spec.dtype.itemsize
-        return self.fixed_slots * self.slot_bytes + carry_bytes
-
-    def _reset_carry(self):
-        self.carry_rows = {}
-        self.carry_free = list(reversed(range(self.max_batch_size)))
-
-    def previous_hidden(self, seq_id, position):
-        entry = self.carry_rows.get(seq_id)
-        return self.carry_hidden[entry[0]] if entry is not None and entry[1] == position else None
-
-    def set_previous_hidden(self, seq_id, position, hidden):
-        entry = self.carry_rows.get(seq_id)
-        if entry is None and not self.carry_free:
-            return
-        row = entry[0] if entry is not None else self.carry_free.pop()
-        self.carry_hidden[row].copy_(hidden)
-        self.carry_rows[seq_id] = (row, position)
+        return self.fixed_slots * self.slot_bytes
 
     def free_seq(self, seq_id):
-        if self.spec.carry_hidden_size:
-            entry = self.carry_rows.pop(seq_id, None)
-            if entry is not None:
-                self.carry_free.append(entry[0])
+        pass
 
     def reset_after_warmup(self):
-        if self.spec.carry_hidden_size:
-            self._reset_carry()
+        pass
 
     def extra_bytes_per_target_slot(self):
         return 0
 
-    def write_span(self, seq_id, start, positions, k_layers, v_layers, target_slots, *, missing_first=False):
+    def write_span(self, seq_id, start, positions, k_layers, v_layers, target_slots):
         """Publish one contiguous logical span. Only accepted inputs enter this path."""
         slots = self._write_slots(seq_id, start, positions, target_slots)
         if slots is None:
             return
         size = slots.numel()
         if size:
-            if self.spec.carry_hidden_size:
-                self.valid.index_fill_(0, slots, True)
-                if missing_first and size == positions.numel():
-                    self.valid.index_fill_(0, slots[:1], False)
             for i, keys in enumerate(k_layers):
                 self.k_cache[i].index_copy_(0, slots, keys[-size:])
                 if v_layers is not None:
@@ -203,27 +180,27 @@ class _DraftKVStore(DraftKVStore):
         context, scratch = self._read_slots(ids, lens, cols, block_size)
         table = torch.where(cols < lens[:, None], context, scratch)
         write = table.gather(1, lens[:, None].long() + torch.arange(block_size, device=self.device))
-        if self.spec.carry_hidden_size:
-            # Missing predecessor states leave holes in MTP's shifted latents.
-            # Compact IDs in logical order, then append writable draft positions.
-            valid = (cols < lens[:, None]) & self.valid[table.long()]
-            prefix = valid.cumsum(1)
-            counts = prefix[:, -1].contiguous()
-            dest = torch.where(valid, prefix - 1, counts[:, None] + cols - prefix)
-            table = torch.empty_like(table).scatter_(1, dest, table)
-            table.scatter_(1, counts[:, None] + torch.arange(block_size, device=self.device),
-                           write.to(table.dtype))
-            lens = counts.int()
         cu_q = None
-        if self.device.type == "cuda" and not self.spec.is_mla:
+        if self.device.type == "cuda":
             cu_q = torch.arange(0, (len(seqs) + 1) * block_size, block_size, dtype=torch.int32, device=self.device)
         return DraftAttentionView(
             self.k_cache, self.v_cache, table.int(), lens + block_size, write.flatten().long(), cu_q,
         )
 
+    def prepare_future_attention_view(self, seqs, block_size, feedback):
+        batch = len(seqs)
+        width = self.draft_context_capacity + block_size
+        return self.prepare_draft_attention_view_into(
+            seqs, block_size, feedback=feedback,
+            metadata_buf=torch.empty((batch, 3), dtype=torch.int32, device=self.device),
+            page_table_buf=torch.empty((batch, width), dtype=torch.int32, device=self.device),
+            kv_seqlens_buf=torch.empty(batch, dtype=torch.int32, device=self.device),
+            write_slots_buf=torch.empty(batch * block_size, dtype=torch.long, device=self.device),
+            cu_seqlens_q=torch.arange(batch + 1, dtype=torch.int32, device=self.device) * block_size)
+
     def prepare_draft_attention_view_into(
         self, seqs, block_size, *, metadata_buf, page_table_buf, kv_seqlens_buf, write_slots_buf, cu_seqlens_q,
-        host_metadata_buf=None,
+        host_metadata_buf=None, feedback=None,
     ):
         from sparseengine.kernels.triton.speculative.dflash_ops import fill_draft_page_table
 
@@ -242,7 +219,10 @@ class _DraftKVStore(DraftKVStore):
             metadata_buf.copy_(host_metadata_buf, non_blocking=host_metadata_buf.is_pinned())
         else:
             rows.extend([(-1, 0, 0)] * (batch - len(rows)))
-            metadata_buf.copy_(torch.tensor(rows, dtype=torch.int32, device="cpu"), non_blocking=True)
+            host = self._stage_rows(rows, self._view_meta_host)
+            metadata_buf.copy_(host, non_blocking=host.is_pinned())
+        if feedback is not None:
+            self._apply_verify_feedback(metadata_buf[:len(seqs)], feedback)
         fill_draft_page_table(
             metadata_buf, self._draft_target_table(), page_table_buf, kv_seqlens_buf, write_slots_buf,
             block_size=block_size, scratch_base=self._draft_scratch_base(),
@@ -256,16 +236,9 @@ class _DraftKVStore(DraftKVStore):
         from sparseengine.kernels.triton.speculative.draft_kv_write import prepare_draft_commit_slots
 
         rows = self._draft_commit_rows(seqs, retained_counts)
-        count = len(rows)
-        host = getattr(self, "_commit_meta_host", None)
-        if host is not None and count <= host.size(0):
-            meta_np = host.numpy()
-            for idx, entry in enumerate(rows):
-                meta_np[idx] = entry
-            metadata = self._commit_meta_gpu[:count]
-            metadata.copy_(host[:count], non_blocking=host.is_pinned())
-        else:
-            metadata = torch.tensor(rows, dtype=torch.int32, device="cpu").to(self.device, non_blocking=True)
+        host = self._stage_rows(rows, self._commit_meta_host)
+        metadata = self._commit_meta_gpu[:len(rows)]
+        metadata.copy_(host, non_blocking=host.is_pinned())
         return prepare_draft_commit_slots(
             metadata, self._draft_target_table(), width,
             ring_capacity=self._draft_ring_capacity(), window=self.window_size or 0,
@@ -322,6 +295,16 @@ class SharedSlotDraftKVStore(_DraftKVStore):
         rows = [self.manager.seq_id_to_row[seq.seq_id] for seq in seqs]
         return [(row, int(self.manager.row_seq_lens[row]), 0) for row in rows]
 
+    def _apply_verify_feedback(self, metadata, feedback):
+        metadata[:, 1].sub_(feedback.shortfall)
+
+    def device_verify_slots(self, seqs, positions, counts):
+        # The graph has already published these target slots. Keep only the real batch.
+        return self.manager.layer_batch_state.slot_mapping[:positions.numel()].view_as(positions)
+
+    def finish_verify_write(self, seqs, counts):
+        pass  # The target's row table owns both payloads.
+
     def _draft_commit_rows(self, seqs, retained_counts):
         rows = [self.manager.seq_id_to_row[seq.seq_id] for seq in seqs]
         return [
@@ -341,9 +324,19 @@ class RingDraftKVStore(_DraftKVStore):
         self.ring_cap = (window_size + spec.block_size + 63) // 64 * 64
         self.reset_after_warmup()
 
+    def bind_to_cache_manager(self, cache_manager):
+        super().bind_to_cache_manager(cache_manager)
+        self._verify_rows_host = torch.empty(
+            self.max_batch_size, dtype=torch.int32, device="cpu", pin_memory=self._commit_meta_host.is_pinned(),
+        )
+
+    def release_cache_binding(self):
+        super().release_cache_binding()
+        self._verify_rows_host = None
+
     @property
     def fixed_slots(self):
-        padding_slots = 0 if self.spec.is_mla else self.max_batch_size * self.spec.block_size
+        padding_slots = self.max_batch_size * self.spec.block_size
         return self._draft_scratch_base() + padding_slots
 
     def reset_after_warmup(self):
@@ -415,6 +408,29 @@ class RingDraftKVStore(_DraftKVStore):
             start, end = self.spans[seq.seq_id]
             result.append((self.rows[seq.seq_id], end - start, start))
         return result
+
+    def _apply_verify_feedback(self, metadata, feedback):
+        end = feedback.positions
+        floor = torch.maximum(metadata[:, 2], end - self.window_size)
+        metadata[:, 1].copy_(end - floor)
+        metadata[:, 2].copy_(floor)
+
+    def device_verify_slots(self, seqs, positions, counts):
+        # Admission reserved enough rows. Predict new row IDs in allocation order
+        # without changing ring ownership before the verify transaction commits.
+        free = reversed(self.free_rows)
+        rows = [self.rows[s.seq_id] if s.seq_id in self.rows else next(free, -1) for s in seqs]
+        # The verify kernels are already queued. A blocking H2D copy here
+        # would wait for them before the auxiliary KV write can be submitted.
+        host_rows = self._stage_rows(rows, self._verify_rows_host)
+        row_ids = host_rows.to(positions.device, non_blocking=host_rows.is_pinned())[:, None]
+        slots = 1 + row_ids * self.ring_cap + positions.remainder(self.ring_cap)
+        col = torch.arange(positions.size(1), device=positions.device)
+        return slots.masked_fill((row_ids < 0) | (col < counts[:, None] - self.window_size), -1)
+
+    def finish_verify_write(self, seqs, counts):
+        for seq, count in zip(seqs, counts, strict=True):
+            self._reserve_span(seq.seq_id, seq.decode_input_position, count)
 
     def _draft_commit_rows(self, seqs, retained_counts):
         result = []

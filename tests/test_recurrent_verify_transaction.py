@@ -90,7 +90,7 @@ def test_verify_and_mixed_retention_match_token_by_token_decode(state_dtype):
             args = [val.flatten(0, 1) for val in layer_inputs[idx]]
             actual, _ = Qwen35LinearAttention._verify_gdn(layers[idx].linear_attn, *args, ctx, manager)
             torch.testing.assert_close(
-                actual.reshape(batch + 1, width, hv, dim)[:batch], layer_outputs[idx], rtol=1e-3, atol=1e-3,
+                actual.reshape(batch + 1, width, hv, dim)[:batch], layer_outputs[idx], rtol=0, atol=0,
             )
         for name, buf in manager.all_layer_buffers.items():
             assert torch.equal(buf, before[name])

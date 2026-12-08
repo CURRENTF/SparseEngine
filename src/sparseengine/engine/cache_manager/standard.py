@@ -1541,6 +1541,9 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
             slot_mapping[total_real_tokens:].fill_(-1)
         context_lens.copy_(host_context_lens, non_blocking=non_blocking)
         req_indices.copy_(host_req_indices, non_blocking=non_blocking)
+        if isinstance(draft_tokens_batch, GpuSpeculativeProposal) and draft_tokens_batch.previous_shortfall is not None:
+            correction = draft_tokens_batch.previous_shortfall
+            context_lens[:real_batch_size].sub_(correction)
         active_mask.copy_(host_active_mask, non_blocking=non_blocking)
 
         if publish_slots_outside_graph:
@@ -1585,12 +1588,27 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
             verify_width=verify_width,
         )
 
+    def detach_verify_allocation(self):
+        allocation = self._pending_verify_allocation
+        self._pending_verify_allocation = None
+        return allocation
+
+    def shift_detached_verify_allocation(self, allocation, shortfall):
+        rows, old, logical, slots, width = allocation
+        return rows, old - shortfall, logical - shortfall, slots, width
+
+    def resume_verify_allocation(self, allocation):
+        if self._pending_verify_allocation is not None:
+            raise RuntimeError("A speculative slot reservation is already active.")
+        self._pending_verify_allocation = allocation
+
     @torch.no_grad()
     def commit_verify_step(
         self,
         seqs: list[Sequence],
         retained_counts: list[int],
         accepted_input_tokens: list[list[int]],
+        *, preserve_next_slots: bool = False, next_inflight_width: int = 0, discarded=(),
     ) -> list[torch.Tensor]:
         """Retain accepted KV slots, recycle rejected slots, and update prefix cache."""
         pending = getattr(self, "_pending_verify_allocation", None)
@@ -1602,6 +1620,8 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
         if any(not 1 <= k <= width or len(tokens) != k
                for k, tokens in zip(retained_counts, accepted_input_tokens)):
             raise ValueError("Accepted inputs must match the retained verify span.")
+        if next_inflight_width < 0 or preserve_next_slots != (next_inflight_width > 0):
+            raise ValueError("Preserving successor slots requires its positive verify width.")
 
         kept = [allocated[i, :k] for i, k in enumerate(retained_counts)]
         rejected = [allocated[i, k:] for i, k in enumerate(retained_counts) if k < width]
@@ -1609,12 +1629,14 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
         # the rollback record. Prefix blocks become visible at on_forward_end.
         recycle = torch.cat(rejected) if len(rejected) > 1 else next(iter(rejected), None)
         for seq, tokens, slots in zip(seqs, accepted_input_tokens, kept):
-            self._record_prefix_materialization(seq, tokens, slots)
+            if seq.seq_id not in discarded:
+                self._record_prefix_materialization(seq, tokens, slots)
         for row, start, keep in zip(rows, old_lens, retained_counts):
-            if keep < width:
-                self.buffer_req_to_token_slots[row, start + keep:start + width] = 0
-        self.row_seq_lens[rows] = old_lens + retained_counts
-        self.row_logical_lens[rows] = old_logical + retained_counts
+            end = start + keep + next_inflight_width
+            if end < start + width:
+                self.buffer_req_to_token_slots[row, end:start + width] = 0
+        self.row_seq_lens[rows] = old_lens + retained_counts + next_inflight_width
+        self.row_logical_lens[rows] = old_logical + retained_counts + next_inflight_width
         if recycle is not None:
             self._return_prefix_device_slots(recycle)
         self._pending_verify_allocation = None

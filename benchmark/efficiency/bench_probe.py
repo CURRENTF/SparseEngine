@@ -1992,6 +1992,8 @@ def parse_args():
                         help="Native request sampling temperature, also used during warmup.")
     parser.add_argument("--top-p", type=float, default=1.0,
                         help="Native request nucleus cutoff, also used during warmup.")
+    parser.add_argument("--top-k", type=int, default=0,
+                        help="Native decode-window top-k cutoff. Zero disables it.")
     parser.add_argument("--presence-penalty", type=float, default=0.,
                         help="Native SparseEngine request presence penalty; also applied during warmup.")
     parser.add_argument("--repetition-penalty", type=float, default=1.,
@@ -2086,13 +2088,15 @@ def parse_args():
         parser.error("--temperature must be finite and nonnegative")
     if not math.isfinite(args.top_p) or not 0 < args.top_p <= 1:
         parser.error("--top-p must be in (0, 1]")
+    if args.top_k < 0 or (args.top_k and (args.engine != "sparseengine" or not args.decode_only_steps)):
+        parser.error("--top-k must be nonnegative and requires a native decode window")
     if not math.isfinite(args.presence_penalty) or not -2 <= args.presence_penalty <= 2:
         parser.error("--presence-penalty must be finite and in [-2, 2]")
     if not math.isfinite(args.repetition_penalty) or args.repetition_penalty <= 0:
         parser.error("--repetition-penalty must be finite and positive")
     if args.engine != "sparseengine" and (args.presence_penalty != 0 or args.repetition_penalty != 1):
         parser.error("Sampling penalty probes currently require --engine sparseengine")
-    if (args.engine != "sparseengine" or args.decode_only_steps) and (args.temperature != 0 or args.top_p != 1):
+    if args.engine != "sparseengine" and (args.temperature != 0 or args.top_p != 1):
         parser.error("Stochastic sampling requires a native request-mode probe")
     return args
 
@@ -2103,7 +2107,7 @@ def main():
         raise ValueError("Context-boundary traces currently require request-mode probes.")
     if args.prime_shared_prompt and not (args.shared_prompt and args.enable_prefix_caching):
         raise ValueError("--prime-shared-prompt requires shared prompts and prefix caching")
-    if args.enable_prefix_caching or args.shared_prompt:
+    if args.shared_prompt or (args.enable_prefix_caching and not (args.engine == "sparseengine" and args.decode_only_steps)):
         if args.scenario != "fixed" or args.decode_only_steps or args.engine not in {"sparseengine", "vllm"}:
             raise ValueError("Prefix reuse probes require native/vLLM fixed request mode")
         if args.prompt_length_jitter or args.prefill_wave_size:

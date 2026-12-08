@@ -1,4 +1,6 @@
-from typing import Any
+import json
+from pathlib import Path
+from typing import Any, TypeVar
 
 from fastapi import HTTPException
 from pydantic import BaseModel
@@ -11,6 +13,31 @@ from sparseengine.sampling_params import DEFAULT_MAX_TOKENS, SamplingParams
 
 def _field_was_set(request: BaseModel, name: str) -> bool:
     return name in request.model_fields_set
+
+
+def load_model_sampling_defaults(model: str) -> dict[str, float | int]:
+    path = Path(model) / "generation_config.json"
+    if not path.is_file():
+        return {}
+    generation = json.loads(path.read_text(encoding="utf-8"))
+    if generation.get("do_sample") is False:
+        return {"temperature": 0.0}
+    defaults = {
+        name: generation[name]
+        for name in ("temperature", "top_p", "top_k", "repetition_penalty")
+        if generation.get(name) is not None
+    }
+    if defaults.get("top_k") == -1:
+        defaults["top_k"] = 0
+    return defaults
+
+
+_ChatRequest = TypeVar("_ChatRequest", ChatCompletionRequest, ResponseRequest)
+
+
+def apply_model_sampling_defaults(request: _ChatRequest, defaults: dict[str, float | int]) -> _ChatRequest:
+    updates = {key: value for key, value in defaults.items() if key not in request.model_fields_set}
+    return request.model_copy(update=updates) if updates else request
 
 
 def _sampling_params_from_request(request: CompletionRequest | ChatCompletionRequest) -> SamplingParams:

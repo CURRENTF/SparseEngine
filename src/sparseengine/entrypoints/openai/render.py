@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 from typing import Any, TYPE_CHECKING
 
 from sparseengine.entrypoints.openai.protocol.chat import ChatContentPart
@@ -90,7 +91,18 @@ def _uses_nested_tool_format(tokenizer: Any) -> bool:
 def _tools_for_chat_template(
     tokenizer: Any,
     tools: list[dict[str, Any]],
+    declarations: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
+    if re.search(r"\btool\s*\|\s*tojson\b", _chat_template_source(tokenizer)):
+        # These templates put the declaration itself in the prompt. Preserve the
+        # caller's field order and omitted fields when adapting Responses tools.
+        return [
+            tool if "function" in tool else {
+                "type": "function",
+                "function": {key: value for key, value in tool.items() if key != "type"},
+            }
+            for tool in declarations
+        ]
     if not _uses_nested_tool_format(tokenizer):
         return tools
 
@@ -176,11 +188,12 @@ def _chat_request_prompt(
     request: ChatCompletionRequest,
     reasoning_capabilities: ReasoningCapabilities | None = None,
 ) -> str:
+    tools = resolve_chat_tools(request)
     return _chat_prompt(
         tokenizer,
         request.messages,
         resolve_chat_template_kwargs(request, reasoning_capabilities),
-        resolve_chat_tools(request),
+        _tools_for_chat_template(tokenizer, tools, request.tools) if tools else None,
     )
 
 
@@ -277,7 +290,7 @@ def _chat_prompt(
         return MultiModalPrompt(
             chat,
             chat_template_kwargs=chat_template_kwargs,
-            tools=_tools_for_chat_template(tokenizer, tools) if tools else None,
+            tools=tools,
             add_generation_prompt=add_generation_prompt,
         )
     if getattr(tokenizer, "chat_template", None) and hasattr(tokenizer, "apply_chat_template"):
@@ -289,7 +302,7 @@ def _chat_prompt(
         if tools:
             if not _supports_chat_template_kwarg(tokenizer, "tools"):
                 raise ValueError("Tokenizer chat template does not support tools.")
-            kwargs["tools"] = _tools_for_chat_template(tokenizer, tools)
+            kwargs["tools"] = tools
         return tokenizer.apply_chat_template(chat, **kwargs)
     if any("reasoning_content" in message for message in chat):
         raise ValueError("reasoning_content requires a tokenizer chat_template.")
@@ -338,7 +351,9 @@ def _response_prompt(
         request,
         reasoning_capabilities,
     )
-    tools = normalize_tools(request.tools) if request.tools else None
+    tools = normalize_tools(request.tools)
+    if tools:
+        tools = _tools_for_chat_template(tokenizer, tools, request.tools)
     messages = _response_messages(request)
     if any(
         isinstance(message.get("content"), list)
@@ -350,7 +365,7 @@ def _response_prompt(
         return MultiModalPrompt(
             messages,
             chat_template_kwargs=chat_template_kwargs,
-            tools=_tools_for_chat_template(tokenizer, tools) if tools else None,
+            tools=tools,
         )
 
     has_template = bool(getattr(tokenizer, "chat_template", None)) and hasattr(tokenizer, "apply_chat_template")
@@ -366,7 +381,7 @@ def _response_prompt(
         if tools:
             if not _supports_chat_template_kwarg(tokenizer, "tools"):
                 raise ValueError("Tokenizer chat template does not support tools.")
-            kwargs["tools"] = _tools_for_chat_template(tokenizer, tools)
+            kwargs["tools"] = tools
         return tokenizer.apply_chat_template(messages, **kwargs)
 
     if chat_template_kwargs:

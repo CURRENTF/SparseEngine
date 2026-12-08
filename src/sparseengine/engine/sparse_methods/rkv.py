@@ -13,7 +13,7 @@ class RKVRuntime(PassThroughRuntime):
 
     @torch.no_grad()
     def finish_step(self, step: SparseStepContext) -> None:
-        if step.is_prefill:
+        if step.is_prefill or not getattr(self.config, "rkv_decode_eviction", True):
             return
         manager = self.cache_manager
         layers = tuple(manager.kv_transformer_layer_indices())

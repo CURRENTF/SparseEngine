@@ -207,6 +207,57 @@ def _response_sse_events(chunks):
     "OpenAI API server dependencies are not installed",
 )
 class OpenAIAPIServerTest(unittest.IsolatedAsyncioTestCase):
+    def test_chat_and_responses_use_model_sampling_defaults_for_omitted_fields(self):
+        from tempfile import TemporaryDirectory
+
+        from sparseengine.entrypoints.openai.protocol.chat import ChatCompletionRequest
+        from sparseengine.entrypoints.openai.protocol.responses import ResponseRequest
+        from sparseengine.entrypoints.openai.sampling import apply_model_sampling_defaults, load_model_sampling_defaults
+
+        with TemporaryDirectory() as directory:
+            self.assertEqual(load_model_sampling_defaults(directory), {})
+            (Path(directory) / "generation_config.json").write_text(json.dumps({
+                "temperature": 0.6, "top_p": 0.95, "top_k": 20, "repetition_penalty": None,
+                "eos_token_id": 42, "max_length": 100,
+            }))
+            defaults = load_model_sampling_defaults(directory)
+        self.assertEqual(defaults, {"temperature": 0.6, "top_p": 0.95, "top_k": 20})
+        for kind, fields in [
+            (ChatCompletionRequest, {"messages": [{"role": "user", "content": "hello"}]}),
+            (ResponseRequest, {"input": "hello"}),
+        ]:
+            request = kind(model="model", **fields)
+            params = apply_model_sampling_defaults(request, defaults)
+            self.assertEqual((params.temperature, params.top_p, params.top_k), (0.6, 0.95, 20))
+            explicit = kind(model="model", **fields, temperature=0, top_p=1, top_k=0)
+            params = apply_model_sampling_defaults(explicit, defaults)
+            self.assertEqual((params.temperature, params.top_p, params.top_k), (0, 1, 0))
+
+    def test_greedy_sampling_defaults_use_the_resolved_engine_model(self):
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+
+        from sparseengine.entrypoints.openai import api_server
+        from sparseengine.entrypoints.openai.protocol.chat import ChatCompletionRequest
+        from sparseengine.entrypoints.openai.sampling import apply_model_sampling_defaults
+
+        with TemporaryDirectory() as directory:
+            (Path(directory) / "generation_config.json").write_text(json.dumps({
+                "do_sample": False, "temperature": 0.7, "top_p": 0.8, "top_k": 20,
+            }))
+            engine = SimpleNamespace(config=SimpleNamespace(model=directory))
+            with patch.object(api_server, "LLM", return_value=engine) as constructor, \
+                    patch.object(api_server, "AsyncEngineDispatcher"):
+                app = api_server.create_app("organization/model")
+            constructor.assert_called_once()
+        defaults = app.state.model_sampling_defaults
+        self.assertEqual(defaults, {"temperature": 0.0})
+        fields = {"model": "model", "messages": [{"role": "user", "content": "hello"}]}
+        greedy = apply_model_sampling_defaults(ChatCompletionRequest(**fields), defaults)
+        sampled = apply_model_sampling_defaults(ChatCompletionRequest(**fields, temperature=0.6), defaults)
+        self.assertEqual(greedy.temperature, 0.0)
+        self.assertEqual(sampled.temperature, 0.6)
+
     def test_response_parser_cli_replaces_reasoning_parser(self):
         from sparseengine.entrypoints.openai import api_server
 
@@ -1583,6 +1634,31 @@ class OpenAIAPIServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tokenizer.chat[1]["tool_calls"][0]["function"]["arguments"], {"city": "Paris"})
         self.assertEqual(tokenizer.chat[2]["tool_call_id"], "call_1")
         self.assertEqual(tokenizer.tools[0]["name"], "get_weather")
+
+    def test_json_tool_templates_preserve_client_declarations(self):
+        from sparseengine.entrypoints.openai.protocol.chat import ChatCompletionRequest
+        from sparseengine.entrypoints.openai.protocol.responses import ResponseRequest
+        from sparseengine.entrypoints.openai.render import _chat_request_prompt, _response_prompt
+
+        class Tokenizer:
+            chat_template = "{% for tool in tools %}{{tool | tojson}}{% endfor %}"
+
+            def apply_chat_template(self, chat, tools=None, **kwargs):
+                return json.dumps(tools)
+
+        for strict in (None, False, True):
+            function = {"description": "Look up a value", "name": "lookup"}
+            if strict is not None:
+                function["strict"] = strict
+            declaration = {"type": "function", "function": function}
+            chat = ChatCompletionRequest(
+                model="m", messages=[{"role": "user", "content": "Hello"}],
+                tools=[declaration],
+            )
+            response = ResponseRequest(model="m", input="Hello", tools=[{"type": "function", **function}])
+            expected = json.dumps([declaration])
+            self.assertEqual(_chat_request_prompt(Tokenizer(), chat), expected)
+            self.assertEqual(_response_prompt(Tokenizer(), response), expected)
 
     def test_chat_prompt_adapts_tools_for_minimax_template(self):
         from sparseengine.entrypoints.openai.protocol.chat import ChatCompletionRequest
@@ -3271,8 +3347,9 @@ class OpenAIAPIServerTest(unittest.IsolatedAsyncioTestCase):
                 "cmpl-test",
                 123,
                 "model",
-                [handle()],
+                [handle(), handle()],
                 tokenizer=tokenizer,
+                include_usage=True,
             )
         ]
         chat_chunks = [
@@ -3297,6 +3374,8 @@ class OpenAIAPIServerTest(unittest.IsolatedAsyncioTestCase):
             if event != "[DONE]"
         ]
 
+        self.assertEqual(completion_payloads[-1]["usage"],
+                         {"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4})
         self.assertIsNotNone(completion_payloads[0]["choices"][0]["logprobs"])
         self.assertEqual(completion_payloads[0]["choices"][0]["text"], "")
         self.assertIsNotNone(chat_payloads[1]["choices"][0]["logprobs"])
@@ -5159,6 +5238,14 @@ class OpenAIAPIServerTest(unittest.IsolatedAsyncioTestCase):
             ],
             ["length"],
         )
+
+    def test_length_truncated_tool_json_keeps_already_streamed_content(self):
+        parser = _transformers_response_parser().stream(prefix="", parse_tools=True)
+        deltas = parser.feed('Calling now.<tool_call>{"name":"bash","arguments":')
+        deltas.extend(parser.finish(truncated=True))
+        self.assertEqual("".join(d.get("content", "") for d in deltas),
+                         'Calling now.{"name":"bash","arguments":')
+        self.assertFalse(parser.tools_called)
 
     async def test_chat_stream_parse_failure_is_visible_and_cancels(self):
         from sparseengine.entrypoints.openai.dispatcher import RequestHandle

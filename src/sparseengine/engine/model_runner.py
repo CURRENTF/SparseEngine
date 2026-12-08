@@ -1,3 +1,4 @@
+# Adapted from SGLang (python/sglang/srt/speculative/dflash_worker_v2.py, Apache-2.0).
 import copy
 import inspect
 import os
@@ -78,6 +79,7 @@ from sparseengine.multimodal.runtime import MultiModalRuntime
 from sparseengine.engine.sparse_controller import SparseController
 from sparseengine.models.spec import ModelSpec
 import sparseengine.platforms as platforms
+from sparseengine.platforms import device_runtime
 from sparseengine.utils.profiler import cpu_timing, profiler
 
 try:
@@ -250,7 +252,10 @@ TP_RPC_STATUS_SYNC_METHODS = PREFIX_CACHE_CONTROL_RPC_METHODS | {
     "reset_after_warmup",
     "run",
     "run_speculative_verify",
+    "run_speculative_step",
     "submit_async",
+    "submit_speculative",
+    "collect_speculative",
     "collect_async",
     "retire_async",
     "register_multimodal_shared",
@@ -401,6 +406,13 @@ class ModelRunner:
             config.decode_graph_capture_sizes,
             int(config.max_decoding_seqs),
         )
+        max_decode_tokens = _resolve_decode_static_batch_capacity(
+            decode_static_capture_sizes, max_decoding_seqs=config.max_decoding_seqs,
+        )
+        if getattr(config, "resolved_speculative_method", ""):
+            verify_batch = min(config.max_decoding_seqs, config.speculative_max_batch_size)
+            max_decode_tokens = max(max_decode_tokens, verify_batch * (config.resolved_num_speculative_tokens + 1))
+            hf_config.moe_max_num_tokens = max(hf_config.moe_max_num_tokens, max_decode_tokens)
         self.collective_runtime = ParallelCollectiveRuntime(
             self.parallel_context,
             cuda_graph=config.decode_graph,
@@ -415,10 +427,7 @@ class ModelRunner:
                 parallel_context=self.parallel_context,
                 collective_runtime=self.collective_runtime,
                 device=self.device,
-                max_decode_tokens=_resolve_decode_static_batch_capacity(
-                    decode_static_capture_sizes,
-                    max_decoding_seqs=config.max_decoding_seqs,
-                ),
+                max_decode_tokens=max_decode_tokens,
             )
             self.collective_runtime.prepare()
         except BaseException:
@@ -508,18 +517,16 @@ class ModelRunner:
         self.draft_kv_store = None
         self.dflash_draft_model = None
         self.dflash_proposer = None
-        self.mtp_proposer = None
         self.speculative_controller = None
         self._startup_warmup_active = False
-        self._capture_final_hidden = False
-        self._last_final_hidden: torch.Tensor | None = None
         self.verify_width_buckets: tuple[int, ...] = ()
         spec_method = str(getattr(config, "resolved_speculative_method", "") or "")
         if spec_method:
+            from sparseengine.engine.speculative.tp_sync import SpeculativeTpSync
+            self.speculative_tp_sync = SpeculativeTpSync(self.parallel_context.attn_tp)
             from sparseengine.engine.speculative.confidence_scheduler import build_verify_width_buckets
 
             self.verify_width_buckets = build_verify_width_buckets(config.resolved_num_speculative_tokens)
-        if spec_method in {"dflash", "dflash2", "dspark"}:
             from sparseengine.engine.speculative.confidence_scheduler import (
                 ConfidenceScheduler,
             )
@@ -528,8 +535,14 @@ class ModelRunner:
                 DFlashProposer,
             )
 
+            self._spec_aux_stream = device_runtime.new_stream(self.device)
+            self._spec_aux_done = device_runtime.new_event(self.device)
+            self._spec_copy_stream = device_runtime.new_stream(self.device)
+            self._spec_publish_host_buf = None
+            self._spec_aux_pending = False
             self.dflash_draft_model = DFlashDraftModel.from_pretrained(
                 config.speculative_draft_model,
+                parallel_context=self.parallel_context,
                 device=self.device,
                 dtype=config.hf_config.dtype,
             )
@@ -542,7 +555,7 @@ class ModelRunner:
             max_k = int(config.resolved_num_speculative_tokens)
             conf_sched = ConfidenceScheduler(
                 available_widths=self.verify_width_buckets,
-                enabled=bool(getattr(config, "speculative_confidence_scheduling", True)),
+                enabled=config.speculative_confidence_scheduling,
                 min_survival_threshold=float(
                     getattr(config, "speculative_confidence_threshold", 0.0)
                 ),
@@ -551,70 +564,44 @@ class ModelRunner:
 
             self.draft_kv_store = create_draft_kv_store(config, self.dflash_draft_model.kv_spec())
             config.draft_kv_bytes_per_shared_slot = self.draft_kv_store.extra_bytes_per_target_slot()
+            from sparseengine.engine.speculative.gpu_rejection_sampling import VerifySamplingWorkspace
+
+            seed = getattr(config, "seed", 0)
+            self.verify_sampling_workspace = VerifySamplingWorkspace(
+                min(config.speculative_max_batch_size, config.max_decoding_seqs),
+                int(self.model.lm_head.num_embeddings), self.device, seed,
+            )
+            conf_sched.decision_stream = self._spec_copy_stream
             self.dflash_proposer = DFlashProposer(
                 store=self.draft_kv_store,
                 draft_model=self.dflash_draft_model,
+                seed=seed,
                 embed_tokens=self.model.model.embed_tokens,
                 lm_head=self.model.lm_head,
                 num_speculative_tokens=max_k,
                 confidence_scheduler=conf_sched,
                 device=self.device,
             )
-        elif spec_method == "mtp":
-            from sparseengine.engine.speculative.confidence_scheduler import (
-                ConfidenceScheduler,
-            )
-            from sparseengine.engine.speculative.mtp import MTPProposer
-
-            max_k = int(config.resolved_num_speculative_tokens)
-            use_conf = bool(getattr(config, "speculative_confidence_scheduling", True))
-            conf_sched = ConfidenceScheduler(
-                available_widths=self.verify_width_buckets,
-                enabled=use_conf,
-                min_survival_threshold=float(
-                    getattr(config, "speculative_confidence_threshold", 0.0)
-                ),
-            )
-            from sparseengine.engine.cache_manager.draft_kv import DraftKVSpec, create_draft_kv_store
-
-            spec = DraftKVSpec(
-                num_layers=1, num_kv_heads=1, head_dim=0, dtype=config.hf_config.dtype,
-                is_mla=True, mla_dim=self.model.mtp_layer.latent_dim, block_size=max_k + 1,
-                carry_hidden_size=config.hf_config.hidden_size,
-            )
-            self.draft_kv_store = create_draft_kv_store(config, spec)
-            config.draft_kv_bytes_per_shared_slot = self.draft_kv_store.extra_bytes_per_target_slot()
-            self.mtp_proposer = MTPProposer(
-                model=self.model,
-                store=self.draft_kv_store,
-                num_speculative_tokens=max_k,
-                confidence_scheduler=conf_sched,
-                device=self.device,
-            )
-        elif spec_method:
-            max_k = int(config.resolved_num_speculative_tokens)
-            self.verify_width_buckets = (max_k + 1,)
         release_unused_device_memory(self.platform)
         self.startup_memory_profiler = StartupMemoryProfiler(
             self.platform,
             self.device,
         )
         self.profiling_kv_slots = profiling_kv_slots(config)
-        self.profiling_kv_budget_bytes = profiling_kv_budget_bytes(
-            config,
-            self.profiling_kv_slots,
-        )
         profiling_config = copy.copy(config)
         profiling_config.startup_cache_phase = "profiling"
         # Only DFlash-family CUDA Graph profiling needs a temporary draft store.
         if self.dflash_proposer is None or not config.decode_graph:
             profiling_config.draft_kv_bytes_per_shared_slot = 0
+        self.profiling_kv_budget_bytes = profiling_kv_budget_bytes(
+            profiling_config, self.profiling_kv_slots,
+        )
         if self.recurrent_state_manager is not None and config.resolved_prefix_cache_mode == "radix":
             profiling_config.prefix_cache_requested_max_blocks = 1
             self.profiling_kv_budget_bytes += self.recurrent_state_manager.bytes_per_row
             self.profiling_kv_budget_bytes = max(
                 self.profiling_kv_budget_bytes,
-                profiling_kv_budget_bytes(config, config.prefix_cache_block_size)
+                profiling_kv_budget_bytes(profiling_config, config.prefix_cache_block_size)
                 + self.recurrent_state_manager.bytes_per_row,
             )
         self._build_cache_runtime(
@@ -725,7 +712,7 @@ class ModelRunner:
         self.verify_graph_runner = None
         if getattr(runtime_config, "resolved_speculative_method", ""):
             from sparseengine.engine.speculative.verify_runner import (
-                SpeculativeVerifyGraphRunner,
+                SpeculativeVerifyGraphRunner, verify_batch_buckets,
             )
 
             validate_speculative_verify_model(self.model)
@@ -736,14 +723,7 @@ class ModelRunner:
             # Use compact power-of-two batch buckets for verify graphs so
             # multi-width DSpark capture (e.g. 4 widths) does not allocate
             # 60+ independent CUDA Graph pools at startup.
-            preferred_verify_buckets = (1, 2, 4, 8, 16, 32, 64)
-            verify_capture_sizes = [
-                size for size in preferred_verify_buckets if size <= max_spec_batch
-            ]
-            if max_spec_batch > 0 and max_spec_batch not in verify_capture_sizes:
-                verify_capture_sizes.append(max_spec_batch)
-            if not verify_capture_sizes:
-                verify_capture_sizes = [max(1, max_spec_batch)]
+            verify_capture_sizes = verify_batch_buckets(max_spec_batch)
             verify_width = int(runtime_config.resolved_num_speculative_tokens) + 1
             capture_layers = (
                 self.dflash_proposer.target_layer_ids
@@ -920,19 +900,8 @@ class ModelRunner:
         if not method:
             return
         from sparseengine.engine.speculative.controller import SpeculativeController
-        from sparseengine.engine.speculative.suffix_proposer import SuffixProposer
-        from sparseengine.engine.speculative.tp_sync import SpeculativeTpSync
 
-        if method == "suffix":
-            proposer = SuffixProposer(
-                num_speculative_tokens=int(self.config.resolved_num_speculative_tokens),
-                min_n=int(self.config.speculative_ngram_min_n),
-                max_n=int(self.config.speculative_ngram_max_n),
-            )
-        elif method == "mtp":
-            proposer = self.mtp_proposer
-        else:
-            proposer = self.dflash_proposer
+        proposer = self.dflash_proposer
         if proposer is None:
             raise RuntimeError(f"Speculative proposer for {method!r} is not initialized.")
         self.speculative_controller = SpeculativeController(
@@ -941,7 +910,6 @@ class ModelRunner:
             runtime_state=self.runtime_state,
             available_widths=self.verify_width_buckets,
         )
-        self.speculative_tp_sync = SpeculativeTpSync(self.parallel_context.attn_tp)
         if self.parallel_context.attn_tp_rank == 0:
             logger.info(
                 "Speculative decoding enabled: method={} num_draft_tokens={} max_batch_size={} confidence_scheduling={}.",
@@ -1021,11 +989,11 @@ class ModelRunner:
         if self.config.decode_graph and self.decode_graph_runner is not None:
             self.decode_graph_runner.clear_captured_graphs()
             self.platform.synchronize()
+        if getattr(self, "draft_graph_runner", None) is not None:
+            self.draft_graph_runner.clear()
         if getattr(self, "verify_graph_runner", None) is not None:
             self.verify_graph_runner.clear()
             self.platform.synchronize()
-        if getattr(self, "mtp_proposer", None) is not None:
-            self.mtp_proposer.clear()
         if getattr(self, "recurrent_state_manager", None) is not None:
             self.recurrent_state_manager.release_prefix_snapshot_pool(force=True)
         close_runtime_operators = getattr(self.model, "close_runtime_operators", None)
@@ -1144,7 +1112,8 @@ class ModelRunner:
                     result = method(*args)
             except BaseException as exc:
                 local_error = exc
-            if method_name in {"submit_async", "collect_async", "retire_async"}:
+            if method_name in {"submit_async", "collect_async", "retire_async",
+                               "submit_speculative", "collect_speculative"}:
                 self._sync_tp_host_status(method_name, local_error, synchronize=False)
                 if local_error is not None:
                     raise local_error
@@ -1346,8 +1315,6 @@ class ModelRunner:
         self._startup_warmup_active = bool(active)
 
     def reset_after_warmup(self) -> None:
-        if getattr(self, "mtp_proposer", None) is not None:
-            self.mtp_proposer.clear()
         reset_after_warmup = getattr(self.runtime_state, "reset_after_warmup", None)
         if callable(reset_after_warmup):
             reset_after_warmup()
@@ -1405,13 +1372,13 @@ class ModelRunner:
 
     def _assert_cache_release(self, seq_ids) -> None:
         # Terminal/control path only; never add a synchronization to decode.
-        from sparseengine.platforms import device_runtime
 
         if device_runtime.is_stream_capturing():
             raise RuntimeError("Cache ownership cannot change during graph capture.")
         asynchronous = getattr(self, "_async_execution", None)
         if asynchronous is not None:
             asynchronous.assert_releasable(seq_ids)
+        self._join_speculative_write(release=True)
 
     def free_slots(self, seq_id: int):
         """通知 CacheManager 释放该序列占用的物理显存位子"""
@@ -2035,7 +2002,6 @@ class ModelRunner:
             return
         from sparseengine.engine.speculative.protocol import SpeculativeProposal
 
-        return_hidden = str(self.config.resolved_speculative_method) == "mtp"
         widths = self.verify_width_buckets or (
             int(self.config.resolved_num_speculative_tokens) + 1,
         )
@@ -2050,7 +2016,7 @@ class ModelRunner:
                     seqs,
                     dummy_proposal,
                     use_cuda_graph=bool(self.config.decode_graph),
-                    return_hidden_states=return_hidden,
+                    return_hidden_states=False,
                     replay_after_capture=False,
                 )
             finally:
@@ -2086,6 +2052,15 @@ class ModelRunner:
                     GpuSpeculativeProposal(scratch_drafts, scratch_counts, scratch_anchors, scratch_pos, width),
                     in_buf, pos_buf,
                 )
+        from sparseengine.engine.speculative.gpu_rejection_sampling import warm_verify_sampling
+        warm_verify_sampling(self.verify_sampling_workspace, self.dflash_draft_model,
+                             self.model.lm_head, self.speculative_tp_sync, sorted_widths)
+        if self.parallel_context.attn_tp_size > 1:
+            from sparseengine.engine.speculative.sharded_verify import sharded_argmax
+
+            head = self.model.lm_head
+            local = head.weight.new_zeros((1, head.weight.size(0)))
+            sharded_argmax(local, head.vocab_start_idx, self.parallel_context.attn_tp)
         recurrent = self.recurrent_state_manager
         if recurrent is not None and hasattr(recurrent, "verify_rows"):
             from sparseengine.kernels.triton.qwen3_5.gdn_verify_commit import (
@@ -2156,7 +2131,8 @@ class ModelRunner:
         with profiler.record("model_run_verify"):
             ctx = get_context()
             hidden_states = self.model(input_ids, positions)
-            logits = self.model.compute_logits(hidden_states)
+            logits = (self.model.lm_head.forward_local_logits(hidden_states)
+                      if self.parallel_context.attn_tp_size > 1 else self.model.compute_logits(hidden_states))
             captured = (
                 torch.cat(ctx.captured_hidden_states, dim=-1)
                 if ctx.captured_hidden_states
@@ -2164,8 +2140,52 @@ class ModelRunner:
             )
         return logits, (hidden_states if return_hidden_states else None), captured
 
+    def _join_speculative_write(self, *, release=False):
+        if getattr(self, "_spec_aux_pending", False):
+            if release:
+                self._spec_aux_done.synchronize()
+            else:
+                device_runtime.wait_event(self._spec_aux_done, self.device)
+            self._spec_aux_pending = False
+
+    def _publish_and_write_draft(self, seqs, proposal, hidden, packed, counts):
+        allocator = getattr(self.cache_manager, "_step_host_allocator", None)
+        if allocator is not None:
+            host = allocator.acquire_pinned_host(tuple(packed.shape), packed.dtype)
+        else:
+            buf = self._spec_publish_host_buf
+            if buf is None or buf.dtype != packed.dtype or buf.numel() < packed.numel():
+                buf = self._spec_publish_host_buf = torch.empty(
+                    packed.numel(), dtype=packed.dtype, device="cpu", pin_memory=True,
+                )
+            host = buf[:packed.numel()].view_as(packed)
+
+        # All three streams consume immutable inputs until the next forward or release.
+        main = device_runtime.current_stream(self.device)
+        positions = proposal.positions_gpu.int()[:, None] + torch.arange(proposal.verify_width, dtype=torch.int32, device=self.device)
+        counts = counts.to(torch.int32).contiguous()
+        slots = self.draft_kv_store.device_verify_slots(seqs, positions, counts).int().contiguous()
+        # Retirement recycles pinned staging, so the copy fence must cover
+        # the upload of this ticket's draft-slot metadata too.
+        verify_done = main.record_event()
+        self._spec_copy_stream.wait_event(verify_done)
+        with device_runtime.stream_context(self._spec_copy_stream):
+            host.copy_(packed, non_blocking=True)
+            copied = self._spec_copy_stream.record_event()
+        self._spec_aux_stream.wait_event(verify_done)
+        with device_runtime.stream_context(self._spec_aux_stream):
+            try:
+                for tensor in (hidden, positions, slots, counts):
+                    tensor.record_stream(self._spec_aux_stream)
+                self.dflash_proposer.write_verify_features(hidden, positions, slots, counts)
+            finally:
+                self._spec_aux_done.record(self._spec_aux_stream)
+                self._spec_aux_pending = True
+        packed.record_stream(self._spec_copy_stream)
+        return host, copied
+
     @cpu_timing.timed
-    def run_speculative_step(self, seqs):
+    def run_speculative_step(self, seqs, forced_rows=()):
         from sparseengine.engine.speculative.protocol import GpuSpeculativeProposal, VerificationOutcome
 
         controller = self.speculative_controller
@@ -2181,22 +2201,10 @@ class ModelRunner:
                 excluded = [seq for seq, capacity in zip(seqs, row_capacities) if capacity == 1]
                 verify_seqs = [seq for seq, capacity in zip(seqs, row_capacities) if capacity != 1]
         tp_sync = self.speculative_tp_sync
-        if self.parallel_context.attn_tp_size == 1:
-            proposal = controller.propose_for_batch(verify_seqs, reserved_decode_slots=len(excluded))
-        else:
-            # Neural draft TP is rejected at configuration. Suffix proposes
-            # only on rank zero and publishes a small host proposal.
-            proposal = None
-            local_error = None
-            if self.parallel_context.attn_tp_rank == 0:
-                try:
-                    proposal = controller.propose_for_batch(verify_seqs, reserved_decode_slots=len(excluded))
-                except BaseException as exc:
-                    local_error = exc
-            self._sync_tp_rpc_status("speculative_proposal", local_error)
-            if local_error is not None:
-                raise local_error
-            proposal = tp_sync.broadcast_host(proposal)
+        self._join_speculative_write()
+        proposal = controller.propose_for_batch(
+            verify_seqs, reserved_decode_slots=len(excluded), forced_rows=forced_rows,
+        )
         if proposal is None:
             return None
         if isinstance(proposal, GpuSpeculativeProposal):
@@ -2233,9 +2241,6 @@ class ModelRunner:
         )
         from sparseengine.engine.speculative.protocol import GpuSpeculativeProposal
 
-        need_hidden = bool(return_hidden_states) or (
-            getattr(self, "mtp_proposer", None) is not None
-        )
         with profiler.record("model_run_speculative_verify"):
             committed = False
             try:
@@ -2243,32 +2248,40 @@ class ModelRunner:
                     seqs,
                     proposal,
                     use_cuda_graph=bool(self.config.decode_graph),
-                    return_hidden_states=need_hidden,
+                    return_hidden_states=return_hidden_states,
                 )
-                outcomes = None
-                if self.parallel_context.attn_tp_rank == 0:
-                    outcomes = verify_speculative_batch(
-                        seqs,
-                        verify_logits,
-                        proposal,
-                        default_eos_token_ids=self.config.eos_token_ids,
-                        tp_sync=self.speculative_tp_sync if isinstance(proposal, GpuSpeculativeProposal) else None,
-                    )
-                    retained_counts = [int(o.retained_kv_slots) for o in outcomes]
-                    accepted_inputs = [
-                        [int(seq.decode_input_token)]
-                        + [int(t) for t in o.emitted_tokens[: int(o.retained_kv_slots) - 1]]
-                        for seq, o in zip(seqs, outcomes)
-                    ]
-                    commit_payload = [retained_counts, accepted_inputs]
-                else:
-                    commit_payload = [None, None]
+                early_write = (
+                    isinstance(proposal, GpuSpeculativeProposal) and verify_features is not None
+                    and getattr(self, "_spec_aux_stream", None) is not None
+                    and all(seq.should_publish_sample for seq in seqs)
+                )
+                def on_publish(packed, counts, tokens):
+                    return self._publish_and_write_draft(seqs, proposal, verify_features, packed, counts)
 
-                if self.parallel_context.attn_tp_size > 1:
-                    commit_payload = self.speculative_tp_sync.broadcast_host(commit_payload)
-                retained_counts, accepted_inputs = commit_payload
+                outcomes = verify_speculative_batch(
+                    seqs,
+                    verify_logits,
+                    proposal,
+                    default_eos_token_ids=self.config.eos_token_ids,
+                    workspace=self.verify_sampling_workspace, on_publish=on_publish if early_write else None,
+                    tp_sync=self.speculative_tp_sync if isinstance(proposal, GpuSpeculativeProposal) else None,
+                )
+                if early_write:
+                    outcomes = outcomes.outcomes()
+                    confidence = self.dflash_proposer.confidence_scheduler
+                    if confidence is not None:
+                        confidence.retire_device_decision(confidence.published_width)
+                retained_counts = [int(o.retained_kv_slots) for o in outcomes]
+                accepted_inputs = [
+                    [int(seq.decode_input_token)]
+                    + [int(t) for t in o.emitted_tokens[: int(o.retained_kv_slots) - 1]]
+                    for seq, o in zip(seqs, outcomes)
+                ]
 
                 def write_accepted_draft(committed_slots):
+                    if early_write:
+                        self.draft_kv_store.finish_verify_write(seqs, retained_counts)
+                        return
                     if (
                         getattr(self, "dflash_proposer", None) is not None
                         and verify_features is not None
@@ -2278,18 +2291,6 @@ class ModelRunner:
                             verify_features,
                             proposal.verify_width,
                             retained_counts,
-                            committed_slots,
-                        )
-                    if (
-                        getattr(self, "mtp_proposer", None) is not None
-                        and verify_hidden is not None
-                    ):
-                        self.mtp_proposer.ingest_verify_hidden(
-                            seqs,
-                            verify_hidden,
-                            proposal.verify_width,
-                            retained_counts,
-                            accepted_inputs,
                             committed_slots,
                         )
 
@@ -2304,6 +2305,7 @@ class ModelRunner:
                 return outcomes if self.parallel_context.attn_tp_rank == 0 else None
             finally:
                 if not committed:
+                    self._join_speculative_write()
                     self.runtime_state.rollback_verify_step()
                 reset_context()
 
@@ -2323,6 +2325,14 @@ class ModelRunner:
         self.dp_idle_graphs[capacity] = self.decode_graph_runner.capture_idle_experts(
             self._forward_dp_idle, self.device
         )
+
+    def submit_speculative(self, ticket, seqs):
+        if not hasattr(self, "_async_execution"):
+            self._async_execution = AsyncExecution(self)
+        return self._async_execution.submit_speculative(ticket, seqs)
+
+    def collect_speculative(self, ticket, discarded=()):
+        return self._async_execution.collect_speculative(ticket, discarded)
 
     def submit_async(self, ticket: int, seqs: list[Sequence], is_prefill: bool):
         if not hasattr(self, "_async_execution"):
@@ -2367,8 +2377,6 @@ class ModelRunner:
                 )
             else:
                 hidden_states = self.model(input_ids, positions)
-            if getattr(self, "_capture_final_hidden", False):
-                self._last_final_hidden = hidden_states
             logits = self.model.compute_logits(hidden_states)
         self._record_debug_logits(logits)
         return logits
@@ -2487,10 +2495,9 @@ class ModelRunner:
             dflash_capture = getattr(self, "dflash_proposer", None) is not None and (
                 in_production or profile_spec_capture
             )
-            mtp_capture = getattr(self, "mtp_proposer", None) is not None and (
-                in_production or profile_spec_capture
-            )
-            if not is_prefill and not (dflash_capture or mtp_capture):
+            if dflash_capture:
+                self._join_speculative_write()
+            if not is_prefill and not dflash_capture:
                 try:
                     if self.config.decode_graph and not dp_eager:
                         logits, graph_token_ids = self.decode_graph_runner.run(
@@ -2532,8 +2539,6 @@ class ModelRunner:
             if dflash_capture:
                 ctx.capture_hidden_layer_ids = self.dflash_proposer.target_layer_ids
                 ctx.captured_hidden_states = []
-            self._capture_final_hidden = mtp_capture
-            self._last_final_hidden = None
             
             # 2. 准备稀疏化状态
             with profiler.record("model_sparse_prepare"):
@@ -2542,10 +2547,9 @@ class ModelRunner:
             
             # 3. 前向计算
             logits = self.run_model(input_ids, positions, is_prefill)
-            self._capture_final_hidden = False
-            if dflash_capture or mtp_capture:
+            if dflash_capture:
                 if profile_spec_capture:
-                    if dflash_capture and ctx.captured_hidden_states:
+                    if ctx.captured_hidden_states:
                         chunk = min(4096, int(ctx.captured_hidden_states[0].shape[0]))
                         if chunk > 0:
                             sample_pos = torch.arange(chunk, device=self.device)
@@ -2557,25 +2561,15 @@ class ModelRunner:
                             )
                             del sample_feat, sample_pos
                         ctx.captured_hidden_states.clear()
-                    self._last_final_hidden = None
                 else:
                     offsets = ctx.cu_seqlens_q.tolist() if is_prefill else list(range(len(seqs) + 1))
                     starts = [s.num_prefilled_tokens if is_prefill else s.decode_input_position for s in seqs]
                     slots = (self.cache_manager.layer_batch_state.slot_mapping
                              if self.draft_kv_store.extra_bytes_per_target_slot() else None)
-                    if dflash_capture:
-                        self.dflash_proposer.ingest_features(
-                            seqs, ctx.captured_hidden_states, offsets, starts, slots
-                        )
-                        ctx.captured_hidden_states.clear()
-                    else:
-                        for seq, start, lo, hi in zip(seqs, starts, offsets, offsets[1:]):
-                            tokens = seq.token_ids[start:start + hi - lo] if is_prefill else [seq.decode_input_token]
-                            self.mtp_proposer.ingest(
-                                seq, start, tokens, self._last_final_hidden[lo:hi],
-                                slots[lo:hi] if slots is not None else None,
-                            )
-                        self._last_final_hidden = None
+                    self.dflash_proposer.ingest_features(
+                        seqs, ctx.captured_hidden_states, offsets, starts, slots
+                    )
+                    ctx.captured_hidden_states.clear()
 
             # 4. Token 采样 (仅 Rank 0)
             with profiler.record("model_sampler"):

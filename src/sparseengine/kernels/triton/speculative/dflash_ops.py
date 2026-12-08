@@ -1,3 +1,4 @@
+# Adapted from SGLang (python/sglang/kernels/ops/speculative/dflash.py, Apache-2.0).
 # SPDX-License-Identifier: Apache-2.0
 
 import torch
@@ -5,7 +6,6 @@ import triton
 import triton.language as tl
 
 
-# Adapted from SGLang (python/sglang/kernels/ops/speculative/dflash.py, Apache-2.0).
 @triton.jit
 def _dflash_grouped_conv(
     hidden, delta, base, out,
@@ -47,10 +47,10 @@ def dflash_grouped_conv(hidden, dynamic, base, group_size):
     return result
 
 
-# Adapted from SGLang (python/sglang/kernels/ops/speculative/dflash.py, Apache-2.0).
 @triton.jit
 def _selector_walk(
-    scores, candidates, tokens, confidences, STEPS: tl.constexpr, TOP_K: tl.constexpr,
+    scores, candidates, tokens, confidences, uniforms, temperatures, greedy_mask, q_out,
+    SAMPLED: tl.constexpr, STEPS: tl.constexpr, TOP_K: tl.constexpr,
     BLOCK: tl.constexpr, RETURN_CONF: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -65,21 +65,35 @@ def _selector_walk(
         has_nan = tl.sum(is_nan.to(tl.int32), 0) > 0
         hit = tl.where(has_nan, is_nan, values == best) & (lane < TOP_K)
         previous = tl.min(tl.where(hit, lane, TOP_K), 0)
+        if SAMPLED:
+            greedy = tl.load(greedy_mask + row)
+            if not greedy:
+                temperature = tl.load(temperatures + row)
+                scaled = (values - best) / temperature
+                p = tl.exp(scaled)
+                p /= tl.sum(p, 0)
+                u = tl.load(uniforms + output)
+                previous = tl.minimum(tl.sum((u >= tl.cumsum(p, 0)).to(tl.int32), 0), TOP_K - 1)
+            else:
+                p = (lane == previous).to(tl.float32)
+            tl.store(q_out + output * TOP_K + lane, p, mask=lane < TOP_K)
         tl.store(tokens + output, tl.load(candidates + output * TOP_K + previous))
         if RETURN_CONF:
-            confidence = 1.0 / tl.sum(tl.exp(values - best), 0)
+            confidence = tl.sum(tl.where(lane == previous, tl.exp(values - best), 0.), 0) / tl.sum(tl.exp(values - best), 0)
             tl.store(confidences + output, confidence)
 
 
-def selector_walk_triton(candidates, scores, *, return_confidences):
+def selector_walk_triton(candidates, scores, *, return_confidences, uniforms=None, temperatures=None, greedy_mask=None):
     batch, steps, top_k = candidates.shape
     tokens = torch.empty((batch, steps), dtype=torch.long, device=candidates.device)
     conf = torch.empty((batch, steps), dtype=torch.float32, device=candidates.device) if return_confidences else None
+    q = torch.empty_like(candidates, dtype=torch.float32) if uniforms is not None else None
     _selector_walk[(batch,)](
-        scores, candidates, tokens, conf, steps, top_k, triton.next_power_of_2(top_k),
+        scores.contiguous(), candidates.contiguous(), tokens, conf, uniforms, temperatures, greedy_mask, q,
+        q is not None, steps, top_k, triton.next_power_of_2(top_k),
         return_confidences, num_warps=1,
     )
-    return tokens, conf
+    return (tokens, conf, q) if q is not None else (tokens, conf)
 
 
 @triton.jit
