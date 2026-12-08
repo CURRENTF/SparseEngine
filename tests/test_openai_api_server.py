@@ -1584,6 +1584,31 @@ class OpenAIAPIServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tokenizer.chat[2]["tool_call_id"], "call_1")
         self.assertEqual(tokenizer.tools[0]["name"], "get_weather")
 
+    def test_json_tool_templates_preserve_client_declarations(self):
+        from sparseengine.entrypoints.openai.protocol.chat import ChatCompletionRequest
+        from sparseengine.entrypoints.openai.protocol.responses import ResponseRequest
+        from sparseengine.entrypoints.openai.render import _chat_request_prompt, _response_prompt
+
+        class Tokenizer:
+            chat_template = "{% for tool in tools %}{{tool | tojson}}{% endfor %}"
+
+            def apply_chat_template(self, chat, tools=None, **kwargs):
+                return json.dumps(tools)
+
+        for strict in (None, False, True):
+            function = {"description": "Look up a value", "name": "lookup"}
+            if strict is not None:
+                function["strict"] = strict
+            declaration = {"type": "function", "function": function}
+            chat = ChatCompletionRequest(
+                model="m", messages=[{"role": "user", "content": "Hello"}],
+                tools=[declaration],
+            )
+            response = ResponseRequest(model="m", input="Hello", tools=[{"type": "function", **function}])
+            expected = json.dumps([declaration])
+            self.assertEqual(_chat_request_prompt(Tokenizer(), chat), expected)
+            self.assertEqual(_response_prompt(Tokenizer(), response), expected)
+
     def test_chat_prompt_adapts_tools_for_minimax_template(self):
         from sparseengine.entrypoints.openai.protocol.chat import ChatCompletionRequest
         from sparseengine.entrypoints.openai.render import _chat_request_prompt
