@@ -273,6 +273,8 @@ def _artifact_records(args, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         record.setdefault("max_new_tokens", int(args.output_len))
         record.setdefault("sampling_temperature", float(args.temperature))
         record.setdefault("sampling_top_p", float(args.top_p))
+        record.setdefault("sampling_top_k", getattr(args, "top_k", 0))
+        record.setdefault("sampling_seed", getattr(args, "sampling_seed", None))
         record.setdefault(
             "synchronize_step_timing",
             bool(getattr(args, "synchronize_step_timing", False)),
@@ -606,6 +608,10 @@ def benchmark_task(method, length, bs, args, results_dict):
                               if normalized_method == "kvzip" else None)
         resolved_engine_config = _resolved_engine_config(llm)
         prefix_cache_stats_before = _cache_stats(llm)
+        sampling_seed = getattr(args, "sampling_seed", None)
+        if sampling_seed is not None:
+            # Start each workload from the requested seed after CUDA graph warmup.
+            torch.manual_seed(sampling_seed)
 
         prompt_token_ids = [[100] * length for _ in range(bs)]
         sampling_params = [
@@ -1052,6 +1058,7 @@ def main():
         help="Nucleus sampling top-p. Only used when temperature > 0.",
     )
     parser.add_argument("--top_k", type=int, default=0, help="Top-k cutoff. Zero disables it.")
+    parser.add_argument("--sampling_seed", type=int, help="Sampling RNG seed set after model warmup.")
     parser.add_argument(
         "--admission_wave_size",
         type=int,

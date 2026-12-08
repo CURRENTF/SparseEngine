@@ -148,6 +148,7 @@ def run_paper_decode(args):
                         if args.engine == "sparseengine":
                             command += ["--temperature", str(args.temperature), "--top_p", str(args.top_p),
                                         "--top_k", str(getattr(args, "top_k", 0)),
+                                        "--sampling_seed", str(args.seed),
                                         "--presence_penalty", str(args.presence_penalty),
                                         "--repetition_penalty", str(args.repetition_penalty)]
                         if args.prefill_wave_size:
