@@ -7,7 +7,7 @@ the runner stream; a copied result is never an alias of a graph's next output.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 import numpy as np
 import torch
@@ -62,8 +62,8 @@ class SpeculativeResult:
     transaction: tuple
     width: int
     keepalive: list
-    previous_shortfall: np.ndarray | None = None
-    has_successor: bool = False
+    successor_ticket: int | None = None
+    width_decision: tuple | None = None
 
 
 class AsyncExecution:
@@ -94,6 +94,7 @@ class AsyncExecution:
         self.submitted = self.completed = self.peak_inflight = 0
         self.host_input_pool: dict[int, list[DecodeGraphHostInputs]] = {}
         self.host_tensor_pool: dict[tuple, list[torch.Tensor]] = {}
+        self._abandoned_staging = deque()
 
         if getattr(getattr(runner, "config", None), "resolved_speculative_method", ""):
             capacity = runner.config.max_num_seqs_in_gpu
@@ -331,70 +332,94 @@ class AsyncExecution:
                 self.host_tensor_pool.setdefault(key, []).append(buffer)
         return tokens, logs
 
-    def submit_speculative_pair(self, ticket, seqs):
-        """Submit two verify tickets with disjoint slots before retiring either."""
-        from sparseengine.engine.async_scheduling.scheduler import execution_snapshot
+    def _recycle_speculative_staging(self, keepalive):
+        for buffer in keepalive:
+            if isinstance(buffer, torch.Tensor) and buffer.device.type == "cpu":
+                key = (tuple(buffer.shape), buffer.dtype, buffer.is_pinned())
+                self.host_tensor_pool.setdefault(key, []).append(buffer)
+
+    def _reap_abandoned_staging(self):
+        while self._abandoned_staging and self._abandoned_staging[0][0].query():
+            _, keepalive = self._abandoned_staging.popleft()
+            self._recycle_speculative_staging(keepalive)
+
+    def submit_speculative(self, ticket, seqs):
+        """Enqueue one verify ticket using the previous ticket's device feedback."""
+        from sparseengine.engine.async_scheduling.scheduler import speculative_execution_snapshot
         from sparseengine.engine.speculative.rejection_sampler import verify_speculative_batch
         from sparseengine.utils.context import reset_context
+
+        if ticket in self.results or len(self.results) >= 2:
+            raise RuntimeError("A speculative window allows two distinct in-flight tickets.")
+        previous = next(reversed(self.results.values()), None)
+        if previous is not None and (
+            not isinstance(previous, SpeculativeResult) or previous.successor_ticket is not None
+            or [s.seq_id for s in previous.seqs] != [s.seq_id for s in seqs]
+        ):
+            raise AsyncDrainRequired("The in-flight speculative batch must retire before changing members.")
 
         runner = self.runner
         state = runner.runtime_state
         proposer = runner.dflash_proposer
         sampler = runner.verify_sampling_workspace
         recurrent = runner.recurrent_state_manager
-        if self.results or not state.can_overlap_verify_pair(seqs, proposer.num_speculative_tokens + 1):
-            raise AsyncDrainRequired("Two speculative reservations are unavailable.")
+        self._reap_abandoned_staging()
+        self.keepalive = []
         runner.cache_manager._step_host_allocator = sampler.staging_allocator = self
         if recurrent is not None:
             recurrent._step_host_allocator = self
         try:
-            for offset in range(2):
-                self.keepalive = []
-                snapshots = [execution_snapshot(s) for s in seqs]
-                self._ensure_feedback(snapshots)
-                rows = self._upload([self._request_rows[s.seq_id] for s in snapshots])
-                if offset:
-                    previous = self.results[ticket]
-                    sampler.previous_emission = previous.publication.tokens, previous.publication.kept
-                    proposer.feedback = SpeculativeFuture(self.spec_bonus_tokens[rows], self.spec_seq_lens[rows],
-                                                          previous.width - previous.publication.kept)
-                runner._join_speculative_write()
-                proposal = runner.speculative_controller.propose_for_batch(snapshots)
-                if proposal is None:
-                    if offset:
-                        self.results[ticket].has_successor = False
-                    break
-                runner.speculative_tp_sync.broadcast_proposal(proposal.draft_tokens_gpu, proposal.draft_counts_gpu)
-                logits, _, hidden = runner.verify_graph_runner.run(
-                    snapshots, proposal, use_cuda_graph=runner.config.decode_graph)
-                width = proposal.verify_width
+            snapshots = [speculative_execution_snapshot(s) for s in seqs]
+            self._ensure_feedback(snapshots)
+            rows = self._upload([self._request_rows[s.seq_id] for s in snapshots])
+            if previous is not None:
+                sampler.previous_emission = previous.publication.tokens, previous.publication.kept
+                proposer.feedback = SpeculativeFuture(
+                    self.spec_bonus_tokens[rows], self.spec_seq_lens[rows],
+                    previous.width - previous.publication.kept,
+                )
+            runner._join_speculative_write()
+            proposal = runner.speculative_controller.propose_for_batch(snapshots)
+            if proposal is None:
+                return 0
+            runner.speculative_tp_sync.broadcast_proposal(proposal.draft_tokens_gpu, proposal.draft_counts_gpu)
+            logits, _, hidden = runner.verify_graph_runner.run(
+                snapshots, proposal, use_cuda_graph=runner.config.decode_graph,
+            )
 
-                def publish(packed, counts, tokens):
-                    state.commit_verify_recurrent_device(snapshots, counts)
-                    bonus = tokens.gather(1, (counts.long() - 1)[:, None]).flatten()
-                    self.spec_bonus_tokens.index_copy_(0, rows, bonus.long())
-                    self.spec_seq_lens.index_copy_(0, rows, (proposal.positions_gpu + counts).int())
-                    return runner._publish_and_write_draft(snapshots, proposal, hidden, packed, counts)
+            def publish(packed, counts, tokens):
+                copied = runner._publish_and_write_draft(snapshots, proposal, hidden, packed, counts)
+                state.commit_verify_recurrent_device(snapshots, counts)
+                bonus = tokens.gather(1, (counts.long() - 1)[:, None]).flatten()
+                self.spec_bonus_tokens.index_copy_(0, rows, bonus.long())
+                self.spec_seq_lens.index_copy_(0, rows, (proposal.positions_gpu + counts).int())
+                return copied
 
-                publication = verify_speculative_batch(
-                    snapshots, logits, proposal, default_eos_token_ids=runner.config.eos_token_ids,
-                    tp_sync=runner.speculative_tp_sync, workspace=sampler, on_publish=publish)
-                record = state.detach_device_verify()
-                self.results[ticket + offset] = SpeculativeResult(
-                    snapshots, publication, record, width, self.keepalive,
-                    has_successor=offset == 0)
-                self.submitted += 1
+            publication = verify_speculative_batch(
+                snapshots, logits, proposal, default_eos_token_ids=runner.config.eos_token_ids,
+                tp_sync=runner.speculative_tp_sync, workspace=sampler, on_publish=publish,
+            )
+            confidence = proposer.confidence_scheduler
+            self.results[ticket] = SpeculativeResult(
+                snapshots, publication, state.detach_device_verify(), proposal.verify_width, self.keepalive,
+                width_decision=confidence.published_width if confidence is not None else None,
+            )
+            if previous is not None:
+                previous.successor_ticket = ticket
+            self.submitted += 1
             self.peak_inflight = max(self.peak_inflight, len(self.results))
-            return len(self.results)
+            return proposal.verify_width
         except BaseException:
             runner._join_speculative_write()
             state.rollback_verify_step()
-            for key in reversed(tuple(self.results)):
-                result = self.results.pop(key)
-                state.resume_device_verify(result.transaction)
-                state.rollback_verify_step()
             raise
         finally:
+            if ticket not in self.results and self.keepalive:
+                # A declined or failed ticket can have queued both H2D and D2H.
+                # Fence it without waiting for the streams in the submit path.
+                main = device_runtime.current_stream(runner.device)
+                main.wait_stream(runner._spec_copy_stream)
+                self._abandoned_staging.append((main.record_event(), self.keepalive))
             reset_context()
             proposer.feedback = sampler.previous_emission = sampler.staging_allocator = None
             runner.cache_manager._step_host_allocator = None
@@ -402,32 +427,41 @@ class AsyncExecution:
                 recurrent._step_host_allocator = None
 
     def collect_speculative(self, ticket, discarded=()):
+        if ticket != next(iter(self.results), None):
+            raise RuntimeError("Speculative results must be collected in submission order.")
         result = self.results[ticket]
         state = self.runner.runtime_state
         outcomes = result.publication.outcomes()
+        confidence = self.runner.dflash_proposer.confidence_scheduler
+        if confidence is not None:
+            # The width copy precedes this publication on the same copy
+            # stream. All TP ranks consume the same retired decision.
+            confidence.retire_device_decision(result.width_decision)
         counts = [o.retained_kv_slots for o in outcomes]
         inputs = [[seq.decode_input_token, *o.emitted_tokens[:n - 1]]
                   for seq, o, n in zip(result.seqs, outcomes, counts, strict=True)]
-        state.resume_device_verify(result.transaction, result.previous_shortfall)
+        following = self.results[result.successor_ticket] if result.successor_ticket is not None else None
+        state.resume_device_verify(result.transaction)
         state.commit_verify_step(
-            result.seqs, counts, inputs, device_committed=True, preserve_next_slots=result.has_successor,
+            result.seqs, counts, inputs, device_committed=True,
+            preserve_next_slots=following is not None,
+            next_inflight_width=following.width if following is not None else 0,
             write_draft=lambda slots: self.runner.draft_kv_store.finish_verify_write(result.seqs, counts),
-            discarded=discarded)
+            discarded=discarded,
+        )
+        if following is not None:
+            shortfall = result.width - np.asarray(counts, dtype=np.int32)
+            following.transaction = state.shift_detached_device_verify(following.transaction, shortfall)
+            for seq, outcome in zip(following.seqs, outcomes, strict=True):
+                seq.num_tokens += outcome.retained_kv_slots
+                seq.last_token = outcome.emitted_tokens[-1]
         live = [(s, o) for s, o in zip(result.seqs, outcomes, strict=True) if s.seq_id not in discarded]
         if live:
             seqs, emitted = zip(*live)
             self.runner.sparse_controller.post_forward(seqs, False)
             self.runner.speculative_controller.record_outcomes(seqs, emitted)
-        if result.has_successor:
-            following = self.results[ticket + 1]
-            following.previous_shortfall = result.width - np.asarray(counts, dtype=np.int32)
-            for seq, outcome in zip(following.seqs, outcomes, strict=True):
-                seq.num_tokens += outcome.retained_kv_slots
-                seq.last_token = outcome.emitted_tokens[-1]
-        for buffer in result.keepalive:
-            if isinstance(buffer, torch.Tensor) and buffer.device.type == "cpu":
-                key = (tuple(buffer.shape), buffer.dtype, buffer.is_pinned())
-                self.host_tensor_pool.setdefault(key, []).append(buffer)
+        self._recycle_speculative_staging(result.keepalive)
+        self._reap_abandoned_staging()
         del self.results[ticket]
         self.completed += 1
         return outcomes if self.runner.parallel_context.attn_tp_rank == 0 else None

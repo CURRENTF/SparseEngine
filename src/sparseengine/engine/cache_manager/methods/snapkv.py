@@ -4056,12 +4056,13 @@ class SnapKVCacheManager(CacheManager):
         self._pending_verify_allocation = None
         return allocation
 
-    def resume_verify_allocation(self, allocation, shortfall=None):
+    def shift_detached_verify_allocation(self, allocation, shortfall):
+        layers, rows, old, slots, width = allocation
+        return layers, rows, {layer: old[layer] - shortfall for layer in layers}, slots, width
+
+    def resume_verify_allocation(self, allocation):
         if self._pending_verify_allocation is not None:
             raise RuntimeError("A speculative slot reservation is already active.")
-        if shortfall is not None:
-            layers, rows, old, slots, width = allocation
-            allocation = layers, rows, {i: old[i] - shortfall for i in layers}, slots, width
         self._pending_verify_allocation = allocation
 
     @torch.no_grad()
@@ -4070,7 +4071,7 @@ class SnapKVCacheManager(CacheManager):
         seqs: list[Sequence],
         retained_counts: list[int],
         accepted_input_tokens: list[list[int]],
-        *, preserve_next_slots: bool = False, discarded=(),
+        *, preserve_next_slots: bool = False, next_inflight_width: int = 0, discarded=(),
     ) -> None:
         """Retain accepted per-layer sparse KV slots and recycle rejected slots."""
         del accepted_input_tokens
@@ -4080,6 +4081,8 @@ class SnapKVCacheManager(CacheManager):
         layer_ids, layer_rows, layer_old_lens, allocated, width = pending
         if len(retained_counts) != len(seqs) or not all(1 <= k <= width for k in retained_counts):
             raise ValueError("Invalid retained counts for the sparse verify allocation.")
+        if next_inflight_width < 0 or preserve_next_slots != (next_inflight_width > 0):
+            raise ValueError("Preserving successor slots requires its positive verify width.")
         rejected = [i * width + j for i, keep in enumerate(retained_counts) for j in range(keep, width)]
         indices = torch.tensor(rejected, device=self.device, dtype=torch.long) if rejected else None
         for layer in layer_ids:
@@ -4091,9 +4094,10 @@ class SnapKVCacheManager(CacheManager):
                                    out=self.free_slots_stack[layer][ptr:ptr + len(rejected)])
                 table = self.buffer_req_to_token_slots[layer]
                 for row, start, keep in zip(rows, old_lens, retained_counts):
-                    if keep < width and not preserve_next_slots:
-                        table[row, start + keep:start + width] = 0
-            self.row_seq_lens[layer][rows] = old_lens + retained_counts
+                    end = start + keep + next_inflight_width
+                    if end < start + width:
+                        table[row, end:start + width] = 0
+            self.row_seq_lens[layer][rows] = old_lens + retained_counts + next_inflight_width
         for layer in layer_ids:
             self._num_free_slots[layer] += len(rejected)
         self._pending_verify_allocation = None

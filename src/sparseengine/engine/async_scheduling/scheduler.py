@@ -47,6 +47,14 @@ def execution_snapshot(seq: Sequence) -> Sequence:
     return result
 
 
+def speculative_execution_snapshot(seq: Sequence) -> Sequence:
+    result = object.__new__(Sequence)
+    result.__dict__ = dict(seq.__dict__)
+    result.num_pending_outputs = 0
+    result.token_ids = _TokenHistoryView(seq.token_ids)
+    return result
+
+
 @dataclass
 class PendingStep:
     ticket: int
@@ -55,6 +63,7 @@ class PendingStep:
     is_prefill: bool
     publishes: list[bool]
     speculative: bool = False
+    spec_width: int = 0
 
 
 class AsyncScheduler:
@@ -64,6 +73,7 @@ class AsyncScheduler:
         self.retiring: set[int] = set()
         self.discarded: set[int] = set()
         self.next_ticket = 0
+        self.last_speculative_inflight = 0
         controller = getattr(engine.model_runner, "sparse_controller", None)
         self.requires_committed_token_history = bool(
             getattr(controller, "requires_committed_token_history", False))
@@ -163,37 +173,62 @@ class AsyncScheduler:
         self.pending.append(PendingStep(ticket, seqs, snapshots, is_prefill, publishes))
         return True
 
-    def _step_speculative(self):
+    def _submit_speculative(self):
         engine = self.engine
         runner = engine.model_runner
         scheduler = engine.scheduler
-        if not self.pending:
+        if len(self.pending) >= min(engine.config.async_max_inflight, 2):
+            return False
+        if getattr(engine, "_pending_prefix_prune_ids", ()):
+            return False
+        if self.pending:
+            tail = self.pending[-1]
+            seqs = list(tail.seqs)
+            if (scheduler.waiting or len(scheduler.decoding) != len(seqs)
+                    or any(s.seq_id in self.discarded or s.status != SequenceStatus.RUNNING
+                           or s not in scheduler.decoding for s in seqs)):
+                return False
+            inflight_width = tail.spec_width
+        else:
             scheduled = scheduler.schedule()
             seqs, is_prefill, preempted = scheduled
-            proposer = runner.dflash_proposer
-            width = proposer.num_speculative_tokens + 1
-            if (is_prefill or preempted or not seqs
-                    or len(seqs) > runner.speculative_controller.max_batch_size
-                    or getattr(engine, "_pending_prefix_prune_ids", ())
-                    or any(seq.is_recompute_replay or seq.benchmark_forced_token_ids is not None
-                           or not proposer.store.has_context(seq.seq_id) for seq in seqs)
-                    or not runner.runtime_state.can_overlap_verify_pair(seqs, width)):
-                return engine._step_sync(scheduled=scheduled)
-            ticket = self.next_ticket
-            self.next_ticket += 2
-            try:
-                submitted = runner.call("submit_speculative_pair", ticket, seqs)
-            except BaseException:
-                for seq in seqs:
-                    engine._release_slots_transaction(seq.seq_id, finish=False)
-                    scheduler.abort(seq.seq_id)
-                raise
-            if not submitted:
-                return engine._step_sync(scheduled=scheduled)
-            for offset in range(submitted):
-                self.pending.append(PendingStep(ticket + offset, list(seqs), [], False, [True] * len(seqs), True))
-            for seq in seqs:
-                seq.num_pending_outputs += submitted
+            self._sync_fallback_scheduled = scheduled
+            if is_prefill or preempted or not seqs:
+                return False
+            inflight_width = 0
+        proposer = runner.dflash_proposer
+        width = proposer.num_speculative_tokens + 1
+        if (len(seqs) > runner.speculative_controller.max_batch_size
+                or any(seq.is_recompute_replay or seq.benchmark_forced_token_ids is not None
+                       or not proposer.store.has_context(seq.seq_id) for seq in seqs)
+                or not runner.runtime_state.can_submit_speculative_async(seqs, width, inflight_width=inflight_width)):
+            return False
+        ticket = self.next_ticket
+        self.next_ticket += 1
+        actual_width = runner.call("submit_speculative", ticket, seqs)
+        if not actual_width:
+            return False
+        self.pending.append(PendingStep(
+            ticket, list(seqs), [], False, [True] * len(seqs), speculative=True, spec_width=actual_width,
+        ))
+        for seq in seqs:
+            seq.num_pending_outputs += 1
+        return True
+
+    def _step_speculative(self, *, drain=False):
+        engine = self.engine
+        runner = engine.model_runner
+        scheduler = engine.scheduler
+        self._sync_fallback_scheduled = None
+        max_inflight = min(engine.config.async_max_inflight, 2)
+        while not drain and len(self.pending) < max_inflight:
+            if not self._submit_speculative():
+                break
+        self.last_speculative_inflight = len(self.pending)
+        if not self.pending:
+            scheduled = self._sync_fallback_scheduled
+            self._sync_fallback_scheduled = None
+            return engine._step_sync(scheduled=scheduled)
 
         pending = self.pending[0]
         outcomes = runner.call("collect_speculative", pending.ticket, sorted(self.discarded))
@@ -233,7 +268,7 @@ class AsyncScheduler:
         if drain and not self.pending:
             raise RuntimeError("Cannot drain an empty async queue")
         if getattr(engine.config, "resolved_speculative_method", ""):
-            return self._step_speculative()
+            return self._step_speculative(drain=drain)
         with profiler.record("step"):
             while not drain and len(self.pending) < engine.config.async_max_inflight:
                 if not self._submit():

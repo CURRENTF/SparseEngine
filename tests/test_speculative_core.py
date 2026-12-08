@@ -689,11 +689,247 @@ def test_retiring_first_verify_preserves_optimistic_successor_slots():
     # The successor graph sees the first acceptance on device before either CPU commit.
     manager.buffer_req_to_token_slots[row, 5:9] = second_slots
     manager.resume_verify_allocation(first)
-    manager.commit_verify_step([seq], [2], [[4, 5]], preserve_next_slots=True)
-    manager.resume_verify_allocation(second, np.array([2], dtype=np.int32))
+    manager.commit_verify_step([seq], [2], [[4, 5]], preserve_next_slots=True, next_inflight_width=width)
+    assert manager.row_seq_lens[row] == 5 + width
+    manager.resume_verify_allocation(manager.shift_detached_verify_allocation(second, np.array([2], dtype=np.int32)))
     manager.commit_verify_step([seq], [3], [[6, 7, 8]])
     assert manager.row_seq_lens[row] == 8
     torch.testing.assert_close(manager.buffer_req_to_token_slots[row, :8],
                                torch.cat((prompt_slots, first_slots[:2], second_slots[:3])))
     manager.free_seq(seq.seq_id)
     assert manager.num_free_slots == original
+
+
+def test_speculative_scheduler_keeps_a_continuous_window_and_drains_boundaries():
+    from collections import deque
+
+    from sparseengine.engine.async_scheduling.scheduler import AsyncScheduler
+    from sparseengine.engine.scheduler import Scheduler
+    from sparseengine.engine.sequence import SequenceStatus
+    from sparseengine.engine.speculative.protocol import VerificationOutcome
+
+    requests = [
+        Sequence([1, 2, 3], SamplingParams(max_tokens=256, eos_token_ids=[99])),
+        Sequence([1, 2, 3], SamplingParams(max_tokens=256)),
+    ]
+    for seq in requests:
+        seq.status = SequenceStatus.RUNNING
+        seq.append_token(4)
+
+    waiting = deque()
+    decoding = deque(requests)
+    launches = []
+    completions = []
+    released = []
+    scheduled = []
+    widths = (8, 4, 8, 2, 6)
+    tickets = {}
+    fail_next = False
+
+    def call(method, ticket, seqs=None):
+        nonlocal fail_next
+        if method == "submit_speculative":
+            if fail_next:
+                fail_next = False
+                raise ValueError("failed verify submission")
+            index = len(launches)
+            width = widths[index % len(widths)]
+            launches.append((ticket, width))
+            tickets[ticket] = (index, width, seqs)
+            return width
+        if method == "collect_speculative":
+            index, width, batch = tickets.pop(ticket)
+            completions.append(ticket)
+            assert list(seqs) == ([requests[0].seq_id] if index == 8 else [])
+            keep = index % width + 1
+            return [
+                VerificationOutcome([99] if index == 7 and seq is requests[0] else [5] * keep,
+                                    keep - 1, width - 1, keep)
+                for seq in batch
+            ]
+        assert method == "retire_async"
+        released.extend(ticket)
+
+    def schedule():
+        row = ([waiting.popleft()], True, []) if waiting else (list(decoding), False, [])
+        scheduled.append(row)
+        return row
+
+    scheduler = SimpleNamespace(
+        waiting=waiting, decoding=decoding, schedule=schedule, eos_token_ids=(),
+        prefill_execution_mode_counts=lambda: dict(chunked=0, full=0, raw_offload=0),
+    )
+    scheduler.postprocess_multi_token = lambda *args: Scheduler.postprocess_multi_token(scheduler, *args)
+    runtime = SimpleNamespace(can_submit_speculative_async=lambda *args, **kwargs: True)
+    runner = SimpleNamespace(
+        runtime_state=runtime, call=call, speculative_controller=SimpleNamespace(max_batch_size=2),
+        dflash_proposer=SimpleNamespace(num_speculative_tokens=7, store=SimpleNamespace(has_context=lambda _: True)),
+    )
+    sync = []
+    engine = SimpleNamespace(
+        model_runner=runner, scheduler=scheduler,
+        config=SimpleNamespace(async_max_inflight=4, resolved_speculative_method="dspark"),
+        _throughput_logger=SimpleNamespace(record_step=lambda *_: None, record_state=lambda *_: None),
+        _step_sync=lambda *, scheduled: sync.append(scheduled),
+    )
+    overlap = AsyncScheduler(engine)
+    overlap.step()
+    assert len(launches) == 2 and len(completions) == 1
+    assert overlap.pending[0].spec_width == 4
+
+    import pytest
+    fail_next = True
+    with pytest.raises(ValueError, match="failed verify submission"):
+        overlap.step()
+    assert len(overlap.pending) == len(tickets) == 1
+    assert all(seq.num_pending_outputs == 1 for seq in requests)
+
+    for index in range(1, 24):
+        before = len(launches), len(completions)
+        overlap.step()
+        if index == 8:
+            assert len(launches) == before[0] and not overlap.pending
+            assert released == [requests[0].seq_id]
+        else:
+            assert len(launches) == before[0] + (2 if index == 9 else 1)
+            assert len(overlap.pending) == 1
+        assert len(completions) == before[1] + 1
+
+    waiting.append(Sequence([77]))
+    previous = len(launches)
+    overlap.step()  # a waiting prefill drains the in-flight successor
+    assert not overlap.pending and len(launches) == previous
+    overlap.step()
+    assert sync[-1] is scheduled[-1] and sync[-1][1]
+    overlap.step()
+    previous = len(launches)
+    overlap.step(drain=True)
+    assert not overlap.pending and len(launches) == previous
+    assert not tickets
+    assert all(seq.num_pending_outputs == 0 for seq in requests)
+
+
+def test_variable_width_reservations_match_sequential_slot_history(monkeypatch):
+    import numpy as np
+    from collections import deque
+    from sparseengine.engine.cache_manager import standard
+    from sparseengine.engine.cache_manager.methods import snapkv
+    from sparseengine.engine.speculative.verify_runner import VerifyGraphBuffers
+    from test_prefix_cache import _make_standard_manager_for_prefix
+
+    class CpuProposal(list):
+        def __init__(self, width, shortfall):
+            super().__init__([[5] * (width - 1)])
+            self.previous_shortfall = torch.tensor([shortfall], dtype=torch.int32)
+
+    def pack_cpu_inputs(*_args):
+        # Exercise the real cache preparation in CPU mode without the CUDA input kernel.
+        pass
+
+    for module in (standard, snapkv):
+        monkeypatch.setattr(module, "GpuSpeculativeProposal", CpuProposal)
+        monkeypatch.setattr(module, "pack_verify_inputs", pack_cpu_inputs)
+
+    for sparse in (False, True):
+        seq = Sequence([1, 2, 3], SamplingParams(max_tokens=256))
+        seq.append_token(4)
+        device = torch.device("cpu")
+        if sparse:
+            manager = object.__new__(snapkv.SnapKVCacheManager)
+            manager.device = device
+            manager.max_model_len = 256
+            manager.num_layers = 2
+            manager.kv_transformer_layer_indices = lambda: (0, 1)
+            manager.buffer_req_to_token_slots = torch.zeros(2, 1, 256, dtype=torch.int32)
+            manager.seq_id_to_row = [{seq.seq_id: 0} for _ in range(2)]
+            manager.row_seq_lens = [np.asarray([3], dtype=np.int32) for _ in range(2)]
+            manager.layer_batch_states = [SimpleNamespace(), SimpleNamespace()]
+            manager._verify_static_buffers = {}
+            manager._verify_layer_ids = None
+            manager.free_rows = [deque(), deque()]
+            manager.free_slots_stack = torch.stack([torch.arange(1, 257, dtype=torch.int32)] * 2)
+            manager._num_free_slots = [253, 253]
+            manager.buffer_req_to_token_slots[:, 0, :3] = torch.tensor([254, 255, 256])
+            manager.reset_prefill_execution_state = lambda _: None
+            manager._clear_prefill_attention_scores = lambda _: None
+            manager._clear_decode_query_rows = lambda *_: None
+            manager._raw_kv_prefetcher = SimpleNamespace(clear=lambda: None)
+            manager.raw_kv_offload_buffer = SimpleNamespace(release_layer=lambda **_: None)
+            manager._pyramidkv_long_prefill_offload_kind = lambda: None
+            tables = list(manager.buffer_req_to_token_slots[:, 0])
+            lengths = manager.row_seq_lens
+        else:
+            manager = _make_standard_manager_for_prefix()
+            manager.prefix_cache = None
+            manager.enable_prefix_caching = False
+            manager.buffer_req_to_token_slots = torch.zeros(2, 256, dtype=torch.int32)
+            manager.row_logical_lens = np.zeros_like(manager.row_seq_lens)
+            manager.free_slots_stack = torch.arange(1, 257, dtype=torch.int32)
+            manager._num_free_slots = 256
+            manager._allocate(seq.seq_id, 3)
+            row = manager.seq_id_to_row[seq.seq_id]
+            tables = [manager.buffer_req_to_token_slots[row]]
+            lengths = [manager.row_seq_lens[row:row + 1], manager.row_logical_lens[row:row + 1]]
+        assert manager.num_free_slots == 253
+        committed = [table[:3].tolist() for table in tables]
+        widths = ([8, 4, 8, 2, 6, 3] * 4)
+        counts = [1 + (height + i) % height for i, height in enumerate(widths)]
+        pending = None
+
+        def reserve(width, correction, expected_start):
+            buf = VerifyGraphBuffers.allocate(batch_capacity=1, verify_width=width, device=device, pin_memory=False)
+            args = {key: value for key, value in vars(buf).items()
+                    if key not in ("batch_capacity", "cu_seqlens_q")}
+            manager.prepare_verify_graph_step([seq], CpuProposal(width, correction), **args,
+                                              publish_slots_outside_graph=False)
+            assert buf.context_lens.item() == expected_start + width
+            if sparse:
+                slots, context, *_ = manager._get_verify_static_buffers(1, width)
+                assert context.flatten().tolist() == [expected_start + width] * len(tables)
+            else:
+                slots = buf.slot_mapping.unsqueeze(0)
+            for table, ids in zip(tables, slots, strict=True):
+                table[expected_start:expected_start + width] = ids
+            return manager.detach_verify_allocation(), slots.clone()
+
+        for index, (width, keep) in enumerate(zip(widths, counts, strict=True)):
+            old = len(committed[0])
+            if pending is None:
+                pending = reserve(width, 0, old)
+            allocation, slots = pending
+            if index == 5:
+                # A failed successor after reservation must leave its predecessor intact.
+                failed, _ = reserve(widths[index + 1], width - keep, old + keep)
+                manager.resume_verify_allocation(failed)
+                manager.rollback_verify_step()
+                assert all(length.item() == old + width for length in lengths)
+                # The successor may have written into the predecessor's rejected tail.
+                assert all(table[old:old + keep].tolist() == ids[:keep].tolist()
+                           for table, ids in zip(tables, slots, strict=True))
+
+            next_width = widths[index + 1] if index + 1 < len(widths) else 0
+            if next_width:
+                successor, successor_slots = reserve(next_width, width - keep, old + keep)
+                assert all(not torch.isin(new, prior).any()
+                           for new, prior in zip(successor_slots, slots, strict=True))
+            manager.resume_verify_allocation(allocation)
+            assert seq.decode_input_position == old
+            manager.commit_verify_step([seq], [keep], [[4] * keep], preserve_next_slots=bool(next_width),
+                                       next_inflight_width=next_width)
+            for _ in range(keep):
+                seq.append_token(4)
+            for layer, (expected, table, selected) in enumerate(zip(committed, tables, slots, strict=True)):
+                expected.extend(selected[:keep].tolist())
+                tail = successor_slots[layer].tolist() if next_width else []
+                covered = len(expected) + next_width
+                assert table[:covered].tolist() == expected + tail
+                assert torch.count_nonzero(table[covered:]) == 0
+            assert all(length.item() == len(committed[0]) + next_width for length in lengths)
+            assert manager.num_free_slots == 256 - len(committed[0]) - next_width
+            if next_width:
+                pending = (manager.shift_detached_verify_allocation(
+                    successor, np.asarray([width - keep], dtype=np.int32),
+                ), successor_slots)
+        assert seq.decode_input_position == len(committed[0])
+        manager.free_seq(seq.seq_id)
+        assert manager.num_free_slots == 256

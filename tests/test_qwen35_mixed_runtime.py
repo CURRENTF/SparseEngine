@@ -3089,13 +3089,15 @@ def test_optimistic_verify_drains_before_mixed_snapshot_and_final_token():
         can_verify_speculative_batch=lambda seqs, w, **kw: len(seqs) * w + kw.get("reserved_decode_slots", 0) <= slots)
     coordinator = SimpleNamespace(prefix_cache_block_size=16, step_reclaimable_slots=lambda: 0)
     state = RuntimeState(SimpleNamespace(max_model_len=64), manager, prefix_cache_coordinator=coordinator)
-    assert state.can_overlap_verify_pair([seq], 4)
+    assert state.can_submit_speculative_async([seq], 4)
+    slots -= 4
+    assert state.can_submit_speculative_async([seq], 4, inflight_width=4)
     slots -= 1
-    assert not state.can_overlap_verify_pair([seq], 4)
+    assert not state.can_submit_speculative_async([seq], 4, inflight_width=4)
     slots += 1
     for _ in range(5):
         seq.append_token(5)
-    assert not state.can_overlap_verify_pair([seq], 4)
+    assert not state.can_submit_speculative_async([seq], 4, inflight_width=4)
     state.prefix_cache_coordinator = None
     seq.max_tokens = seq.num_completion_tokens + 8
-    assert not state.can_overlap_verify_pair([seq], 4)
+    assert not state.can_submit_speculative_async([seq], 4, inflight_width=4)

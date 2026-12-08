@@ -65,6 +65,11 @@ class ConfidenceScheduler:
         self.published_width = None
         self._last_width = None
 
+    def retire_device_decision(self, decision):
+        if decision is not None:
+            host, _ = decision
+            self._last_width = int(host[0])
+
     def _step_cost(self, batch_size: int, width: int) -> float:
         total_tokens = int(batch_size) * int(width)
         excess = max(0, total_tokens - self.ridge_tokens)
@@ -230,7 +235,8 @@ class ConfidenceScheduler:
             ),
         )
 
-    def schedule_gpu(self, counts, confidences, max_draft_tokens, *, max_allowed_width=None, lagged=False):
+    def schedule_gpu(self, counts, confidences, max_draft_tokens, *, max_allowed_width=None,
+                     lagged=False, use_retired_decision=False):
         """Select the same width from survival curves without reading draft tokens."""
         widths_cpu = self.available_widths
         if max_allowed_width is not None:
@@ -270,7 +276,7 @@ class ConfidenceScheduler:
         decision = torch.where(allowed, selected, 0)
         if lagged:
             previous = self.published_width
-            if previous is not None:
+            if previous is not None and not use_retired_decision:
                 last, ready = previous
                 if ready.query():
                     self._last_width = int(last[0])
@@ -284,8 +290,11 @@ class ConfidenceScheduler:
                 self.published_width = host, stream.record_event()
             width = widths_cpu[-1]
             if self._last_width is not None:
-                # Carry forward the last ready choice if the newest copy is in flight.
                 width = max((w for w in widths_cpu if w <= self._last_width), default=0)
+            if width == 0 and use_retired_decision:
+                # This proposal will not produce a retirement. Let the next
+                # submission start with the widest admissible bucket again.
+                self._last_width = None
         else:
             width = int(decision.item())
         return counts.clamp_max(max(0, width - 1)), width

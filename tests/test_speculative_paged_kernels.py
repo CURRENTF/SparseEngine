@@ -454,7 +454,7 @@ def test_speculative_steady_state_does_not_allocate_pinned_host_memory(tmp_path,
         engine.admit_request([7, 8, 9, 10], SamplingParams(
             temperature=0., max_tokens=160, eos_token_ids=(94, 95),
         ))
-        submit = AsyncExecution.submit_speculative_pair
+        submit = AsyncExecution.submit_speculative
         submissions = []
 
         def guarded_submit(self, *args):
@@ -467,10 +467,29 @@ def test_speculative_steady_state_does_not_allocate_pinned_host_memory(tmp_path,
             submissions.append(result)
             return result
 
-        monkeypatch.setattr(AsyncExecution, "submit_speculative_pair", guarded_submit)
+        monkeypatch.setattr(AsyncExecution, "submit_speculative", guarded_submit)
         engine.step()  # prefill
         engine.step()
+        overlap = engine._async_scheduler
+        execution = engine.model_runner._async_execution
+        predecessor = overlap.pending[0]
+        verify = engine.model_runner.verify_graph_runner
+        original = verify.run
+        free_before = engine.model_runner.cache_manager.num_free_slots
+
+        def fail_after_reservation(*args, **kwargs):
+            original(*args, **kwargs)
+            raise RuntimeError("injected successor failure")
+
+        with monkeypatch.context() as failure:
+            failure.setattr(verify, "run", fail_after_reservation)
+            with pytest.raises(RuntimeError, match="injected successor failure"):
+                engine.step()
+        assert list(overlap.pending) == [predecessor]
+        assert list(execution.results) == [predecessor.ticket]
+        assert engine.model_runner.cache_manager.num_free_slots == free_before
         engine.step()  # warm both in-flight staging buffers
+        engine.step()  # the failed ticket's uploads have now retired
         assert submissions
         submissions.clear()
         pinned_allocations = []
@@ -487,7 +506,7 @@ def test_speculative_steady_state_does_not_allocate_pinned_host_memory(tmp_path,
         for _ in range(16):
             finished, emitted = engine.step()
             assert not finished and emitted < 0
-        assert sum(submissions) == 16
+        assert len(submissions) == 16 and all(submissions)
         assert pinned_allocations == []
     finally:
         engine.exit()

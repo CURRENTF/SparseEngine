@@ -254,7 +254,7 @@ TP_RPC_STATUS_SYNC_METHODS = PREFIX_CACHE_CONTROL_RPC_METHODS | {
     "run_speculative_verify",
     "run_speculative_step",
     "submit_async",
-    "submit_speculative_pair",
+    "submit_speculative",
     "collect_speculative",
     "collect_async",
     "retire_async",
@@ -1113,7 +1113,7 @@ class ModelRunner:
             except BaseException as exc:
                 local_error = exc
             if method_name in {"submit_async", "collect_async", "retire_async",
-                               "submit_speculative_pair", "collect_speculative"}:
+                               "submit_speculative", "collect_speculative"}:
                 self._sync_tp_host_status(method_name, local_error, synchronize=False)
                 if local_error is not None:
                     raise local_error
@@ -2268,6 +2268,9 @@ class ModelRunner:
                 )
                 if early_write:
                     outcomes = outcomes.outcomes()
+                    confidence = self.dflash_proposer.confidence_scheduler
+                    if confidence is not None:
+                        confidence.retire_device_decision(confidence.published_width)
                 retained_counts = [int(o.retained_kv_slots) for o in outcomes]
                 accepted_inputs = [
                     [int(seq.decode_input_token)]
@@ -2323,10 +2326,10 @@ class ModelRunner:
             self._forward_dp_idle, self.device
         )
 
-    def submit_speculative_pair(self, ticket, seqs):
+    def submit_speculative(self, ticket, seqs):
         if not hasattr(self, "_async_execution"):
             self._async_execution = AsyncExecution(self)
-        return self._async_execution.submit_speculative_pair(ticket, seqs)
+        return self._async_execution.submit_speculative(ticket, seqs)
 
     def collect_speculative(self, ticket, discarded=()):
         return self._async_execution.collect_speculative(ticket, discarded)

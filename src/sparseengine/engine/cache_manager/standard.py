@@ -1593,12 +1593,13 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
         self._pending_verify_allocation = None
         return allocation
 
-    def resume_verify_allocation(self, allocation, shortfall=None):
+    def shift_detached_verify_allocation(self, allocation, shortfall):
+        rows, old, logical, slots, width = allocation
+        return rows, old - shortfall, logical - shortfall, slots, width
+
+    def resume_verify_allocation(self, allocation):
         if self._pending_verify_allocation is not None:
             raise RuntimeError("A speculative slot reservation is already active.")
-        if shortfall is not None:
-            rows, old, logical, slots, width = allocation
-            allocation = rows, old - shortfall, logical - shortfall, slots, width
         self._pending_verify_allocation = allocation
 
     @torch.no_grad()
@@ -1607,7 +1608,7 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
         seqs: list[Sequence],
         retained_counts: list[int],
         accepted_input_tokens: list[list[int]],
-        *, preserve_next_slots: bool = False, discarded=(),
+        *, preserve_next_slots: bool = False, next_inflight_width: int = 0, discarded=(),
     ) -> list[torch.Tensor]:
         """Retain accepted KV slots, recycle rejected slots, and update prefix cache."""
         pending = getattr(self, "_pending_verify_allocation", None)
@@ -1619,6 +1620,8 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
         if any(not 1 <= k <= width or len(tokens) != k
                for k, tokens in zip(retained_counts, accepted_input_tokens)):
             raise ValueError("Accepted inputs must match the retained verify span.")
+        if next_inflight_width < 0 or preserve_next_slots != (next_inflight_width > 0):
+            raise ValueError("Preserving successor slots requires its positive verify width.")
 
         kept = [allocated[i, :k] for i, k in enumerate(retained_counts)]
         rejected = [allocated[i, k:] for i, k in enumerate(retained_counts) if k < width]
@@ -1629,10 +1632,11 @@ class StandardCacheManager(PrefixPruneScoringMixin, PrefixCacheMixin, CacheManag
             if seq.seq_id not in discarded:
                 self._record_prefix_materialization(seq, tokens, slots)
         for row, start, keep in zip(rows, old_lens, retained_counts):
-            if keep < width and not preserve_next_slots:
-                self.buffer_req_to_token_slots[row, start + keep:start + width] = 0
-        self.row_seq_lens[rows] = old_lens + retained_counts
-        self.row_logical_lens[rows] = old_logical + retained_counts
+            end = start + keep + next_inflight_width
+            if end < start + width:
+                self.buffer_req_to_token_slots[row, end:start + width] = 0
+        self.row_seq_lens[rows] = old_lens + retained_counts + next_inflight_width
+        self.row_logical_lens[rows] = old_logical + retained_counts + next_inflight_width
         if recycle is not None:
             self._return_prefix_device_slots(recycle)
         self._pending_verify_allocation = None

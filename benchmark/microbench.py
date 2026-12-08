@@ -18,7 +18,9 @@ src_path = str(REPO_ROOT / "src")
 if src_path not in sys.path:
     sys.path.insert(0, src_path)
 
-from benchmark.efficiency.metrics import PipelinedDecodeWindow, decode_window_fields, stage_throughput
+from benchmark.efficiency.metrics import (
+    PipelinedDecodeWindow, decode_window_fields, speculative_acceptance_metrics, stage_throughput,
+)
 from benchmark.efficiency.workload import context_boundary_kwargs, context_compaction_evidence
 from sparseengine.method_registry import (
     CANONICAL_SPARSE_METHODS,
@@ -610,6 +612,7 @@ def benchmark_task(method, length, bs, args, results_dict):
             SamplingParams(
                 temperature=float(args.temperature),
                 top_p=float(args.top_p),
+                top_k=getattr(args, "top_k", 0),
                 presence_penalty=getattr(args, "presence_penalty", 0.),
                 repetition_penalty=getattr(args, "repetition_penalty", 1.),
                 ignore_eos=True,
@@ -675,6 +678,9 @@ def benchmark_task(method, length, bs, args, results_dict):
 
         window = None
         window_graphs = []
+        window_spec_stats = []
+        window_peak_inflight = 0
+        window_sync_fallback_steps = 0
         speculative = bool(getattr(getattr(llm, "config", None), "resolved_speculative_method", ""))
         if getattr(args, "decode_window_steps", 0):
             def window_sync():
@@ -686,6 +692,8 @@ def benchmark_task(method, length, bs, args, results_dict):
                      "eager_decode_count": r["decode_graph"]["eager_static_count"]
                                            + r["decode_graph"]["force_eager_count"] + r.get("verify_graph", {}).get("eager_count", 0)}
                     for r in llm.debug_sparse_state_summaries(synchronize=True)]
+                if speculative:
+                    window_spec_stats.append(llm.speculative_stats())
             window = PipelinedDecodeWindow(bs, args.decode_window_steps,
                 decode_warmup_steps_after_full, synchronize=window_sync,
                 clock=perf_counter, graph_stats=lambda: [dict(r) for r in window_graphs], variable_width=speculative)
@@ -725,6 +733,10 @@ def benchmark_task(method, length, bs, args, results_dict):
             if strict_batch and int(getattr(llm.scheduler, "total_preemptions", 0)):
                 raise RuntimeError("Full decode batch capacity exceeded: scheduler preemption")
             if window is not None:
+                if speculative and async_scheduler is not None and window.started is not None and window.result is None:
+                    inflight = async_scheduler.last_speculative_inflight
+                    window_peak_inflight = max(window_peak_inflight, inflight)
+                    window_sync_fallback_steps += int(num_tokens < 0 and inflight == 0)
                 ticket = window.submit(is_decode=num_tokens < 0, request_ids=window_ids,
                     tokens=len(window_ids) if num_tokens < 0 and speculative else abs(num_tokens), admission_complete=window_admitted,
                     context_lengths=window_contexts,
@@ -796,6 +808,19 @@ def benchmark_task(method, length, bs, args, results_dict):
         if window is not None:
             window.boundary()
             window_result = window.require_result()
+            if speculative:
+                before, after = window_spec_stats
+                counts = {name: after[name] - before[name] for name in (
+                    "verify_steps", "verified_sequences", "bypass_steps", "total_emitted_tokens",
+                    "total_accepted_draft_tokens", "total_proposed_tokens",
+                )}
+                window_result["speculative_acceptance"] = {
+                    **counts,
+                    **speculative_acceptance_metrics([counts]),
+                    "bypass_rate": counts["bypass_steps"] / window_result["decode_steps"],
+                }
+            if speculative and getattr(llm, "_async_scheduler", None) is not None:
+                window_result.update(peak_inflight=window_peak_inflight, sync_fallback_steps=window_sync_fallback_steps)
             case_path = Path(args.output_dir) / f"{method}-{length}-{bs}"
             (case_path / "window.json").parent.mkdir(parents=True, exist_ok=True)
             (case_path / "window.json").write_text(json.dumps(window_result, indent=2) + "\n")
@@ -1026,6 +1051,7 @@ def main():
         default=1.0,
         help="Nucleus sampling top-p. Only used when temperature > 0.",
     )
+    parser.add_argument("--top_k", type=int, default=0, help="Top-k cutoff. Zero disables it.")
     parser.add_argument(
         "--admission_wave_size",
         type=int,

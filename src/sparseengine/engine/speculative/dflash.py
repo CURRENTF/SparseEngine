@@ -999,6 +999,7 @@ class DFlashProposer:
             counts_gpu, width = self.confidence_scheduler.schedule_gpu(
                 counts_gpu, confidences, self.num_speculative_tokens, max_allowed_width=max_allowed_width,
                 lagged=self.device.type == "cuda",
+                use_retired_decision=allocator is not None or self.draft_model.tp_group.size > 1,
             )
             if width == 0:
                 return None

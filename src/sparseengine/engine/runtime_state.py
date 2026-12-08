@@ -259,17 +259,17 @@ class RuntimeState:
             budget["reserved_decode_slots"] = reserved_decode_slots
         return self.cache_manager.can_verify_speculative_batch(seqs, verify_width, **budget)
 
-    def can_overlap_verify_pair(self, seqs, width):
-        # Both physical reservations must fit before the first launch. GDN scratch
-        # handles one width at a time and commits on device before the second launch.
-        if not self.can_verify_speculative_batch(seqs, width, reserved_decode_slots=len(seqs) * width):
+    def can_submit_speculative_async(self, seqs, width, *, inflight_width=0):
+        # Cache managers already count the predecessor's optimistic slots.
+        if not self.can_verify_speculative_batch(seqs, width):
             return False
-        if not self.cache_manager.can_verify_speculative_batch(seqs, 2 * width):
-            return False
+        total_width = inflight_width + width
         block = self.prefix_cache_coordinator.prefix_cache_block_size if self.prefix_cache_coordinator else 0
-        return all(self.verify_row_capacity(seq) >= 2 * width
-                   and seq.max_tokens - seq.num_completion_tokens > 2 * width
-                   and (not block or seq.decode_input_position % block + 2 * width < block)
+        minimum_remaining = total_width + 1 if inflight_width else 2
+        return all(self.cache_manager.verify_row_capacity(seq) >= width
+                   and self.config.max_model_len - seq.decode_input_position >= total_width
+                   and seq.max_tokens - seq.num_completion_tokens >= minimum_remaining
+                   and (not block or seq.decode_input_position % block + total_width < block)
                    for seq in seqs)
 
     def commit_verify_recurrent_device(self, seqs, counts):
@@ -282,11 +282,15 @@ class RuntimeState:
         self._verify_batch = None
         return batch, allocation
 
-    def resume_device_verify(self, record, shortfall=None):
+    def shift_detached_device_verify(self, record, shortfall):
+        batch, allocation = record
+        return batch, self.cache_manager.shift_detached_verify_allocation(allocation, shortfall)
+
+    def resume_device_verify(self, record):
         batch, allocation = record
         if self._verify_batch is not None:
             raise RuntimeError("Cannot resume verify over an active transaction.")
-        self.cache_manager.resume_verify_allocation(allocation, shortfall)
+        self.cache_manager.resume_verify_allocation(allocation)
         self._verify_batch = batch
 
     def verify_row_capacity(self, seq):
@@ -332,7 +336,8 @@ class RuntimeState:
     def prepare_verify_graph_in(self, **inputs):
         self.cache_manager.prepare_verify_graph_in(**inputs)
 
-    def commit_verify_step(self, seqs, retained_counts, accepted_input_tokens, *, write_draft=None, device_committed=False, preserve_next_slots=False, discarded=()):
+    def commit_verify_step(self, seqs, retained_counts, accepted_input_tokens, *, write_draft=None,
+                           device_committed=False, preserve_next_slots=False, next_inflight_width=0, discarded=()):
         if self._verify_batch is None:
             raise RuntimeError("No pending verify transaction.")
         ids, width = self._verify_batch
@@ -343,7 +348,8 @@ class RuntimeState:
                 raise ValueError("Accepted inputs must match the retained verify span.")
         slots = self.cache_manager.commit_verify_step(
             seqs, retained_counts, accepted_input_tokens,
-            **({"preserve_next_slots": True} if preserve_next_slots else {}),
+            **({"preserve_next_slots": preserve_next_slots, "next_inflight_width": next_inflight_width}
+               if preserve_next_slots or next_inflight_width else {}),
             **({"discarded": discarded} if discarded else {}),
         )
         recurrent = self.recurrent_state_manager
