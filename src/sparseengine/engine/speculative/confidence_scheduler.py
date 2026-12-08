@@ -49,6 +49,8 @@ class ConfidenceScheduler:
         self.min_survival_threshold = float(min_survival_threshold)
         self.ridge_tokens = int(ridge_tokens)
         self.compute_slope = float(compute_slope)
+        self.published_width = None
+        self.decision_stream = None
 
     def _step_cost(self, batch_size: int, width: int) -> float:
         total_tokens = int(batch_size) * int(width)
@@ -215,7 +217,7 @@ class ConfidenceScheduler:
             ),
         )
 
-    def schedule_gpu(self, counts, confidences, max_draft_tokens, *, max_allowed_width=None):
+    def schedule_gpu(self, counts, confidences, max_draft_tokens, *, max_allowed_width=None, lagged=False):
         """Select the same width from survival curves without reading draft tokens."""
         widths_cpu = self.available_widths
         if max_allowed_width is not None:
@@ -252,7 +254,26 @@ class ConfidenceScheduler:
         allowed = max_count > 0
         if batch_size >= 4:
             allowed = allowed & (scores.gather(0, best) / batch_size >= 1.05)
-        width = int(torch.where(allowed, selected, 0).item())
+        decision = torch.where(allowed, selected, 0)
+        if lagged:
+            previous = self.published_width
+            host = torch.empty(1, device="cpu", dtype=decision.dtype, pin_memory=True)
+            stream = self.decision_stream or torch.cuda.current_stream(device)
+            stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(stream):
+                host.copy_(decision, non_blocking=True)
+                decision.record_stream(stream)
+                self.published_width = host, stream.record_event()
+            width = widths_cpu[-1]
+            if previous is not None:
+                # Only the previous decision is needed. Its event precedes that
+                # iteration's target verify, acceptance and draft KV write.
+                last, ready = previous
+                ready.synchronize()
+                choice = int(last[0])
+                width = max((w for w in widths_cpu if w <= choice), default=0)
+        else:
+            width = int(decision.item())
         return counts.clamp_max(max(0, width - 1)), width
 
 

@@ -54,6 +54,7 @@ class PendingStep:
     snapshots: list[Sequence]
     is_prefill: bool
     publishes: list[bool]
+    speculative: bool = False
 
 
 class AsyncScheduler:
@@ -80,7 +81,8 @@ class AsyncScheduler:
     def _drain_discarded(self):
         while self.pending and all(s.seq_id in self.discarded for s in self.pending[0].seqs):
             pending = self.pending[0]
-            self.engine.model_runner.call("collect_async", pending.ticket, sorted(self.discarded))
+            method = "collect_speculative" if pending.speculative else "collect_async"
+            self.engine.model_runner.call(method, pending.ticket, sorted(self.discarded))
             self.pending.popleft()
             for seq, publish in zip(pending.seqs, pending.publishes):
                 if publish:
@@ -161,9 +163,75 @@ class AsyncScheduler:
         self.pending.append(PendingStep(ticket, seqs, snapshots, is_prefill, publishes))
         return True
 
+    def _step_speculative(self):
+        engine = self.engine
+        runner = engine.model_runner
+        scheduler = engine.scheduler
+        if not self.pending:
+            scheduled = scheduler.schedule()
+            seqs, is_prefill, preempted = scheduled
+            proposer = runner.dflash_proposer
+            width = proposer.num_speculative_tokens + 1
+            if (is_prefill or preempted or not seqs
+                    or len(seqs) > runner.speculative_controller.max_batch_size
+                    or getattr(engine, "_pending_prefix_prune_ids", ())
+                    or any(seq.is_recompute_replay or seq.benchmark_forced_token_ids is not None
+                           or not proposer.store.has_context(seq.seq_id) for seq in seqs)
+                    or not runner.runtime_state.can_overlap_verify_pair(seqs, width)):
+                return engine._step_sync(scheduled=scheduled)
+            ticket = self.next_ticket
+            self.next_ticket += 2
+            try:
+                submitted = runner.call("submit_speculative_pair", ticket, seqs)
+            except BaseException:
+                for seq in seqs:
+                    engine._release_slots_transaction(seq.seq_id, finish=False)
+                    scheduler.abort(seq.seq_id)
+                raise
+            if not submitted:
+                return engine._step_sync(scheduled=scheduled)
+            for offset in range(submitted):
+                self.pending.append(PendingStep(ticket + offset, list(seqs), [], False, [True] * len(seqs), True))
+            for seq in seqs:
+                seq.num_pending_outputs += submitted
+
+        pending = self.pending[0]
+        outcomes = runner.call("collect_speculative", pending.ticket, sorted(self.discarded))
+        self.pending.popleft()
+        finished = []
+        engine.last_step_prompt_cache_hits = []
+        engine.last_step_token_outputs = []
+        engine.last_step_logprob_outputs = []
+        count = 0
+        for seq, outcome in zip(pending.seqs, outcomes, strict=True):
+            seq.num_pending_outputs -= 1
+            if seq.seq_id in self.discarded:
+                continue
+            scheduler.postprocess_multi_token([seq], [outcome])
+            tokens = outcome.emitted_tokens
+            count += len(tokens)
+            engine.last_step_token_outputs.append((seq.seq_id, tokens))
+            engine.last_step_logprob_outputs.append((seq.seq_id, outcome.token_logprobs or [None] * len(tokens),
+                                                     outcome.top_logprobs or [None] * len(tokens)))
+            if seq.is_finished:
+                self.retiring.add(seq.seq_id)
+                self.discarded.add(seq.seq_id)
+                finished.append((seq.seq_id, seq.completion_token_ids, seq.completion_token_logprobs,
+                                 seq.completion_top_logprobs))
+        self._drain_discarded()
+        self._retire_ready()
+        engine._throughput_logger.record_step(-count)
+        modes = scheduler.prefill_execution_mode_counts()
+        waiting, decoding = len(scheduler.waiting), len(scheduler.decoding)
+        engine._throughput_logger.record_state(waiting + decoding, waiting, decoding,
+                                              modes["chunked"], modes["full"], modes["raw_offload"], "decode")
+        return finished, -count
+
     @cpu_timing.timed
     def step(self):
         engine = self.engine
+        if getattr(engine.config, "resolved_speculative_method", ""):
+            return self._step_speculative()
         with profiler.record("step"):
             while len(self.pending) < engine.config.async_max_inflight:
                 if not self._submit():

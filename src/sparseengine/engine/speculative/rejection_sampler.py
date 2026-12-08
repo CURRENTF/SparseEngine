@@ -389,7 +389,7 @@ def verify_speculative_batch(
     *,
     default_eos_token_ids: tuple[int, ...] = (),
     generator: torch.Generator | None = None,
-    tp_sync=None, workspace=None,
+    tp_sync=None, workspace=None, on_publish=None,
 ) -> list[VerificationOutcome]:
     """Verify ``proposal`` against target logits ``[B * W, vocab]`` or ``[B, W, vocab]``."""
     batch_size = len(seqs)
@@ -447,7 +447,7 @@ def verify_speculative_batch(
             return verify_gpu_batch(
                 seqs, logits_3d, proposal.anchors_gpu, proposal.draft_tokens_gpu[:, :width - 1],
                 proposal.draft_counts_gpu, proposal.distribution, default_eos_token_ids=default_eos_token_ids,
-                generator=generator, tp_sync=tp_sync, workspace=workspace,
+                generator=generator, tp_sync=tp_sync, workspace=workspace, on_publish=on_publish,
             )
         metadata = []
         for seq, drafts in zip(seqs, proposal.draft_tokens, strict=True):

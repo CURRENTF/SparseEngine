@@ -210,7 +210,7 @@ class SpeculativeConfig:
     num_speculative_tokens: int | None = None
     resolved_num_speculative_tokens: int = field(default=0, init=False)
     speculative_max_batch_size: int = 16
-    speculative_confidence_scheduling: bool = True
+    speculative_confidence_scheduling: bool = False
     speculative_confidence_threshold: float = 0.0
 
 

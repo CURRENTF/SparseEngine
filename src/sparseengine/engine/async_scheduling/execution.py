@@ -1,3 +1,4 @@
+# Adapted from SGLang (python/sglang/srt/managers/overlap_utils.py, Apache-2.0).
 """Ordered CUDA submissions with device token feedback and delayed host results.
 
 Only this module owns the output-copy stream. Model/cache work stays ordered on
@@ -47,13 +48,31 @@ class DeviceResult:
     output_buffers: list
 
 
+@dataclass
+class SpeculativeFuture:
+    anchors: torch.Tensor
+    positions: torch.Tensor
+    shortfall: torch.Tensor
+
+
+@dataclass
+class SpeculativeResult:
+    seqs: list
+    publication: object
+    transaction: tuple
+    width: int
+    keepalive: list
+    previous_shortfall: np.ndarray | None = None
+    has_successor: bool = False
+
+
 class AsyncExecution:
     def __init__(self, runner):
         if not device_runtime.supports_streams(runner.device):
             raise ValueError("Asynchronous execution currently requires CUDA")
         self.runner = runner
         self.copy_stream = device_runtime.new_stream(runner.device)
-        self.results: dict[int, DeviceResult] = {}
+        self.results: dict[int, DeviceResult | SpeculativeResult] = {}
         self._request_rows: dict[int, int] = {}
         self._penalty_rows: dict[int, int] = {}
         self._feedback_ready: set[int] = set()
@@ -75,6 +94,11 @@ class AsyncExecution:
         self.submitted = self.completed = self.peak_inflight = 0
         self.host_input_pool: dict[int, list[DecodeGraphHostInputs]] = {}
         self.host_tensor_pool: dict[tuple, list[torch.Tensor]] = {}
+
+        if getattr(getattr(runner, "config", None), "resolved_speculative_method", ""):
+            capacity = runner.config.max_num_seqs_in_gpu
+            self.spec_bonus_tokens = torch.empty(capacity, dtype=torch.int64, device=runner.device)
+            self.spec_seq_lens = torch.empty(capacity, dtype=torch.int32, device=runner.device)
 
     def acquire_host_tensor(self, template):
         return self._acquire_host(tuple(template.shape), template.dtype, template.is_pinned())
@@ -303,6 +327,107 @@ class AsyncExecution:
                 key = (tuple(buffer.shape), buffer.dtype, buffer.is_pinned())
                 self.host_tensor_pool.setdefault(key, []).append(buffer)
         return tokens, logs
+
+    def submit_speculative_pair(self, ticket, seqs):
+        """Submit two verify tickets with disjoint slots before retiring either."""
+        from sparseengine.engine.async_scheduling.scheduler import execution_snapshot
+        from sparseengine.engine.speculative.rejection_sampler import verify_speculative_batch
+        from sparseengine.utils.context import reset_context
+
+        runner = self.runner
+        state = runner.runtime_state
+        proposer = runner.dflash_proposer
+        sampler = runner.verify_sampling_workspace
+        recurrent = runner.recurrent_state_manager
+        if self.results or not state.can_overlap_verify_pair(seqs, proposer.num_speculative_tokens + 1):
+            raise AsyncDrainRequired("Two speculative reservations are unavailable.")
+        runner.cache_manager._step_host_allocator = sampler.staging_allocator = self
+        if recurrent is not None:
+            recurrent._step_host_allocator = self
+        try:
+            for offset in range(2):
+                self.keepalive = []
+                snapshots = [execution_snapshot(s) for s in seqs]
+                self._ensure_feedback(snapshots)
+                rows = self._upload([self._request_rows[s.seq_id] for s in snapshots])
+                if offset:
+                    previous = self.results[ticket]
+                    sampler.previous_emission = previous.publication.tokens, previous.publication.kept
+                    proposer.feedback = SpeculativeFuture(self.spec_bonus_tokens[rows], self.spec_seq_lens[rows],
+                                                          previous.width - previous.publication.kept)
+                runner._join_speculative_write()
+                proposal = runner.speculative_controller.propose_for_batch(snapshots)
+                if proposal is None:
+                    if offset:
+                        self.results[ticket].has_successor = False
+                    break
+                runner.speculative_tp_sync.broadcast_proposal(proposal.draft_tokens_gpu, proposal.draft_counts_gpu)
+                logits, _, hidden = runner.verify_graph_runner.run(
+                    snapshots, proposal, use_cuda_graph=runner.config.decode_graph)
+                width = proposal.verify_width
+
+                def publish(packed, counts, tokens):
+                    state.commit_verify_recurrent_device(snapshots, counts)
+                    bonus = tokens.gather(1, (counts.long() - 1)[:, None]).flatten()
+                    self.spec_bonus_tokens.index_copy_(0, rows, bonus.long())
+                    self.spec_seq_lens.index_copy_(0, rows, (proposal.positions_gpu + counts).int())
+                    return runner._publish_and_write_draft(snapshots, proposal, hidden, packed, counts)
+
+                publication = verify_speculative_batch(
+                    snapshots, logits, proposal, default_eos_token_ids=runner.config.eos_token_ids,
+                    tp_sync=runner.speculative_tp_sync, workspace=sampler, on_publish=publish)
+                record = state.detach_device_verify()
+                self.results[ticket + offset] = SpeculativeResult(
+                    snapshots, publication, record, width, self.keepalive,
+                    has_successor=offset == 0)
+                self.submitted += 1
+            self.peak_inflight = max(self.peak_inflight, len(self.results))
+            return len(self.results)
+        except BaseException:
+            runner._join_speculative_write()
+            state.rollback_verify_step()
+            for key in reversed(tuple(self.results)):
+                result = self.results.pop(key)
+                state.resume_device_verify(result.transaction)
+                state.rollback_verify_step()
+            raise
+        finally:
+            reset_context()
+            proposer.feedback = sampler.previous_emission = sampler.staging_allocator = None
+            runner.cache_manager._step_host_allocator = None
+            if recurrent is not None:
+                recurrent._step_host_allocator = None
+
+    def collect_speculative(self, ticket, discarded=()):
+        result = self.results[ticket]
+        state = self.runner.runtime_state
+        outcomes = result.publication.outcomes()
+        counts = [o.retained_kv_slots for o in outcomes]
+        inputs = [[seq.decode_input_token, *o.emitted_tokens[:n - 1]]
+                  for seq, o, n in zip(result.seqs, outcomes, counts, strict=True)]
+        state.resume_device_verify(result.transaction, result.previous_shortfall)
+        state.commit_verify_step(
+            result.seqs, counts, inputs, device_committed=True, preserve_next_slots=result.has_successor,
+            write_draft=lambda slots: self.runner.draft_kv_store.finish_verify_write(result.seqs, counts),
+            discarded=discarded)
+        live = [(s, o) for s, o in zip(result.seqs, outcomes, strict=True) if s.seq_id not in discarded]
+        if live:
+            seqs, emitted = zip(*live)
+            self.runner.sparse_controller.post_forward(seqs, False)
+            self.runner.speculative_controller.record_outcomes(seqs, emitted)
+        if result.has_successor:
+            following = self.results[ticket + 1]
+            following.previous_shortfall = result.width - np.asarray(counts, dtype=np.int32)
+            for seq, outcome in zip(following.seqs, outcomes, strict=True):
+                seq.num_tokens += outcome.retained_kv_slots
+                seq.last_token = outcome.emitted_tokens[-1]
+        for buffer in result.keepalive:
+            if isinstance(buffer, torch.Tensor) and buffer.device.type == "cpu":
+                key = (tuple(buffer.shape), buffer.dtype, buffer.is_pinned())
+                self.host_tensor_pool.setdefault(key, []).append(buffer)
+        del self.results[ticket]
+        self.completed += 1
+        return outcomes if self.runner.parallel_context.attn_tp_rank == 0 else None
 
     def stats(self):
         return {"submitted": self.submitted, "completed": self.completed,

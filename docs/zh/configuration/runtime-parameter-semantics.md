@@ -226,6 +226,7 @@ R-KV 要求 `rkv_similarity_threshold=0.5` 和 `rkv_recent_similar_keep=1`。
 DFlash、DFlash2 或 DSpark。全注意力草稿可以与目标 KV 共享槽位。滑动窗口草稿和
 逐层压缩 KV 的目标模型使用有界的请求级环形缓存。`speculative_draft_window_size`
 可显式限制草稿上下文。滑动窗口检查点自身的窗口大小是上限。
+默认按检查点的块宽验证。设置 `speculative_confidence_scheduling=True` 后，调度器可根据草稿置信度缩短验证块。
 
 目标 KV 支持稠密或 FP8 共享槽位，以及 SnapKV、StreamingLLM、PyramidKV、H2O、
 KVzip、R-KV 和 SkipKV 的逐层槽位表。所选注意力算子必须支持当前存储格式和分数

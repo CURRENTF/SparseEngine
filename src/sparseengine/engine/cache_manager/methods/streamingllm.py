@@ -34,8 +34,8 @@ class StreamingLLMCacheManager(SnapKVCacheManager):
     def prefill_batched_tokens_margin(self) -> int:
         return int(self.config.recent_keep_tokens)
 
-    def can_verify_speculative_batch(self, seqs, verify_width):
-        if not super().can_verify_speculative_batch(seqs, verify_width):
+    def can_verify_speculative_batch(self, seqs, verify_width, *, reserved_decode_slots=0):
+        if not super().can_verify_speculative_batch(seqs, verify_width, reserved_decode_slots=reserved_decode_slots):
             return False
         # A multi-token target pass must not read history that an intervening
         # single-token decode would have evicted. All layers share this window.

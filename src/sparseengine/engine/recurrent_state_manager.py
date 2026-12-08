@@ -222,10 +222,12 @@ class RecurrentStateManager(VerifyParticipant):
                 for idx in self.layer_buffers:
                     self._materialize_pending_prefix_layer(seq.seq_id, idx)
         rows += [self.scratch_row] * (graph_batch_size - len(seqs))
-        rows_np = self._verify_rows_host.numpy()
+        allocator = getattr(self, "_step_host_allocator", None)
+        host = self._verify_rows_host if allocator is None else allocator.acquire_host_tensor(self._verify_rows_host)
+        rows_np = host.numpy()
         rows_np[:graph_batch_size] = rows
         self.verify_rows[:graph_batch_size].copy_(
-            self._verify_rows_host[:graph_batch_size],
+            host[:graph_batch_size],
             non_blocking=self._verify_rows_host.is_pinned(),
         )
         key = graph_batch_size, verify_width

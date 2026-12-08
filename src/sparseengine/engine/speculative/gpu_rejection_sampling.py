@@ -22,12 +22,18 @@ class VerifySamplingWorkspace:
         self.history_host = torch.empty((2, capacity, 2), dtype=torch.int64, pin_memory=True, device="cpu")
         self.history_meta = torch.empty_like(self.history_host, device=device)
         self.capacity = capacity
+        self.previous_emission = None
+        self.staging_allocator = None
+
+    def stage(self, buffer):
+        return buffer if self.staging_allocator is None else self.staging_allocator.acquire_host_tensor(buffer)
 
     def prepare(self, seqs, vocab):
         batch = len(seqs)
         if batch > self.capacity:
             raise ValueError("Speculative batch exceeds the prepared sampling capacity.")
-        host = self.host_params.numpy()
+        staging = self.stage(self.host_params)
+        host = staging.numpy()
         for row, seq in enumerate(seqs):
             greedy = seq.temperature <= 1e-10
             host[:, row] = (
@@ -35,7 +41,7 @@ class VerifySamplingWorkspace:
                 1 if greedy else min(seq.top_k, vocab) if seq.top_k > 0 else vocab,
                 1.0 if greedy else seq.top_p, seq.presence_penalty, seq.repetition_penalty, greedy,
             )
-        self.params.copy_(self.host_params, non_blocking=True)
+        self.params.copy_(staging, non_blocking=True)
         return self.params[:, :batch].unbind(0)
 
 
@@ -77,7 +83,7 @@ def _apply_penalties(seqs, logits, drafts, workspace=None, params=None):
         params = workspace.prepare(seqs, vocab)
     seen = workspace.penalty_seen.view(-1)[:2 * batch * (vocab + 1)].view(2, batch, vocab + 1)
     seen.zero_()
-    host = workspace.history_host.view(-1)[:4 * batch].view(2, batch, 2)
+    host = workspace.stage(workspace.history_host).view(-1)[:4 * batch].view(2, batch, 2)
     metadata = workspace.history_meta.view(-1)[:4 * batch].view_as(host)
     entries = host.numpy()
     for row, seq in enumerate(seqs):
@@ -86,6 +92,11 @@ def _apply_penalties(seqs, logits, drafts, workspace=None, params=None):
             entries[kind, row] = (ids.data_ptr(), ids.numel()) if ids is not None else (0, 0)
     metadata.copy_(host, non_blocking=True)
     populate_seen(metadata, seen)
+    if workspace.previous_emission is not None:
+        tokens, counts = workspace.previous_emission
+        col = torch.arange(tokens.size(1), device=device)
+        ids = torch.where(col < counts[:, None], tokens, vocab).long()
+        seen.scatter_(2, ids.unsqueeze(0).expand(2, -1, -1), True)
     presence, repetition = params[3:5]
     return apply_verify_penalties(logits, drafts, seen, presence, repetition)
 
@@ -188,15 +199,15 @@ def _clip_eos(seqs, tokens, lengths, default_eos_token_ids):
     if max_eos == 0:
         return lengths
     eos = torch.tensor(
-        [(*ids, *([-1] * (max_eos - len(ids)))) for ids in eos_rows], dtype=torch.long, device=tokens.device,
-    )
+        [(*ids, *([-1] * (max_eos - len(ids)))) for ids in eos_rows], dtype=torch.long, device="cpu",
+    ).to(tokens.device, non_blocking=True)
     positions = torch.arange(1, tokens.size(1) + 1, device=tokens.device)
     matches = (tokens[:, :, None] == eos[:, None, :]) & (eos[:, None, :] >= 0)
     end = torch.where(matches.any(-1), positions, tokens.size(1)).amin(-1)
     return torch.minimum(lengths, end)
 
 
-def _publish_outcomes(seqs, logits, tokens, kept, accepted, proposed, facts):
+def _publish_outcomes(seqs, logits, tokens, kept, accepted, proposed, facts, on_publish=None):
     batch, width, vocab = logits.shape
     payload = [torch.stack((kept, accepted, proposed), dim=1).long(), tokens.long()]
     max_logprobs = 0
@@ -209,10 +220,34 @@ def _publish_outcomes(seqs, logits, tokens, kept, accepted, proposed, facts):
             values, ids = torch.topk(logp, max_logprobs, dim=-1)
             payload.append(ids.flatten(1))
             payload.append(values.flatten(1).view(torch.int32).long())
-    host = torch.cat(payload, dim=1).cpu()
+    packed = torch.cat(payload, dim=1)
+    if on_publish is not None:
+        host, copied = on_publish(packed, kept, tokens)
+        return PendingVerification(seqs, host, copied, width, max_logprobs, facts.any_logprobs, kept, tokens)
+    return _unpack_outcomes(seqs, packed.cpu(), width, max_logprobs, facts.any_logprobs)
+
+
+@dataclass
+class PendingVerification:
+    seqs: list
+    host: torch.Tensor
+    event: torch.cuda.Event
+    width: int
+    max_logprobs: int
+    any_logprobs: bool
+    kept: torch.Tensor
+    tokens: torch.Tensor
+
+    def outcomes(self):
+        self.event.synchronize()
+        return _unpack_outcomes(self.seqs, self.host, self.width, self.max_logprobs, self.any_logprobs)
+
+
+def _unpack_outcomes(seqs, host, width, max_logprobs, any_logprobs):
+    batch = len(seqs)
     rows = host[:, :3 + width].tolist()
     token_lps = top_ids = top_lps = None
-    if facts.any_logprobs:
+    if any_logprobs:
         token_lps = host[:, 3 + width:3 + 2 * width].to(torch.int32).view(torch.float32).tolist()
         if max_logprobs:
             ids, values = host[:, 3 + 2 * width:].split(width * max_logprobs, dim=1)
@@ -221,9 +256,9 @@ def _publish_outcomes(seqs, logits, tokens, kept, accepted, proposed, facts):
     outcomes = []
     for row, (seq, result) in enumerate(zip(seqs, rows, strict=True)):
         keep, accept, propose, *emitted = result
-        logps = [] if not facts.any_logprobs or seq.logprobs is None else token_lps[row][:keep]
+        logps = [] if not any_logprobs or seq.logprobs is None else token_lps[row][:keep]
         top = []
-        if facts.any_logprobs and seq.logprobs is not None:
+        if any_logprobs and seq.logprobs is not None:
             top = [None] * keep
             if seq.logprobs > 0:
                 top = [
@@ -282,7 +317,7 @@ def _sample_shard_topk(seqs, logits, anchors, drafts, lengths, facts, group, voc
 
 
 def verify_gpu_batch(
-    seqs, logits, anchors, drafts, proposed, draft_probs, *, default_eos_token_ids, generator, tp_sync=None, workspace=None,
+    seqs, logits, anchors, drafts, proposed, draft_probs, *, default_eos_token_ids, generator, tp_sync=None, workspace=None, on_publish=None,
 ):
     _, width, vocab = logits.shape
     device = logits.device
@@ -296,8 +331,8 @@ def verify_gpu_batch(
     params = workspace.prepare(seqs, vocab)
     facts = SamplingFacts.inspect(seqs, vocab, draft_probs)
     budget = torch.tensor(
-        [max(1, seq.max_tokens - seq.num_completion_tokens) for seq in seqs], dtype=torch.int32, device=device,
-    )
+        [max(1, seq.max_tokens - seq.num_completion_tokens) for seq in seqs], dtype=torch.int32, device="cpu",
+    ).to(device, non_blocking=True)
     lengths = torch.minimum(proposed, budget - 1)
     positions = torch.arange(width - 1, dtype=torch.int32, device=device)
     valid = (drafts >= 0) & (drafts < vocab)
@@ -372,7 +407,7 @@ def verify_gpu_batch(
     accepted = torch.minimum(accepted, kept)
     if gathered and group.rank != 0 and facts.any_logprobs:
         facts = replace(facts, any_logprobs=False)
-    return _publish_outcomes(seqs, logits, tokens, kept, accepted, proposed, facts)
+    return _publish_outcomes(seqs, logits, tokens, kept, accepted, proposed, facts, on_publish)
 
 
 def warm_verify_sampling(workspace, model, lm_head, tp_sync, widths):

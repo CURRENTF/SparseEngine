@@ -50,11 +50,16 @@ class DraftCudaGraphRunner:
         self.graphs: dict[int, DraftGraphState] = {}
         self.replay_count = 0
 
-    def _prepare_view(self, state, seqs):
+    def _prepare_view(self, state, seqs, feedback=None):
         real = len(seqs)
-        anchors_np = state.host_anchors.numpy()
-        positions_np = state.host_positions.numpy()
-        temperatures = state.host_temperatures.numpy()
+        allocator = getattr(self.store.manager, "_step_host_allocator", None)
+        def stage(tensor):
+            return allocator.acquire_host_tensor(tensor) if allocator is not None else tensor
+        host_anchors, host_positions, host_temperatures = map(
+            stage, (state.host_anchors, state.host_positions, state.host_temperatures))
+        anchors_np = host_anchors.numpy()
+        positions_np = host_positions.numpy()
+        temperatures = host_temperatures.numpy()
         temperatures.fill(0)
         for row, seq in enumerate(seqs):
             temperatures[row] = getattr(seq, "temperature", 0.0)
@@ -63,16 +68,19 @@ class DraftCudaGraphRunner:
         if real < anchors_np.shape[0]:
             anchors_np[real:] = 0
             positions_np[real:] = 0
-        non_blocking = state.host_anchors.is_pinned()
-        state.step_temperatures.copy_(state.host_temperatures, non_blocking=non_blocking)
+        non_blocking = host_anchors.is_pinned()
+        state.step_temperatures.copy_(host_temperatures, non_blocking=non_blocking)
         torch.le(state.step_temperatures, 1e-10, out=state.greedy_mask)
-        state.anchors.copy_(state.host_anchors, non_blocking=non_blocking)
-        state.positions.copy_(state.host_positions, non_blocking=non_blocking)
+        state.anchors.copy_(host_anchors, non_blocking=non_blocking)
+        state.positions.copy_(host_positions, non_blocking=non_blocking)
+        if feedback is not None:
+            state.anchors[:real].copy_(feedback.anchors)
+            state.positions[:real].copy_(feedback.positions)
         return self.store.prepare_draft_attention_view_into(
             seqs, self.proposer.block_size,
             metadata_buf=state.metadata, page_table_buf=state.page_table,
             kv_seqlens_buf=state.kv_seqlens, write_slots_buf=state.write_slots,
-            cu_seqlens_q=state.cu_seqlens_q, host_metadata_buf=state.host_metadata,
+            cu_seqlens_q=state.cu_seqlens_q, host_metadata_buf=stage(state.host_metadata), feedback=feedback,
         )
 
     @torch.inference_mode()
@@ -135,13 +143,13 @@ class DraftCudaGraphRunner:
         logger.info("Captured draft CUDA Graph: batch={} block={}.", batch, block)
 
     @torch.inference_mode()
-    def run(self, seqs):
+    def run(self, seqs, feedback=None):
         real = len(seqs)
         batch = next((size for size in self.capture_sizes if size >= real), None)
         if real <= 0 or batch is None:
             raise ValueError(f"Draft batch {real} exceeds the captured capacity.")
         state = self.graphs[batch]
-        self._prepare_view(state, seqs)
+        self._prepare_view(state, seqs, feedback)
         state.graph.replay()
         self.replay_count += 1
         return DraftGraphOutput(

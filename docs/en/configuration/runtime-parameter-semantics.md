@@ -248,6 +248,9 @@ drafts can share target KV slot IDs. Sliding-window drafts and per-layer
 compacted targets use a bounded per-request ring. Set
 `speculative_draft_window_size` to bound draft context explicitly. A
 checkpoint's native sliding window remains its upper limit.
+Verification uses the checkpoint block width by default. Set
+`speculative_confidence_scheduling=True` to let the scheduler shorten blocks
+using draft confidence.
 
 Supported target KV layouts are dense or FP8 shared slots and per-layer
 tables for SnapKV, StreamingLLM, PyramidKV, H2O, KVzip, R-KV and SkipKV.

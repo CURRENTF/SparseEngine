@@ -60,6 +60,9 @@ class GpuSpeculativeProposal:
     verify_width: int
     distribution: DraftDistribution | None = None
 
+    # Upper-bound reserved tail from the preceding, unretired iteration.
+    previous_shortfall: torch.Tensor | None = None
+
     def __post_init__(self):
         tokens = self.draft_tokens_gpu
         counts, anchors, positions = self.draft_counts_gpu, self.anchors_gpu, self.positions_gpu

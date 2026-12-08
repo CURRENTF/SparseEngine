@@ -61,6 +61,8 @@ class DraftKVStore(Protocol):
     ) -> DraftAttentionView: ...
 
     def prepare_verify_write_slots(self, seqs, retained_counts, width): ...
+    def device_verify_slots(self, seqs, positions, counts): ...
+    def finish_verify_write(self, seqs, counts): ...
 
     def write_span(
         self, seq_id: int, start: int, positions: torch.Tensor,
@@ -173,9 +175,20 @@ class _DraftKVStore(DraftKVStore):
             self.k_cache, self.v_cache, table.int(), lens + block_size, write.flatten().long(), cu_q,
         )
 
+    def prepare_future_attention_view(self, seqs, block_size, feedback):
+        batch = len(seqs)
+        width = self.draft_context_capacity + block_size
+        return self.prepare_draft_attention_view_into(
+            seqs, block_size, feedback=feedback,
+            metadata_buf=torch.empty((batch, 3), dtype=torch.int32, device=self.device),
+            page_table_buf=torch.empty((batch, width), dtype=torch.int32, device=self.device),
+            kv_seqlens_buf=torch.empty(batch, dtype=torch.int32, device=self.device),
+            write_slots_buf=torch.empty(batch * block_size, dtype=torch.long, device=self.device),
+            cu_seqlens_q=torch.arange(batch + 1, dtype=torch.int32, device=self.device) * block_size)
+
     def prepare_draft_attention_view_into(
         self, seqs, block_size, *, metadata_buf, page_table_buf, kv_seqlens_buf, write_slots_buf, cu_seqlens_q,
-        host_metadata_buf=None,
+        host_metadata_buf=None, feedback=None,
     ):
         from sparseengine.kernels.triton.speculative.dflash_ops import fill_draft_page_table
 
@@ -195,6 +208,8 @@ class _DraftKVStore(DraftKVStore):
         else:
             rows.extend([(-1, 0, 0)] * (batch - len(rows)))
             metadata_buf.copy_(torch.tensor(rows, dtype=torch.int32, device="cpu"), non_blocking=True)
+        if feedback is not None:
+            self._apply_verify_feedback(metadata_buf[:len(seqs)], feedback)
         fill_draft_page_table(
             metadata_buf, self._draft_target_table(), page_table_buf, kv_seqlens_buf, write_slots_buf,
             block_size=block_size, scratch_base=self._draft_scratch_base(),
@@ -273,6 +288,16 @@ class SharedSlotDraftKVStore(_DraftKVStore):
     def _draft_view_rows(self, seqs):
         rows = [self.manager.seq_id_to_row[seq.seq_id] for seq in seqs]
         return [(row, int(self.manager.row_seq_lens[row]), 0) for row in rows]
+
+    def _apply_verify_feedback(self, metadata, feedback):
+        metadata[:, 1].sub_(feedback.shortfall)
+
+    def device_verify_slots(self, seqs, positions, counts):
+        # The graph has already published these target slots. Keep only the real batch.
+        return self.manager.layer_batch_state.slot_mapping[:positions.numel()].view_as(positions)
+
+    def finish_verify_write(self, seqs, counts):
+        pass  # The target's row table owns both payloads.
 
     def _draft_commit_rows(self, seqs, retained_counts):
         rows = [self.manager.seq_id_to_row[seq.seq_id] for seq in seqs]
@@ -367,6 +392,26 @@ class RingDraftKVStore(_DraftKVStore):
             start, end = self.spans[seq.seq_id]
             result.append((self.rows[seq.seq_id], end - start, start))
         return result
+
+    def _apply_verify_feedback(self, metadata, feedback):
+        end = feedback.positions
+        floor = torch.maximum(metadata[:, 2], end - self.window_size)
+        metadata[:, 1].copy_(end - floor)
+        metadata[:, 2].copy_(floor)
+
+    def device_verify_slots(self, seqs, positions, counts):
+        # Admission reserved enough rows. Predict new row IDs in allocation order
+        # without changing ring ownership before the verify transaction commits.
+        free = reversed(self.free_rows)
+        rows = [self.rows[s.seq_id] if s.seq_id in self.rows else next(free, -1) for s in seqs]
+        row_ids = positions.new_tensor(rows)[:, None]
+        slots = 1 + row_ids * self.ring_cap + positions.remainder(self.ring_cap)
+        col = torch.arange(positions.size(1), device=positions.device)
+        return slots.masked_fill((row_ids < 0) | (col < counts[:, None] - self.window_size), -1)
+
+    def finish_verify_write(self, seqs, counts):
+        for seq, count in zip(seqs, counts, strict=True):
+            self._reserve_span(seq.seq_id, seq.decode_input_position, count)
 
     def _draft_commit_rows(self, seqs, retained_counts):
         result = []

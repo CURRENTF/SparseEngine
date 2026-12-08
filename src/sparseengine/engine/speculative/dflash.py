@@ -875,6 +875,8 @@ class DFlashProposer:
         from sparseengine.engine.speculative.rng import DraftNoise
         self.noise = DraftNoise(seed, device)
         self.graph_runner = None
+        self.feedback = None
+        self.confidence_members = None
         self._block_offsets = torch.arange(
             self.block_size, dtype=torch.long, device=device
         )
@@ -904,16 +906,7 @@ class DFlashProposer:
         hidden = captured if isinstance(captured, torch.Tensor) else torch.cat(captured, dim=-1)
         model = self.draft_model
         if hidden.is_cuda and model._all_layers_kv_weight is not None:
-            from sparseengine.kernels.triton.speculative.draft_kv_write import fused_draft_kv_write
-
-            positions, slots, counts = self.store.prepare_verify_write_slots(seqs, retained_counts, verify_width)
-            projected = model.hidden_norm(model.fc(hidden))
-            kv = F.linear(projected, model._all_layers_kv_weight)
-            fused_draft_kv_write(
-                kv, model._all_layers_k_norm_weight, model.rotary_emb.inv_freq,
-                positions, slots, counts, self.store.k_cache, self.store.v_cache,
-                eps=model.rms_norm_eps, rope_scale=model.rotary_emb.attention_factor,
-            )
+            self.write_verify_features(hidden, *self.store.prepare_verify_write_slots(seqs, retained_counts, verify_width))
             return
         indices = [i * verify_width + j for i, n in enumerate(retained_counts) for j in range(n)]
         positions = torch.tensor(
@@ -922,6 +915,19 @@ class DFlashProposer:
         )
         keys, values = self.draft_model.project_context_features(hidden[indices], positions)
         self.store.write_verify_committed_kv(seqs, keys, values, retained_counts, positions, committed_slots)
+
+    @torch.inference_mode()
+    def write_verify_features(self, hidden, positions, slots, counts):
+        from sparseengine.kernels.triton.speculative.draft_kv_write import fused_draft_kv_write
+
+        model = self.draft_model
+        projected = model.hidden_norm(model.fc(hidden))
+        kv = F.linear(projected, model._all_layers_kv_weight)
+        fused_draft_kv_write(
+            kv, model._all_layers_k_norm_weight, model.rotary_emb.inv_freq,
+            positions, slots, counts, self.store.k_cache, self.store.v_cache,
+            eps=model.rms_norm_eps, rope_scale=model.rotary_emb.attention_factor,
+        )
 
     def _eligible_drafts(self, seqs, draft_budgets):
         k_max = self.num_speculative_tokens
@@ -940,16 +946,24 @@ class DFlashProposer:
         if not eligible:
             return None
         batch = [seq for _, seq, _ in eligible]
+        members = tuple(s.seq_id for s in seqs)
+        if self.confidence_scheduler is not None and self.confidence_members != members:
+            self.confidence_scheduler.published_width = None
+            self.confidence_members = members
         if self.graph_runner is None:
             anchors = torch.tensor([seq.decode_input_token for seq in batch], device=self.device)
             positions = torch.tensor([seq.decode_input_position for seq in batch], device=self.device)
-            view = self.store.prepare_draft_attention_view(batch, self.block_size)
+            if self.feedback is None:
+                view = self.store.prepare_draft_attention_view(batch, self.block_size)
+            else:
+                anchors, positions = self.feedback.anchors, self.feedback.positions
+                view = self.store.prepare_future_attention_view(batch, self.block_size, self.feedback)
             temperatures = torch.tensor([s.temperature for s in batch], device=self.device, dtype=torch.float32)
             tokens, confidences, distribution = self.sample_draft_block(
                 anchors, positions, view, self.num_speculative_tokens, temperatures, temperatures <= 1e-10,
             )
         else:
-            result = self.graph_runner.run(batch)
+            result = self.graph_runner.run(batch, self.feedback) if self.feedback is not None else self.graph_runner.run(batch)
             tokens, anchors, positions = result.tokens, result.anchors, result.positions
             confidences = result.confidences
             distribution = result.distribution
@@ -969,15 +983,17 @@ class DFlashProposer:
                 confidences = confidences.new_zeros((len(seqs), confidences.size(1))).index_copy_(0, rows, confidences)
             anchors = torch.tensor([seq.decode_input_token for seq in seqs], device=self.device)
             positions = torch.tensor([seq.decode_input_position for seq in seqs], device=self.device)
-        counts_gpu = torch.tensor(counts, dtype=torch.int32, device=self.device)
+        counts_gpu = torch.tensor(counts, dtype=torch.int32, device="cpu").to(self.device, non_blocking=True)
         width = self.num_speculative_tokens + 1 if max_allowed_width is None else max_allowed_width
         if self.confidence_scheduler is not None:
             counts_gpu, width = self.confidence_scheduler.schedule_gpu(
                 counts_gpu, confidences, self.num_speculative_tokens, max_allowed_width=max_allowed_width,
+                lagged=self.device.type == "cuda",
             )
             if width == 0:
                 return None
-        return GpuSpeculativeProposal(tokens, counts_gpu, anchors, positions, width, distribution)
+        return GpuSpeculativeProposal(tokens, counts_gpu, anchors, positions, width, distribution,
+                                      self.feedback.shortfall if self.feedback is not None else None)
 
     @torch.inference_mode()
     def run_draft_block(self, anchors, positions, view, count):

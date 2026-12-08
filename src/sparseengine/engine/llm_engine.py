@@ -348,6 +348,14 @@ class LLMEngine:
         self._atexit_callback = self.exit
         atexit.register(self._atexit_callback)
 
+        if (config.resolved_speculative_method and config.async_scheduling
+                and self.model_runner.sparse_controller.requires_committed_token_history):
+            if kwargs.get("async_scheduling") is True:
+                self.exit()
+                raise ValueError("Async speculative verification requires a sparse runtime "
+                                 "independent of committed token history.")
+            config.async_scheduling = False
+
         # Startup requests only exercise kernels and capacity profiles. They
         # must not consume persistent ChainCache identities across warmup
         # batches or CUDA Graph families.
@@ -1794,7 +1802,7 @@ class LLMEngine:
         asynchronous = getattr(self, "_async_scheduler", None)
         return asynchronous.step() if asynchronous is not None else self._step_sync()
 
-    def _step_sync(self):
+    def _step_sync(self, *, scheduled=None):
         """
         执行单个推理步进（一个 Batch）。
         包含：调度、抢占处理、模型前向计算、状态更新、资源回收。
@@ -1805,7 +1813,7 @@ class LLMEngine:
             self.last_step_logprob_outputs = []
             # 1. 调度：决定哪些序列进入本次 Batch
             with profiler.record("schedule"):
-                seqs, is_prefill, preempted_seqs = self.scheduler.schedule()
+                seqs, is_prefill, preempted_seqs = self.scheduler.schedule() if scheduled is None else scheduled
             if is_prefill:
                 self.last_step_prompt_cache_hits = [
                     (int(seq.seq_id), int(seq.prefix_cache_hit_len))

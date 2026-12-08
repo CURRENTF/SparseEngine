@@ -651,3 +651,41 @@ def test_unpublished_verify_row_advances_replay_and_forced_row_publishes_recorde
     assert not replay.is_recompute_replay
     assert forced.completion_token_ids == [7, 8]
     assert active.completion_token_ids == [2, 3]
+
+
+def test_retiring_first_verify_preserves_optimistic_successor_slots():
+    import numpy as np
+    from sparseengine.engine.speculative.verify_runner import VerifyGraphBuffers
+    from test_prefix_cache import _make_standard_manager_for_prefix
+
+    manager = _make_standard_manager_for_prefix()
+    manager.prefix_cache = None
+    manager.enable_prefix_caching = False
+    manager.row_logical_lens = np.zeros_like(manager.row_seq_lens)
+    seq = Sequence([1, 2, 3])
+    original = manager.num_free_slots
+    prompt_slots = manager._allocate(seq.seq_id, 3)
+    seq.append_token(4)
+    row = manager.seq_id_to_row[seq.seq_id]
+    width = 4
+    def reserve():
+        buf = VerifyGraphBuffers.allocate(batch_capacity=1, verify_width=width,
+                                          device=torch.device("cpu"), pin_memory=False)
+        args = {k: v for k, v in vars(buf).items() if k not in ("batch_capacity", "cu_seqlens_q")}
+        manager.prepare_verify_graph_step([seq], [[5, 6, 7]], **args, publish_slots_outside_graph=True)
+        return manager.detach_verify_allocation(), buf.slot_mapping.clone()
+
+    first, first_slots = reserve()
+    second, second_slots = reserve()
+    assert not torch.isin(second_slots, first_slots).any()
+    # The successor graph sees the first acceptance on device before either CPU commit.
+    manager.buffer_req_to_token_slots[row, 5:9] = second_slots
+    manager.resume_verify_allocation(first)
+    manager.commit_verify_step([seq], [2], [[4, 5]], preserve_next_slots=True)
+    manager.resume_verify_allocation(second, np.array([2], dtype=np.int32))
+    manager.commit_verify_step([seq], [3], [[6, 7, 8]])
+    assert manager.row_seq_lens[row] == 8
+    torch.testing.assert_close(manager.buffer_req_to_token_slots[row, :8],
+                               torch.cat((prompt_slots, first_slots[:2], second_slots[:3])))
+    manager.free_seq(seq.seq_id)
+    assert manager.num_free_slots == original
