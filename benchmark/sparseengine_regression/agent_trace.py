@@ -338,7 +338,7 @@ def post_streamed_replay(client, url, body):
             if chunk.get("usage") is not None:
                 usage = chunk["usage"]
             for choice in chunk.get("choices", []):
-                delta = choice.get("delta") or {}
+                delta = choice.get("delta") or {"content": choice.get("text")}
                 if any(value for key, value in delta.items() if key != "role") and first_token is None:
                     first_token = time.perf_counter()
                 if delta.get("content"):

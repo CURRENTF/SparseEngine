@@ -117,3 +117,31 @@ def test_speculative_acceptance_weights_requests_and_proposals_across_batches():
     result = speculative_acceptance_metrics(batches)
     assert result["avg_accept_len"] == 2
     assert result["draft_acceptance_rate"] == .25
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_speculative_window_counts_each_rows_emission_and_checks_next_context(corrupt):
+    from benchmark.efficiency.metrics import PipelinedDecodeWindow
+
+    stats = {"capture_count": 1, "replay_count": 1, "eager_decode_count": 0}
+    window = PipelinedDecodeWindow(2, 2, 1, clock=iter([1., 3.]).__next__,
+                                  synchronize=lambda: None, graph_stats=lambda: dict(stats),
+                                  variable_width=True)
+    def step(contexts, emitted):
+        ticket = window.submit(is_decode=True, request_ids=["b", "a"], tokens=2,
+                               admission_complete=True, context_lengths=contexts)
+        window.complete(ticket, decode_tokens=sum(emitted), emitted_counts=dict(zip(["b", "a"], emitted)))
+    step([8, 5], [3, 2])
+    window.boundary()
+    step([11, 7], [1, 4])
+    step([12, 10 if corrupt else 11], [3, 2])
+    stats["replay_count"] += 2
+    if corrupt:
+        with pytest.raises(RuntimeError, match="per-request emissions"):
+            window.boundary()
+    else:
+        window.boundary()
+        result = window.require_result()
+        assert result["decode_stage_tokens"] == 10
+        assert result["context_lengths_end"] == [13, 15]
+        assert result["decode_stage_throughput_tps"] == 5

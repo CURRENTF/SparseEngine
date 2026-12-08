@@ -2092,7 +2092,7 @@ def parse_args():
         parser.error("--repetition-penalty must be finite and positive")
     if args.engine != "sparseengine" and (args.presence_penalty != 0 or args.repetition_penalty != 1):
         parser.error("Sampling penalty probes currently require --engine sparseengine")
-    if (args.engine != "sparseengine" or args.decode_only_steps) and (args.temperature != 0 or args.top_p != 1):
+    if args.engine != "sparseengine" and (args.temperature != 0 or args.top_p != 1):
         parser.error("Stochastic sampling requires a native request-mode probe")
     return args
 
@@ -2103,7 +2103,7 @@ def main():
         raise ValueError("Context-boundary traces currently require request-mode probes.")
     if args.prime_shared_prompt and not (args.shared_prompt and args.enable_prefix_caching):
         raise ValueError("--prime-shared-prompt requires shared prompts and prefix caching")
-    if args.enable_prefix_caching or args.shared_prompt:
+    if args.shared_prompt or (args.enable_prefix_caching and not (args.engine == "sparseengine" and args.decode_only_steps)):
         if args.scenario != "fixed" or args.decode_only_steps or args.engine not in {"sparseengine", "vllm"}:
             raise ValueError("Prefix reuse probes require native/vLLM fixed request mode")
         if args.prompt_length_jitter or args.prefill_wave_size:

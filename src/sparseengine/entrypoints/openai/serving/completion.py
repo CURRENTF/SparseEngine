@@ -110,6 +110,7 @@ async def serve_completion(
                 handles,
                 started,
                 tokenizer,
+                include_usage=bool((request.stream_options or {}).get("include_usage")),
                 is_disconnected=is_disconnected,
             ),
             headers,
@@ -227,11 +228,13 @@ async def _completion_stream(
     started: float | None = None,
     tokenizer: Any | None = None,
     *,
+    include_usage: bool = False,
     is_disconnected: DisconnectChecker | None = None,
 ):
     pending = {index: handle for index, handle in enumerate(handles)}
     prompt_tokens = 0
     completion_tokens = 0
+    published_tokens = 0
     try:
         while pending:
             tasks = {
@@ -254,7 +257,7 @@ async def _completion_stream(
                     pending.pop(tasks[task], None)
                     continue
                 if item["type"] == "token":
-                    completion_tokens += len(item["token_ids"])
+                    published_tokens += len(item["token_ids"])
                     logprobs = (
                         _completion_logprobs(
                             tokenizer,
@@ -289,7 +292,7 @@ async def _completion_stream(
                     )
                 elif item["type"] == "final":
                     prompt_tokens += item["prompt_tokens"]
-                    completion_tokens = max(completion_tokens, item["completion_tokens"])
+                    completion_tokens += item["completion_tokens"]
                     chunk = {
                         "id": request_id,
                         "object": "text_completion",
@@ -309,6 +312,13 @@ async def _completion_stream(
                         chunk["chain_status"] = item.get("chain_status")
                     yield _sse(chunk)
                     pending.pop(tasks[task], None)
+        if include_usage:
+            yield _sse({
+                "id": request_id, "object": "text_completion", "created": created, "model": model,
+                "choices": [],
+                "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                          "total_tokens": prompt_tokens + completion_tokens},
+            })
         yield "data: [DONE]\n\n"
         if started is not None:
             _log_request_finish(
@@ -319,6 +329,6 @@ async def _completion_stream(
         _cancel_requests(dispatcher, pending.values())
         _log_request_cancel(
             request_id, model, time.perf_counter() - started if started is not None else 0.0,
-            completion_tokens=completion_tokens,
+            completion_tokens=published_tokens,
         )
         raise

@@ -120,6 +120,7 @@ class SpeculativeStats:
             "verified_sequences": self.verified_sequences,
             "avg_accept_len": self.total_emitted_tokens / self.verified_sequences if self.verified_sequences else 0.0,
             "bypass_steps": int(self.bypass_steps),
+            "bypass_rate": self.bypass_steps / max(1, self.verify_steps + self.bypass_steps),
             "total_proposed_tokens": int(self.total_proposed_tokens),
             "total_accepted_draft_tokens": int(self.total_accepted_draft_tokens),
             "total_emitted_tokens": int(self.total_emitted_tokens),

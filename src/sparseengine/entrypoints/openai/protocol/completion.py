@@ -19,6 +19,7 @@ class CompletionRequest(BaseModel):
     repetition_penalty: float = Field(default=1.0, gt=0.0)
     n: int = Field(default=1, ge=1)
     stream: bool = False
+    stream_options: dict[str, bool] | None = None
     ignore_eos: bool = False
     stop: str | list[str] | None = None
     logprobs: int | None = Field(default=None, ge=0, le=5)

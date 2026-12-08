@@ -233,8 +233,9 @@ class PipelinedDecodeWindow(DecodeOnlyWindow):
     work before calling boundary(); no timed per-step synchronization is needed.
     """
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, variable_width=False, **kwargs):
         super().__init__(*args, **kwargs)
+        self.variable_width = variable_width
         self.pending = {}
         self.records = []
         self.submitted = 0
@@ -256,10 +257,18 @@ class PipelinedDecodeWindow(DecodeOnlyWindow):
             selected = [row for row in self.records if row["measured"]]
             if len(selected) != self.target_steps or not all(row["completed"] for row in selected):
                 raise RuntimeError("Incomplete decode window work")
+            last = selected[-1]
+            end = [n + k for n, k in zip(last["context_lengths"], last["emitted_counts"], strict=True)]
+            if self.variable_width:
+                for previous, following in zip(selected, selected[1:]):
+                    expected = [n + k for n, k in zip(previous["context_lengths"], previous["emitted_counts"])]
+                    if expected != following["context_lengths"]:
+                        raise RuntimeError("Decode contexts disagree with verified per-request emissions")
+                self.result["emitted_token_counts"] = [row["emitted_counts"] for row in selected]
             self.result.update(
                 scope="full_residency_contiguous_decode_only_boundary_sync_v2",
                 context_lengths_start=selected[0]["context_lengths"],
-                context_lengths_end=[n + 1 for n in selected[-1]["context_lengths"]],
+                context_lengths_end=end,
                 context_length_semantics="logical attention KV length including current query token; end is next-step length",
                 completed_steps=len(selected),
             )
@@ -279,7 +288,7 @@ class PipelinedDecodeWindow(DecodeOnlyWindow):
                         admission_complete=admission_complete)
         pairs = sorted(zip(request_ids, context_lengths))
         ordered_contexts = [p[1] for p in pairs]
-        if measured and self.last_measured_contexts is not None:
+        if measured and not self.variable_width and self.last_measured_contexts is not None:
             if ordered_contexts != [n + 1 for n in self.last_measured_contexts]:
                 raise RuntimeError("Decode context lengths did not advance by one token")
         if measured:
@@ -293,13 +302,27 @@ class PipelinedDecodeWindow(DecodeOnlyWindow):
         self.records.append(row)
         return ticket
 
-    def complete(self, ticket, *, decode_tokens=None):
+    def complete(self, ticket, *, decode_tokens=None, emitted_counts=None, logical_contexts=None):
         if ticket is None:
             return
         if ticket not in self.pending:
             raise RuntimeError("Unknown or duplicate completed decode work")
         row = self.pending.pop(ticket)
-        if row["pure_decode"] and decode_tokens != row["tokens"]:
+        if self.variable_width and row["pure_decode"]:
+            ids = row["request_ids"]
+            if (emitted_counts is None or set(emitted_counts) != set(ids)
+                    or any(n < 1 for n in emitted_counts.values()) or sum(emitted_counts.values()) != decode_tokens):
+                if row["measured"]:
+                    raise RuntimeError("Incomplete per-request speculative emissions")
+            else:
+                row["emitted_counts"] = [emitted_counts[i] for i in ids]
+                if logical_contexts is not None:
+                    row["context_lengths"] = [logical_contexts[i] for i in ids]
+                if row["measured"]:
+                    self.tokens += decode_tokens - row["tokens"]
+        else:
+            row["emitted_counts"] = [1] * len(row["request_ids"])
+        if row["pure_decode"] and not self.variable_width and decode_tokens != row["tokens"]:
             raise RuntimeError("Completed decode tokens disagree with submitted work")
         row["completed_decode_tokens"] = decode_tokens
         row["completed"] = True
@@ -338,7 +361,15 @@ def aggregate_decode_windows(rows):
             if row.get(key) != rows[0].get(key):
                 raise ValueError(f"Inconsistent repetition contract: {key}")
         window = row["decode_window"]
-        if (row["decode_stage_tokens"] != row["batch_size"] * row["measured_decode_steps_after_full"]
+        emitted = window.get("emitted_token_counts")
+        expected_tokens = row["batch_size"] * row["measured_decode_steps_after_full"]
+        if emitted is not None:
+            if (len(emitted) != row["measured_decode_steps_after_full"]
+                    or any(len(step) != row["batch_size"] or any(type(n) is not int or n < 1 for n in step)
+                           for step in emitted)):
+                raise ValueError("Incomplete per-request decode-window accounting")
+            expected_tokens = sum(map(sum, emitted))
+        if (row["decode_stage_tokens"] != expected_tokens
                 or window["decode_stage_tokens"] != row["decode_stage_tokens"]
                 or window["decode_stage_elapsed_s"] != row["decode_stage_elapsed_s"]
                 or not math.isclose(stage_throughput(row["decode_stage_tokens"], row["decode_stage_elapsed_s"]),

@@ -228,12 +228,14 @@ class AsyncScheduler:
         return finished, -count
 
     @cpu_timing.timed
-    def step(self):
+    def step(self, *, drain=False):
         engine = self.engine
+        if drain and not self.pending:
+            raise RuntimeError("Cannot drain an empty async queue")
         if getattr(engine.config, "resolved_speculative_method", ""):
             return self._step_speculative()
         with profiler.record("step"):
-            while len(self.pending) < engine.config.async_max_inflight:
+            while not drain and len(self.pending) < engine.config.async_max_inflight:
                 if not self._submit():
                     break
             if not self.pending:

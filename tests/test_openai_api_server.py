@@ -3271,8 +3271,9 @@ class OpenAIAPIServerTest(unittest.IsolatedAsyncioTestCase):
                 "cmpl-test",
                 123,
                 "model",
-                [handle()],
+                [handle(), handle()],
                 tokenizer=tokenizer,
+                include_usage=True,
             )
         ]
         chat_chunks = [
@@ -3297,6 +3298,8 @@ class OpenAIAPIServerTest(unittest.IsolatedAsyncioTestCase):
             if event != "[DONE]"
         ]
 
+        self.assertEqual(completion_payloads[-1]["usage"],
+                         {"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4})
         self.assertIsNotNone(completion_payloads[0]["choices"][0]["logprobs"])
         self.assertEqual(completion_payloads[0]["choices"][0]["text"], "")
         self.assertIsNotNone(chat_payloads[1]["choices"][0]["logprobs"])
