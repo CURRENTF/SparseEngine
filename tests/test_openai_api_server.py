@@ -5163,6 +5163,14 @@ class OpenAIAPIServerTest(unittest.IsolatedAsyncioTestCase):
             ["length"],
         )
 
+    def test_length_truncated_tool_json_keeps_already_streamed_content(self):
+        parser = _transformers_response_parser().stream(prefix="", parse_tools=True)
+        deltas = parser.feed('Calling now.<tool_call>{"name":"bash","arguments":')
+        deltas.extend(parser.finish(truncated=True))
+        self.assertEqual("".join(d.get("content", "") for d in deltas),
+                         'Calling now.{"name":"bash","arguments":')
+        self.assertFalse(parser.tools_called)
+
     async def test_chat_stream_parse_failure_is_visible_and_cancels(self):
         from sparseengine.entrypoints.openai.dispatcher import RequestHandle
         from sparseengine.entrypoints.openai.serving.chat import _chat_completion_stream
