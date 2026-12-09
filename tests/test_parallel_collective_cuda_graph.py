@@ -34,7 +34,8 @@ def _cuda_graph_collective_worker(
     graphs = None
     outputs = None
     try:
-        context = init_parallel_context(topology=ParallelTopology(tp_size, ep_size, 1))
+        topology = ParallelTopology(tp_size, ep_size, world_size // tp_size)
+        context = init_parallel_context(topology=topology)
         runtime = ParallelCollectiveRuntime(
             context,
             cuda_graph=True,
@@ -72,7 +73,7 @@ def _cuda_graph_collective_worker(
                 with torch.cuda.graph(graph):
                     output = (
                         collectives.attention.run(static_input.clone()),
-                        collectives.moe.run(static_input.clone()),
+                        collectives.moe.run(static_input * 2),
                     )
                 graphs[rows] = graph
                 outputs[rows] = output
@@ -100,7 +101,7 @@ def _cuda_graph_collective_worker(
                 torch.cuda.synchronize()
                 assert torch.all(outputs[rows][0] == scale * attention_expected)
                 assert torch.all(
-                    outputs[rows][1] == scale * sum(range(1, world_size + 1))
+                    outputs[rows][1] == 2 * scale * sum(range(1, world_size + 1))
                 )
             # Replacement must register the new graph allocations. The two
             # collectives use separate clones because in-place outputs are legal.

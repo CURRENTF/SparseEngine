@@ -20,14 +20,12 @@ from sparseengine.operators.registry import (
     OpRegistry,
     OpResolver,
     PortfolioPolicy,
-    ProfileMatch,
     ProviderRole,
     SupportResult,
     runtime_version_at_least,
 )
 from sparseengine.platforms import device_runtime
 from sparseengine.platforms.interface import DeviceCaps, PlatformEnum
-from sparseengine.utils.device_name import device_name_contains
 
 if TYPE_CHECKING:
     from sparseengine.distributed.parallel_context import ParallelGroup
@@ -132,35 +130,30 @@ class AllReduceProvider:
 ALL_REDUCE_REGISTRY: OpRegistry[AllReduceOpSpec, AllReduceProvider] = OpRegistry(
     "all-reduce",
     portfolio=PortfolioPolicy(
-        upstream_standard=("flashinfer_vllm_sm90",),
+        upstream_standard=("flashinfer_trtllm_sm90", "flashinfer_vllm_sm90"),
         repo_portable=("torch_distributed",),
     ),
-    profile_order=("flashinfer_trtllm_sm90_profile",),
 )
 
 
-@dataclass(frozen=True)
-class _FlashInferTrtllmProfile:
-    max_rows: int
-    launch_with_pdl: bool = False
-    completion_row_threshold: int | None = None
-    provider_output_buffer: bool = True
-
-
-_FLASHINFER_TRTLLM_PROFILES = {
-    ("h100", 4, 3072): _FlashInferTrtllmProfile(max_rows=32),
-}
-
-
-def _flashinfer_trtllm_profile(
-    spec: AllReduceOpSpec,
-    caps: DeviceCaps,
-) -> _FlashInferTrtllmProfile | None:
-    if not device_name_contains(caps.device_name, "H100"):
-        return None
-    return _FLASHINFER_TRTLLM_PROFILES.get(
-        ("h100", spec.world_size, spec.hidden_size)
-    )
+def _cuda_peer_group_support(spec: AllReduceOpSpec) -> SupportResult:
+    if spec.device_ordinals is None:
+        return SupportResult.unsupported(
+            "requires an explicit process-rank to CUDA-ordinal mapping"
+        )
+    if len(set(spec.device_ordinals)) != spec.world_size:
+        return SupportResult.unsupported(
+            "requires one rank per CUDA device on a single host; "
+            f"device_ordinals={spec.device_ordinals}"
+        )
+    if any(
+        not torch.cuda.can_device_access_peer(left, right)
+        for left in spec.device_ordinals
+        for right in spec.device_ordinals
+        if left != right
+    ):
+        return SupportResult.unsupported("requires CUDA peer access between all ranks")
+    return SupportResult.yes()
 
 
 def _flashinfer_dependency_support() -> SupportResult:
@@ -221,43 +214,54 @@ def _prepare_flashinfer_cuda_runtime():
     return runtime
 
 
-@ALL_REDUCE_REGISTRY.register_atomic(
-    ProviderRole.UPSTREAM_STANDARD,
-    profile_only=True,
-)
+@ALL_REDUCE_REGISTRY.register_atomic(ProviderRole.UPSTREAM_STANDARD)
 class FlashInferTrtllmAllReduceProvider(AllReduceProvider):
+    # Keep the existing runtime-report identifier across supported CUDA majors.
     name = "flashinfer_trtllm_sm90"
 
     @classmethod
     def supports(cls, spec: AllReduceOpSpec, caps: DeviceCaps) -> SupportResult:
-        if caps.platform != PlatformEnum.CUDA or caps.compute_capability != (9, 0):
+        capability = caps.compute_capability
+        # Match FlashInfer's trtllm_comm JIT compilation targets.
+        if caps.platform != PlatformEnum.CUDA or capability is None or capability[0] not in (9, 10, 12):
             return SupportResult.unsupported(
-                f"requires CUDA SM90, got {caps.platform.name} {caps.compute_capability}"
+                f"requires CUDA CC 9.x, 10.x or 12.x, got {caps.platform.name} {capability}"
             )
         if not runtime_version_at_least(caps.runtime_version, (12, 8)):
             return SupportResult.unsupported(
                 "requires CUDA runtime >= 12.8, "
                 f"got {caps.runtime_version or 'unknown'}"
             )
-        if not caps.supports_graph_capture or not spec.cuda_graph:
-            return SupportResult.unsupported("requires CUDA Graph execution")
+        if spec.cuda_graph and not caps.supports_graph_capture:
+            return SupportResult.unsupported("requires CUDA Graph capture support")
         if spec.backend != "nccl":
             return SupportResult.unsupported(f"requires NCCL, got {spec.backend}")
-        if spec.dtype != torch.bfloat16:
+        # The pinned upstream's automatic one-/two-shot selector covers these TP sizes.
+        if spec.world_size not in (2, 4, 8):
+            return SupportResult.unsupported("upstream algorithm selection requires 2, 4 or 8 ranks")
+        if spec.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            return SupportResult.unsupported("requires FP16, BF16 or FP32 tensors")
+        if spec.dtype == torch.bfloat16 and not caps.supports_bfloat16:
+            return SupportResult.unsupported("device does not support BF16")
+        if spec.hidden_size * spec.dtype.itemsize % 16:
+            return SupportResult.unsupported("requires 16-byte aligned rows")
+        if spec.max_rows * spec.hidden_size > 2**31 - 1:
             return SupportResult.unsupported(
-                f"requires BF16 tensors, got {spec.dtype}"
+                "upstream element count uses signed int32"
             )
-        return _flashinfer_dependency_support()
+        peer_group = _cuda_peer_group_support(spec)
+        return _flashinfer_dependency_support() if peer_group.supported else peer_group
+
+    def prefill_reuse_capacity(self, spec: AllReduceOpSpec) -> int:
+        return spec.max_rows
 
     def __init__(self) -> None:
         self.workspace = None
-        self._output_buffer: torch.Tensor | None = None
-        self._profile: _FlashInferTrtllmProfile | None = None
 
     def prepare(self, spec, *, group, rank, device_index=None) -> None:
         from flashinfer.comm import create_allreduce_fusion_workspace
 
-        if self.workspace is not None or self._output_buffer is not None:
+        if self.workspace is not None:
             raise RuntimeError("FlashInfer all-reduce provider is already prepared.")
         if group is None:
             raise RuntimeError("FlashInfer all-reduce requires a distributed process group.")
@@ -271,51 +275,26 @@ class FlashInferTrtllmAllReduceProvider(AllReduceProvider):
                 "FlashInfer all-reduce must be prepared on the selected CUDA device: "
                 f"selected={device_index} current={current_device}."
             )
-        caps = platforms.current_platform.get_device_caps(current_device)
-        profile = _flashinfer_trtllm_profile(spec, caps)
-        if profile is None:
-            raise RuntimeError(
-                "Prepared FlashInfer TRT-LLM profile no longer matches the active "
-                f"device {caps.device_name}."
-            )
         _prepare_flashinfer_cuda_runtime()
-        workspace = create_allreduce_fusion_workspace(
+        self.workspace = create_allreduce_fusion_workspace(
             backend="trtllm",
             world_size=spec.world_size,
             rank=rank,
-            max_token_num=profile.max_rows,
+            max_token_num=spec.max_rows,
             hidden_dim=spec.hidden_size,
             dtype=spec.dtype,
             group=group,
         )
-        try:
-            output_buffer = (
-                torch.empty(
-                    (spec.max_rows, spec.hidden_size),
-                    dtype=spec.dtype,
-                    device=torch.device("cuda", int(device_index)),
-                )
-                if profile.provider_output_buffer
-                else None
-            )
-        except Exception:
-            workspace.destroy()
-            raise
-        self.workspace = workspace
-        self._output_buffer = output_buffer
-        self._profile = profile
 
     def close(self) -> None:
         workspace = self.workspace
         self.workspace = None
-        self._output_buffer = None
-        self._profile = None
         if workspace is not None:
             workspace.destroy()
 
     def run(self, spec, tensor, *, group) -> torch.Tensor:
         del group
-        if self.workspace is None or self._profile is None:
+        if self.workspace is None:
             raise RuntimeError("FlashInfer all-reduce provider was not prepared.")
         if not tensor.is_cuda:
             raise ValueError(
@@ -324,22 +303,11 @@ class FlashInferTrtllmAllReduceProvider(AllReduceProvider):
         from flashinfer.comm import allreduce_fusion
         from flashinfer.comm.trtllm_ar import AllReduceFusionPattern
 
-        flattened = tensor.view(-1, spec.hidden_size)
-        output = (
-            None
-            if self._output_buffer is None
-            else self._output_buffer[: int(flattened.shape[0])]
-        )
+        # Independent outputs let callers retain earlier reductions (e.g. a residual).
         result = allreduce_fusion(
-            input=flattened,
+            input=tensor.view(-1, spec.hidden_size),
             workspace=self.workspace,
             pattern=AllReduceFusionPattern.kAllReduce,
-            launch_with_pdl=self._profile.launch_with_pdl,
-            trigger_completion_at_end=(
-                self._profile.completion_row_threshold is None
-                or int(flattened.shape[0]) > self._profile.completion_row_threshold
-            ),
-            output=output,
         )
         return result.view_as(tensor)
 
@@ -379,22 +347,11 @@ class FlashInferVllmAllReduceProvider(AllReduceProvider):
             return SupportResult.unsupported("requires 16-byte aligned rows")
         if spec.max_rows * spec.hidden_size > 2**31 - 1:
             return SupportResult.unsupported("upstream element count uses signed int32")
-        if spec.device_ordinals is None:
-            return SupportResult.unsupported(
-                "requires an explicit process-rank to CUDA-ordinal mapping"
-            )
-        if len(set(spec.device_ordinals)) != spec.world_size:
-            return SupportResult.unsupported(
-                "requires one rank per CUDA device on a single host; "
-                f"device_ordinals={spec.device_ordinals}"
-            )
-        if any(
-            not torch.cuda.can_device_access_peer(left, right)
-            for left in spec.device_ordinals
-            for right in spec.device_ordinals
-            if left != right
-        ):
-            return SupportResult.unsupported("requires CUDA peer access between all ranks")
+        if spec.cuda_graph and _expandable_segments_enabled():
+            return SupportResult.unsupported("CUDA Graph input IPC requires expandable_segments=False")
+        peer_group = _cuda_peer_group_support(spec)
+        if not peer_group.supported:
+            return peer_group
         if spec.world_size > 2:
             if importlib.util.find_spec("pynvml") is None:
                 return SupportResult.unsupported("NVLink validation requires nvidia-ml-py")
@@ -648,49 +605,6 @@ class FlashInferVllmAllReduceProvider(AllReduceProvider):
             self._meta_ptrs, self._group, self._rank, self._cudart
         )
         self._rank_data = None
-
-
-class _FlashInferAllReduceProfile:
-    atomic_provider_name = ""
-
-    @classmethod
-    def atomic_provider_names(cls, spec: AllReduceOpSpec) -> tuple[str, ...]:
-        del spec
-        return (cls.atomic_provider_name,)
-
-    @classmethod
-    def bind(cls, spec: AllReduceOpSpec, caps: DeviceCaps, **kwargs):
-        del spec, caps
-        if kwargs:
-            raise TypeError(
-                f"{cls.name} does not accept provider arguments: {sorted(kwargs)}"
-            )
-        provider_type = ALL_REDUCE_REGISTRY.atomic_registry.registration(
-            cls.atomic_provider_name
-        ).provider
-        return provider_type()
-
-
-@ALL_REDUCE_REGISTRY.register_profile
-class FlashInferTrtllmAllReduceProfile(_FlashInferAllReduceProfile):
-    name = "flashinfer_trtllm_sm90_profile"
-    atomic_provider_name = "flashinfer_trtllm_sm90"
-
-    @classmethod
-    def matches(cls, spec: AllReduceOpSpec, caps: DeviceCaps) -> ProfileMatch:
-        profile = _flashinfer_trtllm_profile(spec, caps)
-        if profile is None or spec.dtype != torch.bfloat16:
-            return ProfileMatch.no(
-                "requires an exact H100 BF16 topology/shape profile, got "
-                f"device={caps.device_name} world_size={spec.world_size} "
-                f"hidden_size={spec.hidden_size} dtype={spec.dtype}"
-            )
-        if spec.max_rows > profile.max_rows:
-            return ProfileMatch.no(
-                f"profile requires max_rows <= {profile.max_rows}, "
-                f"got {spec.max_rows}"
-            )
-        return ProfileMatch.yes("matched exact FlashInfer TRT-LLM profile")
 
 
 @ALL_REDUCE_REGISTRY.register_atomic(ProviderRole.REPO_PORTABLE)

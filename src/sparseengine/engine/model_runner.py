@@ -39,6 +39,7 @@ from sparseengine.env import (
 from sparseengine.models.qwen2 import Qwen2ForCausalLM
 from sparseengine.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sparseengine.models.llama import LlamaForCausalLM
+from sparseengine.layers.linear import bind_row_parallel_collectives
 from sparseengine.layers.sampler import Sampler
 from sparseengine.kernels.external.required import (
     validate_required_cuda_kernel_families,
@@ -409,7 +410,8 @@ class ModelRunner:
         max_decode_tokens = _resolve_decode_static_batch_capacity(
             decode_static_capture_sizes, max_decoding_seqs=config.max_decoding_seqs,
         )
-        if getattr(config, "resolved_speculative_method", ""):
+        spec_method = str(getattr(config, "resolved_speculative_method", "") or "")
+        if spec_method:
             verify_batch = min(config.max_decoding_seqs, config.speculative_max_batch_size)
             max_decode_tokens = max(max_decode_tokens, verify_batch * (config.resolved_num_speculative_tokens + 1))
             hf_config.moe_max_num_tokens = max(hf_config.moe_max_num_tokens, max_decode_tokens)
@@ -429,6 +431,25 @@ class ModelRunner:
                 device=self.device,
                 max_decode_tokens=max_decode_tokens,
             )
+            bind_row_parallel_collectives(
+                self.model, self.collective_runtime, max_rows=max_decode_tokens,
+                activation_dtype=hf_config.dtype,
+            )
+            self.dflash_draft_model = None
+            if spec_method:
+                from sparseengine.engine.speculative.dflash import DFlashDraftModel
+
+                self.dflash_draft_model = DFlashDraftModel.from_pretrained(
+                    config.speculative_draft_model,
+                    parallel_context=self.parallel_context,
+                    device=self.device,
+                    dtype=hf_config.dtype,
+                )
+                bind_row_parallel_collectives(
+                    self.dflash_draft_model, self.collective_runtime,
+                    max_rows=verify_batch * self.dflash_draft_model.block_size,
+                    activation_dtype=hf_config.dtype,
+                )
             self.collective_runtime.prepare()
         except BaseException:
             model = getattr(self, "model", None)
@@ -515,12 +536,10 @@ class ModelRunner:
                     self.recurrent_state_manager.exact_verify_stage_bytes(),
                 )
         self.draft_kv_store = None
-        self.dflash_draft_model = None
         self.dflash_proposer = None
         self.speculative_controller = None
         self._startup_warmup_active = False
         self.verify_width_buckets: tuple[int, ...] = ()
-        spec_method = str(getattr(config, "resolved_speculative_method", "") or "")
         if spec_method:
             from sparseengine.engine.speculative.tp_sync import SpeculativeTpSync
             self.speculative_tp_sync = SpeculativeTpSync(self.parallel_context.attn_tp)
@@ -530,22 +549,13 @@ class ModelRunner:
             from sparseengine.engine.speculative.confidence_scheduler import (
                 ConfidenceScheduler,
             )
-            from sparseengine.engine.speculative.dflash import (
-                DFlashDraftModel,
-                DFlashProposer,
-            )
+            from sparseengine.engine.speculative.dflash import DFlashProposer
 
             self._spec_aux_stream = device_runtime.new_stream(self.device)
             self._spec_aux_done = device_runtime.new_event(self.device)
             self._spec_copy_stream = device_runtime.new_stream(self.device)
             self._spec_publish_host_buf = None
             self._spec_aux_pending = False
-            self.dflash_draft_model = DFlashDraftModel.from_pretrained(
-                config.speculative_draft_model,
-                parallel_context=self.parallel_context,
-                device=self.device,
-                dtype=config.hf_config.dtype,
-            )
             backbone = self.model.model
             layer_ids = self.dflash_draft_model.target_layer_ids
             if (not getattr(backbone, "supports_draft_feature_capture", False)

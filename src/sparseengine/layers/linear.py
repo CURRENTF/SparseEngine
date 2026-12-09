@@ -565,6 +565,7 @@ class RowParallelLinear(LinearBase):
         tp_size = get_parallel_context().attn_tp_size
         super().__init__(divide(input_size, tp_size), output_size, bias, 1, quantization=quantization)
         self.reduce_results = bool(reduce_results)
+        self._reduce_output = self.parallel_context.attn_tp.all_reduce
 
     def forward(self, x: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
         bias = self.bias if self.tp_rank == 0 else None
@@ -575,7 +576,7 @@ class RowParallelLinear(LinearBase):
             # Reduce provider-owned output before copying to the destination.
             y = self._project_local(x, bias)
         if self.reduce_results:
-            y = self.parallel_context.attn_tp.all_reduce(y)
+            y = self._reduce_output(y)
         # Preserve both in-place and out-of-place collective implementations.
         # Quantized providers continue owning their intermediate output layout.
         if out is not None and y is not out:
@@ -583,3 +584,16 @@ class RowParallelLinear(LinearBase):
                 out.copy_(y)
             return out
         return y
+
+
+def bind_row_parallel_collectives(
+    model: nn.Module, collective_runtime, *, max_rows: int, activation_dtype: torch.dtype,
+) -> None:
+    if collective_runtime.parallel_context.attn_tp_size == 1:
+        return
+    for layer in model.modules():
+        if isinstance(layer, RowParallelLinear) and layer.reduce_results:
+            layer._reduce_output = collective_runtime.request_row_parallel_all_reduce(
+                max_rows=max_rows, hidden_size=layer.weight.shape[0],
+                dtype=activation_dtype if layer.quantized else layer.weight.dtype,
+            ).run

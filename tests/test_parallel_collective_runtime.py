@@ -17,6 +17,7 @@ from sparseengine.distributed.parallel_context import (
     reset_parallel_context,
 )
 from sparseengine.distributed.topology import ParallelTopology
+from sparseengine.layers.linear import RowParallelLinear, bind_row_parallel_collectives
 from sparseengine.utils.context import reset_context, set_context
 
 
@@ -145,6 +146,42 @@ def test_same_group_requests_share_one_operator_with_largest_capacity():
         cuda_graph=True,
         device_index=0,
     )
+
+
+def test_target_and_draft_projections_use_one_prepared_tp_collective():
+    group = _group((0, 1), process_group=object())
+    context = _context(world=group, attention=group)
+    runtime = ParallelCollectiveRuntime(context, cuda_graph=True, device_index=0)
+    with patch("sparseengine.layers.linear.get_parallel_context", return_value=context):
+        target = RowParallelLinear(4, 8)
+        draft = RowParallelLinear(4, 8)
+        local_only = RowParallelLinear(4, 8, reduce_results=False)
+    bind_row_parallel_collectives(torch.nn.ModuleList([target, local_only]), runtime,
+                                  max_rows=8, activation_dtype=torch.float32)
+    bind_row_parallel_collectives(draft, runtime, max_rows=16, activation_dtype=torch.float32)
+
+    op = _prepared_op()
+    op.run.side_effect = lambda tensor: tensor + 3
+    with patch("sparseengine.distributed.collective_runtime.prepare_parallel_all_reduce",
+               return_value=op) as prepare:
+        runtime.prepare()
+    prepare.assert_called_once_with(group, max_rows=16, hidden_size=8, dtype=torch.float32,
+                                    cuda_graph=True, device_index=0)
+    try:
+        set_context(False)
+        with torch.inference_mode():
+            x = torch.ones(4, 2)
+            for layer in (target, draft, local_only):
+                layer.weight.fill_(1)
+            out = torch.empty(4, 8)
+            assert target(x, out=out) is out
+            torch.testing.assert_close(out, torch.full_like(out, 5))
+            torch.testing.assert_close(draft(x), torch.full_like(out, 5))
+            torch.testing.assert_close(local_only(x), torch.full_like(out, 2))
+        assert op.run.call_count == 2
+    finally:
+        reset_context()
+        runtime.close()
 
 
 def test_attention_subgroup_and_world_group_prepare_distinct_operators():

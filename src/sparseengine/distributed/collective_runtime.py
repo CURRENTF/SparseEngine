@@ -174,6 +174,14 @@ class ParallelCollectiveRuntime:
                 binding.roles.add(role)
         return handle
 
+    def request_row_parallel_all_reduce(
+        self, *, max_rows: int, hidden_size: int, dtype: torch.dtype,
+    ) -> ParallelAllReduceHandle:
+        return self._request_all_reduce(
+            "row_projection", self.parallel_context.attn_tp,
+            max_rows=max_rows, hidden_size=hidden_size, dtype=dtype,
+        )
+
     def request_decode_collectives(
         self,
         *,

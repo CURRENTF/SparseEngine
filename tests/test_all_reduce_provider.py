@@ -122,7 +122,8 @@ def test_vllm_all_reduce_uses_explicit_cuda_ordinals_not_global_ranks():
             return_value=SupportResult.yes("test dependency"),
         ),
     ):
-        resolved = OpResolver(ALL_REDUCE_REGISTRY).resolve(_spec((0, 1)), _caps())
+        caps = replace(_caps(), compute_capability=(8, 0))
+        resolved = OpResolver(ALL_REDUCE_REGISTRY).resolve(_spec((0, 1)), caps)
 
     assert isinstance(resolved.provider, FlashInferVllmAllReduceProvider)
 
@@ -140,7 +141,7 @@ def test_vllm_all_reduce_rejects_duplicate_ordinals_from_multiple_hosts():
     assert isinstance(resolved.provider, TorchDistributedAllReduceProvider)
 
 
-def test_vllm_all_reduce_is_selected_for_cuda_graph_replay():
+def test_trtllm_all_reduce_is_default_for_tp2_verify_capacity():
     with (
         patch.dict(sys.modules, _fake_flashinfer_modules()),
         patch(
@@ -148,12 +149,11 @@ def test_vllm_all_reduce_is_selected_for_cuda_graph_replay():
             return_value=SupportResult.yes("test dependency"),
         ),
     ):
-        resolved = OpResolver(ALL_REDUCE_REGISTRY).resolve(
-            _spec((0, 1), cuda_graph=True),
-            _caps(),
-        )
+        spec = replace(_spec((0, 1), cuda_graph=True), hidden_size=5120, max_rows=128)
+        resolved = OpResolver(ALL_REDUCE_REGISTRY).resolve(spec, _caps())
 
-    assert isinstance(resolved.provider, FlashInferVllmAllReduceProvider)
+    assert isinstance(resolved.provider, FlashInferTrtllmAllReduceProvider)
+    assert resolved.report.selection_basis == "upstream_default"
 
 
 def test_vllm_all_reduce_registers_captured_graph_buffers_across_ranks():
@@ -362,18 +362,16 @@ def test_trtllm_all_reduce_binds_runtime_before_workspace_allocation():
         ),
         patch.object(torch.cuda, "current_device", return_value=0),
         patch.object(torch.distributed, "get_backend", return_value="nccl"),
-        patch("sparseengine.operators.all_reduce.platforms.current_platform") as platform,
-        patch(
-            "sparseengine.operators.all_reduce._flashinfer_trtllm_profile",
-            return_value=SimpleNamespace(max_rows=16, provider_output_buffer=False),
-        ),
     ):
-        platform.get_device_caps.return_value = _caps()
-        provider.prepare(_spec((0, 1), cuda_graph=True), group="tp", rank=0)
+        spec = replace(_spec((0, 1), cuda_graph=True), max_rows=128, hidden_size=5120)
+        provider.prepare(spec, group="tp", rank=0)
         provider.close()
 
     comm.CudaRTLibrary.assert_called_once_with("/env/nvidia/cu13/lib/libcudart.so.13")
-    comm.create_allreduce_fusion_workspace.assert_called_once()
+    comm.create_allreduce_fusion_workspace.assert_called_once_with(
+        backend="trtllm", world_size=2, rank=0, max_token_num=128,
+        hidden_dim=5120, dtype=torch.bfloat16, group="tp",
+    )
     workspace.destroy.assert_called_once()
 
 
