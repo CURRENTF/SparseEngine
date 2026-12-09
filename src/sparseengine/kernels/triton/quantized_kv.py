@@ -10,7 +10,7 @@ def _decode_append(K, V, KD, VD, KS, KM, VS, VM, RK, RV, C, Slots, Rows, Lengths
                        K0: tl.constexpr, K1: tl.constexpr, K2: tl.constexpr,
                        V0: tl.constexpr, V1: tl.constexpr, V2: tl.constexpr,
                        SLOT_STRIDE: tl.constexpr, H: tl.constexpr, D: tl.constexpr,
-                       G: tl.constexpr, T: tl.constexpr, W: tl.constexpr,
+                       G: tl.constexpr, RAW_CAPACITY: tl.constexpr, T: tl.constexpr, W: tl.constexpr,
                        BITS: tl.constexpr, MODE: tl.constexpr, BW: tl.constexpr):
     batch, head, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     # Padded reads may alias a live row; they must never update its tail/page.
@@ -24,7 +24,8 @@ def _decode_append(K, V, KD, VD, KS, KM, VS, VM, RK, RV, C, Slots, Rows, Lengths
         # Complete the page from the old raw prefix and this token. Raw data
         # stays untouched, so independent token tiles cannot race each other.
         t = tile * T + tl.arange(0, T)
-        raw = ((row * G + t[:, None]) * H + head) * D + d[None, :]
+        raw_start = (end - G) % RAW_CAPACITY if RAW_CAPACITY != G else 0
+        raw = ((row * RAW_CAPACITY + raw_start + t[:, None]) * H + head) * D + d[None, :]
         old_k = tl.load(RK + raw, (t < G - 1)[:, None], 0).to(tl.float32)
         old_v = tl.load(RV + raw, (t < G - 1)[:, None], 0).to(tl.float32)
         pk = tl.where((t == G - 1)[:, None], k[None, :], old_k)
@@ -33,7 +34,7 @@ def _decode_append(K, V, KD, VD, KS, KM, VS, VM, RK, RV, C, Slots, Rows, Lengths
         _encode_vectors(pk, pv, page, head, t, KD, VD, KS, KM, VS, VM, C,
                         H, D, G, W, BITS, MODE, BW, T)
     elif tile == 0:
-        dest = ((row * G + (end - 1) % G) * H + head) * D + d
+        dest = ((row * RAW_CAPACITY + (end - 1) % RAW_CAPACITY) * H + head) * D + d
         tl.store(RK + dest, k)
         tl.store(RV + dest, v)
 
@@ -51,7 +52,8 @@ def quantized_decode_append(key, value, payload, slots, rows, lengths, write_slo
     _decode_append[(rows.numel(), h, g // tile)](
         key, value, *_args(payload), slots, rows, lengths, write_slots,
         *key.stride(), *value.stride(), slots.stride(0),
-        **_constants(payload), T=tile, BW=triton.next_power_of_2(payload.k_cache.shape[-1]),
+        **_constants(payload), RAW_CAPACITY=payload.raw_key.shape[1], T=tile,
+        BW=triton.next_power_of_2(payload.k_cache.shape[-1]),
         num_warps=4, enable_fp_fusion=False,
     )
 
@@ -127,7 +129,7 @@ def _encode_vectors(k, v, page, head, t, KD, VD, KS, KM, VS, VM, C,
 @triton.jit
 def _load_vectors(KD, VD, KS, KM, VS, VM, RK, RV, C, EncodedPrefix, Slots,
                   row, positions, length, slot_stride: tl.constexpr,
-                  head, H: tl.constexpr, D: tl.constexpr, G: tl.constexpr,
+                  head, H: tl.constexpr, D: tl.constexpr, G: tl.constexpr, RAW_CAPACITY: tl.constexpr,
                   W: tl.constexpr, BITS: tl.constexpr, MODE: tl.constexpr):
     d = tl.arange(0, D)
     valid = positions < length
@@ -156,7 +158,7 @@ def _load_vectors(KD, VD, KS, KM, VS, VM, RK, RV, C, EncodedPrefix, Slots,
         so = slot * H + head
         k = k.to(tl.float32) * tl.load(KS + so, packed, 0)[:, None]
         v = v.to(tl.float32) * tl.load(VS + so, packed, 0)[:, None]
-    raw_off = ((row * G + positions[:, None] % G) * H + head) * D + d[None, :]
+    raw_off = ((row * RAW_CAPACITY + positions[:, None] % RAW_CAPACITY) * H + head) * D + d[None, :]
     tail = valid & ~packed
     raw_k = tl.load(RK + raw_off, tail[:, None], 0).to(tl.float32)
     raw_v = tl.load(RV + raw_off, tail[:, None], 0).to(tl.float32)
@@ -166,7 +168,7 @@ def _load_vectors(KD, VD, KS, KM, VS, VM, RK, RV, C, EncodedPrefix, Slots,
 @triton.jit
 def _decode(Q, KD, VD, KS, KM, VS, VM, RK, RV, C, EncodedPrefix, Slots, Rows, Lengths, MO, ML,
             SLOT_STRIDE: tl.constexpr, Q0: tl.constexpr, Q1: tl.constexpr,
-            H: tl.constexpr, QH: tl.constexpr, D: tl.constexpr, G: tl.constexpr,
+            H: tl.constexpr, QH: tl.constexpr, D: tl.constexpr, G: tl.constexpr, RAW_CAPACITY: tl.constexpr,
             W: tl.constexpr, BITS: tl.constexpr, MODE: tl.constexpr,
             SPLITS: tl.constexpr, SCALE: tl.constexpr, N: tl.constexpr):
     batch, qhead, split = tl.program_id(0), tl.program_id(1), tl.program_id(2)
@@ -191,7 +193,7 @@ def _decode(Q, KD, VD, KS, KM, VS, VM, RK, RV, C, EncodedPrefix, Slots, Rows, Le
         positions = split * N + offset + tl.arange(0, T)
         k, v = _load_vectors(KD, VD, KS, KM, VS, VM, RK, RV, C, EncodedPrefix, Slots,
                              row, positions, length, SLOT_STRIDE, qhead // (QH // H),
-                             H, D, G, W, BITS, MODE)
+                             H, D, G, RAW_CAPACITY, W, BITS, MODE)
         score = tl.sum(k * q[None, :], 1) * SCALE
         score = tl.where(positions < length, score, -float("inf"))
         next_maximum = tl.maximum(maximum, tl.max(score, 0))
@@ -209,13 +211,13 @@ def _decode(Q, KD, VD, KS, KM, VS, VM, RK, RV, C, EncodedPrefix, Slots, Rows, Le
 @triton.jit(do_not_specialize=["ROW", "LENGTH"])
 def _materialize(KD, VD, KS, KM, VS, VM, RK, RV, C, EncodedPrefix, Slots, KO, VO,
                  ROW, LENGTH, SLOT_STRIDE: tl.constexpr,
-                 H: tl.constexpr, D: tl.constexpr, G: tl.constexpr,
+                 H: tl.constexpr, D: tl.constexpr, G: tl.constexpr, RAW_CAPACITY: tl.constexpr,
                  W: tl.constexpr, BITS: tl.constexpr, MODE: tl.constexpr,
                  N: tl.constexpr):
     positions = tl.program_id(0) * N + tl.arange(0, N)
     head = tl.program_id(1)
     k, v = _load_vectors(KD, VD, KS, KM, VS, VM, RK, RV, C, EncodedPrefix, Slots,
-                         ROW, positions, LENGTH, SLOT_STRIDE, head, H, D, G, W, BITS, MODE)
+                         ROW, positions, LENGTH, SLOT_STRIDE, head, H, D, G, RAW_CAPACITY, W, BITS, MODE)
     off = (positions[:, None] * H + head) * D + tl.arange(0, D)[None, :]
     tl.store(KO + off, k, positions[:, None] < LENGTH)
     tl.store(VO + off, v, positions[:, None] < LENGTH)
@@ -259,7 +261,8 @@ def materialize_sequence(payload, slots, row, length, key_out, value_out):
         return
     _materialize[(triton.cdiv(length, 32), payload.raw_key.shape[-2])](
         *_args(payload), payload.encoded_prefix_lens, slots, key_out, value_out,
-        ROW=row, LENGTH=length, SLOT_STRIDE=slots.stride(0), **_constants(payload), N=32,
+        ROW=row, LENGTH=length, SLOT_STRIDE=slots.stride(0), **_constants(payload),
+        RAW_CAPACITY=payload.raw_key.shape[1], N=32,
     )
 
 
@@ -277,7 +280,8 @@ def quantized_decode(q, payload, slots, rows, lengths, mid_o, mid_lse, *, softma
     _decode[(batch, heads, splits)](
         q, *_args(payload), payload.encoded_prefix_lens, slots, rows, lengths, mid_o, mid_lse,
         SLOT_STRIDE=slots.stride(0), Q0=q.stride(0), Q1=q.stride(1), QH=heads,
-        **_constants(payload), SPLITS=splits, SCALE=softmax_scale, N=128, num_warps=4,
+        **_constants(payload), RAW_CAPACITY=payload.raw_key.shape[1],
+        SPLITS=splits, SCALE=softmax_scale, N=128, num_warps=4,
     )
     fixed_grid_flash_decode_stage2(mid_o, mid_lse, lengths, output, output_lse,
                                   target_tokens_per_split=128)

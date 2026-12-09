@@ -29,7 +29,7 @@ import triton.language as tl
 def _fp8_grouped_stage1(
     Q, KD, VD, KS, VS, RK, RV, EncodedPrefix, Slots, Rows, Lengths, MO, ML,
     Q0: tl.constexpr, Q1: tl.constexpr, SLOT_STRIDE: tl.constexpr,
-    H: tl.constexpr, QH: tl.constexpr, D: tl.constexpr, G: tl.constexpr,
+    H: tl.constexpr, QH: tl.constexpr, D: tl.constexpr, G: tl.constexpr, RAW_CAPACITY: tl.constexpr,
     SPLITS: tl.constexpr, SCALE: tl.constexpr,
     BH: tl.constexpr, N: tl.constexpr,
 ):
@@ -67,9 +67,10 @@ def _fp8_grouped_stage1(
         packed = valid & (positions < packed_end)
         tail = valid & ~packed
         slot = tl.load(Slots + row * SLOT_STRIDE + positions, valid, 0)
+        raw_slots = row * RAW_CAPACITY + positions % RAW_CAPACITY
         packed_k = tl.load(KD + (slot[None, :] * H + head) * D + d[:, None],
                            packed[None, :], 0.0).to(query.dtype)
-        raw_k = tl.load(RK + ((row * G + positions[None, :] % G) * H + head) * D + d[:, None],
+        raw_k = tl.load(RK + (raw_slots[None, :] * H + head) * D + d[:, None],
                         tail[None, :], 0.0)
         key = tl.where(packed[None, :], packed_k, raw_k)
         kscale = tl.load(KS + slot * H + head, packed, 1.0)
@@ -84,7 +85,7 @@ def _fp8_grouped_stage1(
         packed_v = tl.load(VD + (slot[:, None] * H + head) * D + d[None, :],
                            packed[:, None], 0.0).to(tl.float32)
         vscale = tl.load(VS + slot * H + head, packed, 1.0)
-        raw_v = tl.load(RV + ((row * G + positions[:, None] % G) * H + head) * D + d[None, :],
+        raw_v = tl.load(RV + (raw_slots[:, None] * H + head) * D + d[None, :],
                         tail[:, None], 0.0).to(tl.float32)
         value = tl.where(packed[:, None], packed_v * vscale[:, None], raw_v).to(query.dtype)
         numerator = numerator * correction[:, None] + tl.dot(probability.to(query.dtype), value)
@@ -103,7 +104,7 @@ def fp8_grouped_decode(q, payload, slots, rows, lengths, mid_o, mid_lse, *,
         raise ValueError("Grouped FP8 decode requires FP8 pages.")
     if q.shape[0] != rows.numel() or rows.shape != lengths.shape:
         raise ValueError("Decode rows and lengths must match the query batch.")
-    h, d = payload.raw_key.shape[-2:]
+    raw_capacity, h, d = payload.raw_key.shape[1:]
     if q.shape[-1] != d or q.shape[1] % h:
         raise ValueError("Decode query head shape is incompatible with FP8 KV.")
     if q.stride(-1) != 1 or slots.stride(-1) != 1:
@@ -115,7 +116,7 @@ def fp8_grouped_decode(q, payload, slots, rows, lengths, mid_o, mid_lse, *,
         q, payload.k_cache, payload.v_cache, payload.key_scale, payload.value_scale,
         payload.raw_key, payload.raw_value, payload.encoded_prefix_lens, slots, rows, lengths, mid_o, mid_lse,
         Q0=q.stride(0), Q1=q.stride(1), SLOT_STRIDE=slots.stride(0),
-        H=h, QH=heads, D=d, G=payload.page_size, SPLITS=splits, SCALE=softmax_scale,
+        H=h, QH=heads, D=d, G=payload.page_size, RAW_CAPACITY=raw_capacity, SPLITS=splits, SCALE=softmax_scale,
         BH=16, N=64, num_warps=4, num_stages=1,
     )
     fixed_grid_flash_decode_stage2(mid_o, mid_lse, lengths, output, output_lse,

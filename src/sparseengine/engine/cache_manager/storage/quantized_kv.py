@@ -12,6 +12,15 @@ from .base import CacheLayout
 from .components import CacheComponentSpec
 
 
+def quantized_kv_raw_tail_tokens(config) -> int:
+    page_size = int(config.kv_quant_page_size)
+    # A corrected successor can span two pages and still roll back to the first.
+    if (config.sparse_method == "fp8_kv" and getattr(config, "async_scheduling", False)
+            and getattr(config, "resolved_speculative_method", "")):
+        return 2 * page_size
+    return page_size
+
+
 def quantized_kv_reserved_bytes(config, *, num_layers, num_heads, head_dim):
     """Shared startup/allocation budget for persistent and bounded transient state."""
     g, h, d = int(config.kv_quant_page_size), num_heads, head_dim
@@ -19,7 +28,7 @@ def quantized_kv_reserved_bytes(config, *, num_layers, num_heads, head_dim):
     capacity = int(config.max_num_seqs_in_batch) * int(config.max_model_len)
     rows = int(config.max_num_seqs_in_gpu)
     workspace = 2 * capacity * h * d * (item + (8 if config.sparse_method == "turboquant" else 0))
-    tail = 2 * num_layers * rows * g * h * d * item
+    tail = 2 * num_layers * rows * quantized_kv_raw_tail_tokens(config) * h * d * item
     maps = (rows * int(config.max_model_len) + capacity) * 4
     scratch = 2 * (int(config.max_num_batched_tokens) + g) * h * d * (item + 4)
     return workspace + tail + maps + scratch + d * d * 4 + rows * 4 + 64
@@ -97,14 +106,16 @@ class QuantizedKVStorage:
     def bytes_per_slot_per_layer(self) -> int:
         return math.ceil(self.bytes_per_page_per_layer() / self.page_size)
 
-    def allocate(self, *, num_layers: int, num_slots: int, num_rows: int, device: torch.device) -> None:
+    def allocate(self, *, num_layers: int, num_slots: int, num_rows: int, device: torch.device,
+                 raw_tail_tokens: int | None = None) -> None:
         if num_slots <= 0 or num_slots % self.page_size:
             raise ValueError("Quantized KV allocation must contain whole pages.")
         self.num_slots = num_slots
         p, g, h, d = num_slots // self.page_size, self.page_size, self.num_kv_heads, self.head_dim
         packed_dtype = torch.float8_e4m3fn if self.format == "fp8_kv" else torch.int32
         self.data = torch.empty(2, num_layers, p, g, h, self.packed_dim, dtype=packed_dtype, device=device)
-        self.raw = torch.empty(2, num_layers, num_rows, g, h, d, dtype=self.dtype, device=device)
+        raw_tail_tokens = g if raw_tail_tokens is None else raw_tail_tokens
+        self.raw = torch.empty(2, num_layers, num_rows, raw_tail_tokens, h, d, dtype=self.dtype, device=device)
         if self.format == "kivi":
             self.key_scale = torch.empty(num_layers, p, h, d, dtype=torch.float32, device=device)
             self.value_scale = torch.empty(num_layers, p, g, h, d // g, dtype=torch.float32, device=device)

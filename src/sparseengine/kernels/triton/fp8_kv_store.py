@@ -8,7 +8,7 @@ import triton.language as tl
 def _store(K, V, KD, VD, KS, VS, RK, RV, Slots, Rows, Lengths,
            K0: tl.constexpr, K1: tl.constexpr, K2: tl.constexpr,
            V0: tl.constexpr, V1: tl.constexpr, V2: tl.constexpr,
-           H: tl.constexpr, D: tl.constexpr, G: tl.constexpr,
+           H: tl.constexpr, D: tl.constexpr, G: tl.constexpr, RAW_CAPACITY: tl.constexpr,
            ROW, START, END):
     token, head = tl.program_id(0), tl.program_id(1)
     slot = tl.load(Slots + token)
@@ -33,7 +33,7 @@ def _store(K, V, KD, VD, KS, VS, RK, RV, Slots, Rows, Lengths,
     # Only the final partial interval writes the raw buffer. Prefill can span
     # many intervals, so writing every token would race on cyclic raw indices.
     if position >= (end // G) * G:
-        raw = ((row * G + position % G) * H + head) * D + d
+        raw = ((row * RAW_CAPACITY + position % RAW_CAPACITY) * H + head) * D + d
         tl.store(RK + raw, key)
         tl.store(RV + raw, value)
 
@@ -46,10 +46,10 @@ def fp8_store_tokens(key, value, payload, slots, *, rows=None, lengths=None,
         raise ValueError("FP8 decode writes require one row and length per token.")
     if not slots.numel():
         return
-    h, d = payload.raw_key.shape[-2:]
+    raw_capacity, h, d = payload.raw_key.shape[1:]
     _store[(slots.numel(), h)](
         key, value, payload.k_cache, payload.v_cache, payload.key_scale, payload.value_scale,
         payload.raw_key, payload.raw_value, slots, rows, lengths,
-        *key.stride(), *value.stride(), H=h, D=d, G=payload.page_size,
+        *key.stride(), *value.stride(), H=h, D=d, G=payload.page_size, RAW_CAPACITY=raw_capacity,
         ROW=row, START=start, END=end, num_warps=4, enable_fp_fusion=False,
     )

@@ -9,7 +9,7 @@ from sparseengine.kernels.triton.quantized_kv import encode_pages, quantized_dec
 from .base import ExplicitKVPayload, ExplicitKVWrite
 from .quantized_pages import QuantizedPagePool
 from .standard import StandardCacheManager
-from .storage.quantized_kv import QuantizedKVStorage, quantized_kv_reserved_bytes
+from .storage.quantized_kv import QuantizedKVStorage, quantized_kv_raw_tail_tokens, quantized_kv_reserved_bytes
 
 
 def allocate_quantized_storage(self):
@@ -39,7 +39,8 @@ def allocate_quantized_storage(self):
         )
     config.num_kvcache_slots = int(num_pages * g)
     storage.allocate(num_layers=self.num_kv_layers, num_slots=config.num_kvcache_slots,
-                     num_rows=self.max_buffer_rows, device=self.device)
+                     num_rows=self.max_buffer_rows, device=self.device,
+                     raw_tail_tokens=quantized_kv_raw_tail_tokens(config))
     self.kv_cache = None
     self.prefill_kv = torch.empty(2, self.prefill_capacity, h, d,
                                   dtype=self.hf_config.dtype, device=self.device)

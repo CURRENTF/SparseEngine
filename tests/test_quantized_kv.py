@@ -12,7 +12,9 @@ from sparseengine.configs.kv_quant import validate_quantized_kv
 from sparseengine.engine.cache_manager.quantized_pages import QuantizedPagePool
 from sparseengine.engine.cache_manager.storage.quantized_kv import (
     QuantizedKVStorage, gaussian_codebook, orthogonal_rotation,
+    quantized_kv_raw_tail_tokens, quantized_kv_reserved_bytes,
 )
+from sparseengine.kernels.triton.fp8_kv_store import fp8_store_tokens
 from sparseengine.kernels.triton.quantized_kv import encode_pages, quantized_decode_append, materialize_sequence, quantized_decode
 from sparseengine.kernels.triton.fp8_kv_decode import fp8_grouped_decode
 from sparseengine.operators.decode_attention import DecodeAttentionOpSpec, DECODE_ATTENTION_REGISTRY
@@ -174,6 +176,79 @@ def kernel_device():
     if not torch.cuda.is_available():
         pytest.skip("requires an idle CUDA device or explicit TRITON_INTERPRET=1")
     return torch.device("cuda")
+
+
+@pytest.mark.parametrize("prefix_pages", [0, 1])
+def test_fp8_async_verify_preserves_tail_across_page_boundary(kernel_device, prefix_pages):
+    device, g, d = kernel_device, 16, 64
+    config = _config(sparse_method="fp8_kv", kv_quant_page_size=g, async_scheduling=True,
+                     resolved_speculative_method="dflash", max_num_seqs_in_gpu=2,
+                     max_num_seqs_in_batch=2, max_model_len=3 * g, max_num_batched_tokens=32)
+    sync_config = copy.copy(config)
+    sync_config.async_scheduling = False
+    storage = QuantizedKVStorage(format="fp8_kv", bits=8, page_size=g, num_kv_heads=1,
+                                 head_dim=d, dtype=torch.float16, seed=0)
+    storage.allocate(num_layers=1, num_slots=6 * g, num_rows=2, device=device,
+                     raw_tail_tokens=quantized_kv_raw_tail_tokens(config))
+    budget = quantized_kv_reserved_bytes(config, num_layers=1, num_heads=1, head_dim=d)
+    sync_budget = quantized_kv_reserved_bytes(sync_config, num_layers=1, num_heads=1, head_dim=d)
+    assert budget - sync_budget == storage.raw[..., g:, :, :].numel() * storage.raw.element_size()
+
+    payload = storage.layer_payload(0)
+    row = 1
+    slots = torch.arange(6 * g, device=device, dtype=torch.int32).reshape(2, 3 * g)
+    boundary = (prefix_pages + 1) * g
+    prefill_end = boundary - 4
+    # Constant vectors are represented exactly by the FP8 format and per-token scales.
+    values = torch.arange(1, boundary + 2, dtype=torch.float16, device=device)[:, None, None]
+    key = (values / 32).expand(-1, 1, d).contiguous()
+    value = values.expand_as(key).contiguous()
+    fp8_store_tokens(key[:prefill_end], value[:prefill_end], payload, slots[row, :prefill_end],
+                     row=row, start=0, end=prefill_end)
+    rows = torch.full((4,), row, dtype=torch.int32, device=device)
+    previous_lengths = torch.arange(prefill_end + 1, boundary + 1, dtype=torch.int32, device=device)
+    fp8_store_tokens(-key[prefill_end:boundary], -value[prefill_end:boundary], payload,
+                     slots[row, prefill_end:boundary], rows=rows, lengths=previous_lengths)
+    key[prefill_end].neg_()
+    value[prefill_end].neg_()
+
+    # The predecessor reserved to the boundary but retained one token. The
+    # successor gets fresh physical slots and actually writes across the boundary.
+    start = prefill_end + 1
+    slots[row, start:boundary + 1] = slots[row, -4:].clone()
+    lengths = previous_lengths + 1
+    fp8_store_tokens(key[start:], value[start:], payload, slots[row, start:boundary + 1],
+                     rows=rows, lengths=lengths)
+
+    def check_attention(query_lengths, requested_lengths):
+        for end in requested_lengths:
+            actual_key, actual_value = torch.empty_like(key[:end]), torch.empty_like(value[:end])
+            materialize_sequence(payload, slots, row, end, actual_key, actual_value)
+            torch.testing.assert_close(actual_key, key[:end], atol=0, rtol=0)
+            torch.testing.assert_close(actual_value, value[:end], atol=0, rtol=0)
+        if device.type == "cuda":
+            batch, heads = len(requested_lengths), 2
+            q = torch.full((batch, heads, d), 0.125, dtype=key.dtype, device=device)
+            mid_o = torch.empty(batch, heads, 1, d, dtype=torch.float32, device=device)
+            mid_lse = torch.empty(batch, heads, 1, dtype=torch.float32, device=device)
+            for decode in (quantized_decode, fp8_grouped_decode):
+                actual = decode(q, payload, slots, rows[:batch], query_lengths, mid_o, mid_lse,
+                                softmax_scale=d ** -0.5, output=torch.empty_like(q),
+                                output_lse=torch.empty(heads, batch, dtype=torch.float32, device=device))
+                for i, end in enumerate(requested_lengths):
+                    scores = (q[i].float() @ key[:end, 0].float().T) * d ** -0.5
+                    expected = scores.softmax(-1) @ value[:end, 0].float()
+                    torch.testing.assert_close(actual[i].float(), expected, atol=2e-2, rtol=2e-3)
+
+    check_attention(lengths, range(start + 1, boundary + 2))
+
+    # Roll back the successor to one retained token and resume in the old page.
+    next_pos = start + 1
+    key[next_pos].neg_()
+    value[next_pos].neg_()
+    fp8_store_tokens(key[next_pos:next_pos + 1], value[next_pos:next_pos + 1], payload,
+                     slots[row, next_pos:next_pos + 1], rows=rows[:1], lengths=lengths[1:2])
+    check_attention(lengths[1:2], [next_pos + 1])
 
 
 def _reference_page(x, format, bits, *, key, codebook):
