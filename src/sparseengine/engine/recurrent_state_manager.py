@@ -14,6 +14,10 @@ from sparseengine.kernels.triton.qwen3_5.gdn_verify_commit import (
     commit_gdn_conv_window,
     reconstruct_gdn_ssm_from_tuples,
 )
+from sparseengine.operators.gated_delta_rule import (
+    GDN_PREFILL_CHECKPOINT_ALIGNMENT,
+    GatedDeltaRulePrefillCheckpoints,
+)
 from sparseengine.platforms import device_runtime
 
 
@@ -22,6 +26,13 @@ class RecurrentPrefixPayload:
     token_count: int
     layer_states: dict[int, dict[str, torch.Tensor]] = field(default_factory=dict)
     pool_slot: int | None = None
+
+
+@dataclass(frozen=True)
+class PrefillCheckpointBatch:
+    cu_starts: torch.Tensor
+    conv_indices: torch.Tensor
+    rows_by_boundary: dict[tuple[int, int], int]
 
 
 @dataclass(frozen=True)
@@ -157,6 +168,25 @@ class RecurrentStateManager(VerifyParticipant):
             allocator_peak_after = int(
                 platform.get_allocator_stats(self.device).peak_allocated_bytes
             )
+        self.prefill_checkpoint_interval = 0
+        self.prefill_checkpoint_buffers: dict[str, torch.Tensor] = {}
+        self.prefill_checkpoints: PrefillCheckpointBatch | None = None
+        block_size = int(getattr(config, "prefix_cache_block_size", 0) or 0)
+        conv_spec = state_spec.tensor_specs[0]
+        if (
+            getattr(config, "resolved_prefix_cache_mode", "disabled") == "radix"
+            and state_spec.state_names == ("conv_state", "recurrent_state")
+            and block_size >= GDN_PREFILL_CHECKPOINT_ALIGNMENT
+            and block_size % GDN_PREFILL_CHECKPOINT_ALIGNMENT == 0
+            and conv_spec.shape[-1] <= block_size
+            and min(config.engine_prefill_chunk_size, config.max_num_batched_tokens) > block_size
+        ):
+            self.prefill_checkpoint_interval = block_size
+            checkpoint_capacity = config.max_num_batched_tokens // block_size
+            self.prefill_checkpoint_buffers = {
+                name: slab.new_empty((slab.size(0), checkpoint_capacity, *slab.shape[2:]))
+                for name, slab in self.all_layer_buffers.items()
+            }
         self.decode_state_indices: dict[int, torch.Tensor] = {}
         self.pending_prefix_payloads: dict[
             int, tuple[RecurrentPrefixPayload, dict[int, object]]
@@ -343,7 +373,7 @@ class RecurrentStateManager(VerifyParticipant):
         payload.pool_slot = slot
         payload.layer_states = states
 
-    def allocate_verify_snapshot(self, token_count):
+    def allocate_prefix_snapshot(self, token_count: int) -> RecurrentPrefixPayload:
         if self.prefix_snapshot_pool is not None:
             slot, states = self._acquire_prefix_snapshot_slot()
             return RecurrentPrefixPayload(token_count=int(token_count), layer_states=states, pool_slot=slot)
@@ -473,6 +503,75 @@ class RecurrentStateManager(VerifyParticipant):
         for seq in seqs:
             self._allocate_row(int(seq.seq_id))
 
+    def prepare_prefill_checkpoints(self, seqs: list[Sequence]) -> None:
+        self.prefill_checkpoints = None
+        interval = self.prefill_checkpoint_interval
+        cu_starts = [0]
+        packed_start = 0
+        rows_by_boundary = {}
+        window = self.prefill_checkpoint_buffers["conv_state"].size(-1)
+        conv_indices = []
+        for seq in seqs:
+            start = int(seq.num_prefilled_tokens)
+            size = int(seq.current_chunk_size or 0)
+            if start % interval and size > interval - start % interval:
+                raise RuntimeError("GDN prefill with checkpoints must start on a prefix block boundary.")
+            # Both providers emit each complete interval, including one at the
+            # end of an aligned chunk. Radix uses the live row for that endpoint.
+            for offset in range(interval, size + 1, interval):
+                if offset < size:
+                    rows_by_boundary[int(seq.seq_id), start + offset] = len(conv_indices)
+                end = packed_start + offset
+                conv_indices.append(list(range(end - window, end)))
+            cu_starts.append(len(conv_indices))
+            packed_start += size
+        if rows_by_boundary:
+            if len(conv_indices) > self.prefill_checkpoint_buffers["conv_state"].size(1):
+                raise RuntimeError("GDN prefill checkpoint count exceeds the configured token budget.")
+            self.prefill_checkpoints = PrefillCheckpointBatch(
+                cu_starts=torch.tensor(cu_starts, dtype=torch.int64, device="cpu").to(self.device, non_blocking=True),
+                conv_indices=torch.tensor(conv_indices, dtype=torch.int64, device="cpu").to(self.device, non_blocking=True),
+                rows_by_boundary=rows_by_boundary,
+            )
+
+    def prefill_layer_checkpoints(
+        self, layer_idx: int, projected_qkv: torch.Tensor,
+    ) -> GatedDeltaRulePrefillCheckpoints | None:
+        batch = self.prefill_checkpoints
+        if batch is None:
+            return None
+        local = self.layer_idx_to_local[layer_idx]
+        count = batch.conv_indices.size(0)
+        buffers = self.prefill_checkpoint_buffers
+        buffers["conv_state"][local, :count].copy_(projected_qkv[batch.conv_indices].transpose(-1, -2))
+        return GatedDeltaRulePrefillCheckpoints(
+            states=buffers["recurrent_state"][local, :count],
+            cu_starts=batch.cu_starts,
+            interval=self.prefill_checkpoint_interval,
+        )
+
+    def build_prefill_recurrent_payload(self, seq: Sequence, token_count: int) -> RecurrentPrefixPayload:
+        if token_count == int(seq.num_prefilled_tokens) + int(seq.current_chunk_size):
+            return self.build_prefix_recurrent_payload(seq, token_count)
+        batch = self.prefill_checkpoints
+        row = None if batch is None else batch.rows_by_boundary.get((int(seq.seq_id), token_count))
+        if row is None:
+            raise RuntimeError(f"Missing GDN prefill checkpoint for seq_id={seq.seq_id} at token {token_count}.")
+        payload = self.allocate_prefix_snapshot(token_count)
+        try:
+            if payload.pool_slot is not None:
+                for name, pool in self.prefix_snapshot_pool.items():
+                    pool[payload.pool_slot].copy_(self.prefill_checkpoint_buffers[name][:, row])
+            else:
+                for layer_idx, states in payload.layer_states.items():
+                    local = self.layer_idx_to_local[layer_idx]
+                    for name, state in states.items():
+                        state.copy_(self.prefill_checkpoint_buffers[name][local, row])
+        except BaseException:
+            self.free_prefix_recurrent_payload(payload)
+            raise
+        return payload
+
     def prepare_decode_static(
         self,
         seqs: list[Sequence],
@@ -523,6 +622,7 @@ class RecurrentStateManager(VerifyParticipant):
                 "Recurrent prefix snapshot slots leaked across warmup reset: "
                 f"allocated={len(self._allocated_prefix_snapshot_slots)}."
             )
+        self.prefill_checkpoints = None
         self.pending_prefix_payloads.clear()
         self.seq_id_to_row.clear()
         self.row_to_seq_id = [None] * self.row_capacity

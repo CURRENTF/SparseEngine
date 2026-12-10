@@ -28,6 +28,18 @@ from sparseengine.platforms.interface import DeviceCaps, PlatformEnum
 from sparseengine.utils.log import logger
 
 
+GDN_PREFILL_CHECKPOINT_ALIGNMENT = 64
+
+
+@dataclass(frozen=True)
+class GatedDeltaRulePrefillCheckpoints:
+    """Packed K-major recurrent checkpoints for a variable-length prefill."""
+
+    states: torch.Tensor
+    cu_starts: torch.Tensor
+    interval: int
+
+
 @dataclass(frozen=True)
 class GatedDeltaRuleOpSpec:
     num_key_heads: int
@@ -148,6 +160,7 @@ class GatedDeltaRuleProvider:
         beta: torch.Tensor,
         initial_state: torch.Tensor,
         cu_seqlens: torch.Tensor,
+        checkpoints: GatedDeltaRulePrefillCheckpoints | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError
 
@@ -295,6 +308,7 @@ class FlashInferGatedDeltaRuleProvider(GatedDeltaRuleProvider):
         beta: torch.Tensor,
         initial_state: torch.Tensor,
         cu_seqlens: torch.Tensor,
+        checkpoints: GatedDeltaRulePrefillCheckpoints | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         del spec
         # Q/K are column views of the packed Conv1D output. The repo L2-norm
@@ -309,6 +323,17 @@ class FlashInferGatedDeltaRuleProvider(GatedDeltaRuleProvider):
         flashinfer_initial_state = (
             initial_state.to(torch.float32).transpose(-1, -2).contiguous()
         )
+        checkpoint_args = {}
+        if checkpoints is not None:
+            states = checkpoints.states
+            flashinfer_checkpoints = states.new_empty(
+                (*states.shape[:-2], states.size(-1), states.size(-2)), dtype=torch.float32,
+            )
+            checkpoint_args = {
+                "state_checkpoints": flashinfer_checkpoints,
+                "checkpoint_cu_starts": checkpoints.cu_starts,
+                "checkpoint_every_n_tokens": checkpoints.interval,
+            }
         output, final_state = flashinfer_chunk_gated_delta_rule(
             normalized_q,
             normalized_k,
@@ -317,7 +342,10 @@ class FlashInferGatedDeltaRuleProvider(GatedDeltaRuleProvider):
             beta.squeeze(0).to(torch.float32).contiguous(),
             flashinfer_initial_state,
             cu_seqlens,
+            **checkpoint_args,
         )
+        if checkpoints is not None:
+            checkpoints.states.copy_(flashinfer_checkpoints.transpose(-1, -2))
         repo_final_state = final_state.transpose(-1, -2).contiguous()
         return output.unsqueeze(0), repo_final_state
 
@@ -377,6 +405,7 @@ class TritonGatedDeltaRuleProvider(GatedDeltaRuleProvider):
         beta: torch.Tensor,
         initial_state: torch.Tensor,
         cu_seqlens: torch.Tensor,
+        checkpoints: GatedDeltaRulePrefillCheckpoints | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         repeats = spec.num_value_heads // spec.num_key_heads
         if repeats > 1:
@@ -393,6 +422,9 @@ class TritonGatedDeltaRuleProvider(GatedDeltaRuleProvider):
             cu_seqlens=cu_seqlens,
             head_first=False,
             use_qk_l2norm_in_kernel=True,
+            checkpoint_states=checkpoints.states if checkpoints is not None else None,
+            checkpoint_cu_starts=checkpoints.cu_starts if checkpoints is not None else None,
+            checkpoint_interval=checkpoints.interval if checkpoints is not None else 0,
         )
 
 

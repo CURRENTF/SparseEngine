@@ -22,6 +22,9 @@ _GDN_PREFILL_REQUIRED_ARGUMENTS = (
     "cu_seqlens",
     "use_qk_l2norm_in_kernel",
     "use_cp",
+    "state_checkpoints",
+    "checkpoint_cu_starts",
+    "checkpoint_every_n_tokens",
 )
 
 
@@ -105,9 +108,21 @@ def flashinfer_chunk_gated_delta_rule(
     cu_seqlens: torch.Tensor,
     *,
     use_cp: Literal["auto"] | bool = "auto",
+    state_checkpoints: torch.Tensor | None = None,
+    checkpoint_cu_starts: torch.Tensor | None = None,
+    checkpoint_every_n_tokens: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     compute_capability = torch.cuda.get_device_capability(q.device)
     function, _ = _gdn_prefill_op(compute_capability)
+    checkpoint_args = {}
+    if state_checkpoints is not None:
+        # Checkpoint output is unsupported by the CP dispatcher in 0.6.18.
+        use_cp = False
+        checkpoint_args = {
+            "state_checkpoints": state_checkpoints,
+            "checkpoint_cu_starts": checkpoint_cu_starts,
+            "checkpoint_every_n_tokens": checkpoint_every_n_tokens,
+        }
     result = function(
         q=q,
         k=k,
@@ -122,6 +137,7 @@ def flashinfer_chunk_gated_delta_rule(
         cu_seqlens=cu_seqlens.to(dtype=torch.int64).contiguous(),
         use_qk_l2norm_in_kernel=False,
         use_cp=use_cp,
+        **checkpoint_args,
     )
     if not isinstance(result, tuple) or len(result) != 2:
         raise RuntimeError(

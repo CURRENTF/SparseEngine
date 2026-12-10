@@ -227,9 +227,10 @@ class RuntimeState:
         remaining = int(seq.num_prompt_tokens) - start
         if remaining <= 0:
             return 0
-        to_boundary = block_size - (start % block_size)
-        if to_boundary == 0:
-            to_boundary = block_size
+        offset = start % block_size
+        if offset == 0 and getattr(self.recurrent_state_manager, "prefill_checkpoint_interval", 0):
+            return remaining
+        to_boundary = block_size - offset
         return int(min(remaining, to_boundary))
 
     def _evict_mixed_prefix_for_step(self, seqs: list[Sequence], is_prefill: bool, width: int = 1) -> None:
@@ -381,7 +382,7 @@ class RuntimeState:
         def allocate_snapshot(seq, block_end):
             if seq.seq_id in snapshots:
                 raise RuntimeError("Mixed verify crossed more than one recurrent snapshot boundary.")
-            payload = recurrent.allocate_verify_snapshot(block_end)
+            payload = recurrent.allocate_prefix_snapshot(block_end)
             snapshots[seq.seq_id] = payload
             return payload
 
@@ -420,7 +421,10 @@ class RuntimeState:
         self._evict_mixed_prefix_for_step(seqs, is_prefill)
         result = self.cache_manager.prepare_step(seqs, is_prefill)
         if self.recurrent_state_manager is not None:
-            self.recurrent_state_manager.prepare_step(seqs, is_prefill)
+            recurrent = self.recurrent_state_manager
+            recurrent.prepare_step(seqs, is_prefill)
+            if is_prefill and self.prefix_cache_coordinator is not None and recurrent.prefill_checkpoint_interval:
+                recurrent.prepare_prefill_checkpoints(seqs)
         return result
 
     def init_decode_graph_state(
@@ -489,6 +493,8 @@ class RuntimeState:
                 self.prefix_cache_coordinator.commit_pending_blocks(seqs)
             finally:
                 self.prefix_cache_coordinator.finish_step()
+                if is_prefill and self.recurrent_state_manager is not None:
+                    self.recurrent_state_manager.prefill_checkpoints = None
 
     def free_seq(self, seq_id: int) -> None:
         self._free_seq_payload(seq_id)

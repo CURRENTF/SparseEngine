@@ -1682,6 +1682,23 @@ def test_mixed_runtime_caps_prefill_chunks_at_recurrent_snapshot_boundary():
     assert runtime_state.prefill_step_free_slots_for(seq) == 904
 
 
+def test_mixed_prefill_can_schedule_a_large_chunk_after_an_aligned_prefix():
+    runtime = RuntimeState(
+        config=None,
+        cache_manager=SimpleNamespace(prefill_step_free_slots_for=lambda seq: 32768),
+        recurrent_state_manager=SimpleNamespace(prefill_checkpoint_interval=4096),
+        prefix_cache_coordinator=_BoundaryCoordinator(),
+    )
+    seq = SimpleNamespace(num_prompt_tokens=20480, num_prefilled_tokens=0, prefix_cache_hit_len=4096)
+
+    assert runtime.prefill_step_free_slots_for(seq) == 16384
+
+    seq.num_prefilled_tokens = 4608
+    assert runtime.prefill_step_free_slots_for(seq) == 3584
+    seq.num_prefilled_tokens = 8192
+    assert runtime.prefill_step_free_slots_for(seq) == 12288
+
+
 def test_mixed_admission_counts_inflight_d2h_before_pressure_prompt():
     prefix_cache = RadixPrefixIndex(block_size=4, fingerprint=b"mixed-reclaimable")
     block_id = prefix_cache.stable_block_id([1, 2, 3, 4], None)
@@ -2117,6 +2134,7 @@ def test_mixed_prefix_rejects_prefill_chunk_crossing_recurrent_snapshot_boundary
     coordinator.prefix_cache = object()
     coordinator.prefix_cache_block_size = 4096
     coordinator.capacity_limited_seq_ids = set()
+    coordinator.recurrent_state_manager = SimpleNamespace(prefill_checkpoints=None)
     seq = SimpleNamespace(
         seq_id=11,
         num_prefilled_tokens=0,
@@ -2560,6 +2578,81 @@ def test_mixed_prefix_enforces_capacity_before_recurrent_snapshot_clone():
     assert coordinator.skipped_capacity_blocks == 1
 
 
+def test_mixed_prefix_capacity_preserves_the_first_block_of_a_large_chunk():
+    coordinator, clone_calls = _make_pending_capacity_coordinator(max_recurrent_bytes=6)
+    seq = SimpleNamespace(seq_id=1)
+
+    coordinator._record_tokens(seq, list(range(12)))
+    coordinator.commit_pending_blocks([seq])
+
+    assert clone_calls == [(1, 4)]
+    assert [block.token_ids for block in coordinator.prefix_cache.blocks.values()] == [(0, 1, 2, 3)]
+    assert coordinator.skipped_capacity_blocks == 1
+
+
+def test_mixed_prefill_publishes_and_restores_each_boundary_in_a_packed_batch():
+    config = SimpleNamespace(
+        max_num_seqs_in_gpu=3,
+        max_num_batched_tokens=384,
+        engine_prefill_chunk_size=256,
+        resolved_prefix_cache_mode="radix",
+        prefix_cache_block_size=64,
+        runtime_layout=SimpleNamespace(
+            linear_attention_layer_indices=(0,),
+            is_linear_attention=lambda idx: idx == 0,
+        ),
+    )
+    spec = RecurrentStateSpec("gdn", (
+        RecurrentTensorSpec("conv_state", (4, 3), torch.float32),
+        RecurrentTensorSpec("recurrent_state", (1, 2, 2), torch.float32),
+    ))
+    manager = RecurrentStateManager(
+        config, _single_process_parallel_context(), device=torch.device("cpu"), state_spec=spec,
+    )
+    manager.init_prefix_snapshot_pool(capacity_blocks=3)
+    coordinator, _ = _make_pending_capacity_coordinator(max_recurrent_bytes=3 * manager.bytes_per_row)
+    coordinator.prefix_cache_block_size = 64
+    coordinator.prefix_cache = RadixPrefixIndex(block_size=64, fingerprint=b"packed-checkpoints")
+    coordinator.recurrent_state_manager = manager
+    seqs = [
+        SimpleNamespace(seq_id=1, num_prefilled_tokens=64, current_chunk_size=137),
+        SimpleNamespace(seq_id=2, num_prefilled_tokens=0, current_chunk_size=192, token_ids=list(range(192))),
+        SimpleNamespace(seq_id=3, num_prefilled_tokens=61, current_chunk_size=3),
+    ]
+    manager.prepare_step(seqs, is_prefill=True)
+    manager.prepare_prefill_checkpoints(seqs)
+    projected_qkv = torch.arange(332 * 4, dtype=torch.float32).reshape(332, 4)
+    checkpoints = manager.prefill_layer_checkpoints(0, projected_qkv)
+    assert checkpoints.cu_starts.tolist() == [0, 2, 5, 5]
+    checkpoints.states.copy_(torch.arange(5, dtype=torch.float32).view(-1, 1, 1, 1).expand_as(checkpoints.states))
+    resumed_snapshot = manager.build_prefill_recurrent_payload(seqs[0], 192)
+    resumed_state = resumed_snapshot.layer_states[0]
+    torch.testing.assert_close(resumed_state["conv_state"], projected_qkv[125:128].T)
+    torch.testing.assert_close(resumed_state["recurrent_state"], torch.ones(1, 2, 2))
+    manager.free_prefix_recurrent_payload(resumed_snapshot)
+
+    final_conv = projected_qkv[326:329].T
+    final_recurrent = torch.full((1, 2, 2), 100.0)
+    manager.set_layer_state(2, 0, {"conv_state": final_conv, "recurrent_state": final_recurrent})
+
+    coordinator.record_step_tokens([seqs[1]], is_prefill=True)
+    coordinator.commit_pending_blocks([seqs[1]])
+
+    blocks = list(coordinator.prefix_cache.blocks.values())
+    assert len(blocks) == 3
+    for index, block in enumerate(blocks):
+        start, end = index * 64, (index + 1) * 64
+        assert block.token_ids == tuple(range(start, end))
+        assert block.payload.kv_payload == (2, start, end)
+        assert block.parent_block_id == (None if index == 0 else blocks[index - 1].stable_block_id)
+        manager.attach_prefix_recurrent_payload(seqs[2], block.payload.recurrent_payload)
+        restored = manager.get_layer_state(3, 0)
+        packed_end = 137 + end
+        torch.testing.assert_close(restored["conv_state"], projected_qkv[packed_end - 3:packed_end].T)
+        expected_recurrent = torch.full_like(final_recurrent, index + 2) if end < 192 else final_recurrent
+        torch.testing.assert_close(restored["recurrent_state"], expected_recurrent)
+
+
 def test_mixed_prefix_pending_snapshots_count_and_duplicate_does_not_clone():
     coordinator, clone_calls = _make_pending_capacity_coordinator(max_recurrent_bytes=12)
     seq1 = SimpleNamespace(seq_id=1, prefix_cache_hit_block_count=0, prefix_cache_hit_last_block_id=None)
@@ -2940,7 +3033,7 @@ def test_recurrent_prefix_snapshot_pool_reuses_fixed_storage_and_fails_fast():
     manager.set_layer_state(seq_a.seq_id, 2, {"conv_state": conv_2, "recurrent_state": rec_2})
 
     snap_a = manager.build_prefix_recurrent_payload(seq_a, token_count=4)
-    snap_v = manager.allocate_verify_snapshot(token_count=8)
+    snap_v = manager.allocate_prefix_snapshot(token_count=8)
     assert snap_a.pool_slot is not None and snap_v.pool_slot is not None
     assert snap_a.pool_slot != snap_v.pool_slot
 
@@ -2956,7 +3049,7 @@ def test_recurrent_prefix_snapshot_pool_reuses_fixed_storage_and_fails_fast():
     with pytest.raises(RuntimeError, match="exhausted"):
         manager.build_prefix_recurrent_payload(seq_a, token_count=4)
     with pytest.raises(RuntimeError, match="exhausted"):
-        manager.allocate_verify_snapshot(token_count=12)
+        manager.allocate_prefix_snapshot(token_count=12)
 
     # Pooled attach copies exact state into another sequence row.
     manager.attach_prefix_recurrent_payload(seq_b, snap_a)

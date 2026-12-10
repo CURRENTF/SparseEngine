@@ -731,6 +731,9 @@ class Qwen35LinearAttention(nn.Module):
             b=b,
             dt_bias=self.dt_bias,
         )
+        checkpoints = recurrent_state_manager.prefill_layer_checkpoints(
+            int(context.now_layer_idx), mixed_qkv,
+        )
         mixed_qkv = self.gated_delta_rule_op.run_prefill_conv(
             mixed_qkv=mixed_qkv,
             weight=self.conv1d.weight,
@@ -753,6 +756,7 @@ class Qwen35LinearAttention(nn.Module):
             beta=beta.unsqueeze(0),
             initial_state=recurrent_states,
             cu_seqlens=context.cu_seqlens_q,
+            checkpoints=checkpoints,
         )
         self._store_batch_states(context, recurrent_state_manager, conv_states, last_recurrent_state)
         return core_attn_out, z

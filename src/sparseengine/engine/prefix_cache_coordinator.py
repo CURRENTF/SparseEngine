@@ -332,16 +332,24 @@ class PrefixCacheCoordinator(RadixPrefixRuntime):
                 start = int(seq.num_prefilled_tokens)
                 end = start + chunk_size
                 boundary = start + (self.prefix_cache_block_size - (start % self.prefix_cache_block_size))
-                if end > boundary:
-                    raise RuntimeError(
-                        "Mixed prefix prefill chunks must not cross recurrent snapshot boundaries: "
-                        f"seq_id={seq.seq_id} start={start} end={end} block_size={self.prefix_cache_block_size}. "
-                        "Schedule the prefill suffix up to the next prefix block boundary first."
-                    )
                 token_ids = seq.token_ids
                 if len(token_ids) > chunk_size:
                     token_ids = token_ids[start:end]
-                self._record_tokens(seq, [int(token_id) for token_id in token_ids])
+                tokens = [int(token_id) for token_id in token_ids]
+                if end <= boundary:
+                    self._record_tokens(seq, tokens)
+                    continue
+
+                recurrent = self.recurrent_state_manager
+                if getattr(recurrent, "prefill_checkpoints", None) is None:
+                    raise RuntimeError(
+                        "Mixed prefix prefill chunks must not cross recurrent snapshot boundaries "
+                        f"without checkpoints: seq_id={seq.seq_id} start={start} end={end}."
+                    )
+
+                self._record_tokens(
+                    seq, tokens, snapshot_factory=recurrent.build_prefill_recurrent_payload,
+                )
             else:
                 self._record_tokens(seq, [seq.decode_input_token])
 
@@ -387,7 +395,7 @@ class PrefixCacheCoordinator(RadixPrefixRuntime):
             if not self._reserve_pending_block(stable_block_id, recurrent_bytes):
                 self.capacity_limited_seq_ids.add(int(seq.seq_id))
                 self.skipped_capacity_blocks += 1
-                continue
+                break
             recurrent_payload = None
             try:
                 kv_payload = self.cache_manager.build_prefix_kv_payload(

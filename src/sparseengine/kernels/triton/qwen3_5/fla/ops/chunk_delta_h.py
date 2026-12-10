@@ -43,6 +43,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     ht,
     cu_seqlens,
     chunk_offsets,
+    checkpoint_states,
+    checkpoint_cu_starts,
     T,
     H: tl.constexpr,
     Hg: tl.constexpr,
@@ -50,6 +52,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     V: tl.constexpr,
     BT: tl.constexpr,
     BV: tl.constexpr,
+    CHECKPOINT_INTERVAL: tl.constexpr,
     USE_G: tl.constexpr,
     USE_GK: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
@@ -211,6 +214,23 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_k = tl.make_block_ptr(k, (K, T), (1, stride_k), (192, i_t * BT), (64, BT), (0, 1))
             b_k = tl.load(p_k, boundary_check=(0, 1))
             b_h4 += tl.dot(b_k, b_v)
+
+        if CHECKPOINT_INTERVAL > 0:
+            tokens = (i_t + 1) * BT
+            if tokens % CHECKPOINT_INTERVAL == 0 and tokens <= T:
+                checkpoint = tl.load(checkpoint_cu_starts + i_n) + tokens // CHECKPOINT_INTERVAL - 1
+                state = checkpoint_states + (checkpoint * H + i_h) * K * V
+                p_state = tl.make_block_ptr(state, (K, V), (V, 1), (0, i_v * BV), (64, BV), (1, 0))
+                tl.store(p_state, b_h1.to(p_state.dtype.element_ty), boundary_check=(0, 1))
+                if K > 64:
+                    p_state = tl.advance(p_state, (64, 0))
+                    tl.store(p_state, b_h2.to(p_state.dtype.element_ty), boundary_check=(0, 1))
+                if K > 128:
+                    p_state = tl.advance(p_state, (64, 0))
+                    tl.store(p_state, b_h3.to(p_state.dtype.element_ty), boundary_check=(0, 1))
+                if K > 192:
+                    p_state = tl.advance(p_state, (64, 0))
+                    tl.store(p_state, b_h4.to(p_state.dtype.element_ty), boundary_check=(0, 1))
     # epilogue
     if STORE_FINAL_STATE:
         p_ht = tl.make_block_ptr(ht, (K, V), (V, 1), (0, i_v * BV), (64, BV), (1, 0))
@@ -264,6 +284,9 @@ def chunk_gated_delta_rule_fwd_h(
     chunk_size: int = 64,  # SY: remove this argument and force chunk size 64?
     save_new_value: bool = True,
     cu_seqlens: torch.LongTensor | None = None,
+    checkpoint_states: torch.Tensor | None = None,
+    checkpoint_cu_starts: torch.Tensor | None = None,
+    checkpoint_interval: int = 0,
     run_config=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # This kernel is slightly different from fla to support Q/K with different head numbers.
@@ -311,6 +334,8 @@ def chunk_gated_delta_rule_fwd_h(
         ht=final_state,
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
+        checkpoint_states=checkpoint_states,
+        checkpoint_cu_starts=checkpoint_cu_starts,
         T=T,
         H=H,
         Hg=Hg,
@@ -318,6 +343,7 @@ def chunk_gated_delta_rule_fwd_h(
         V=V,
         BT=BT,
         BV=BV,
+        CHECKPOINT_INTERVAL=checkpoint_interval,
         num_warps=num_warps,
         num_stages=num_stages,
     )

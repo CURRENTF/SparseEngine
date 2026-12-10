@@ -30,6 +30,9 @@ def chunk_gated_delta_rule_fwd(
     initial_state: torch.Tensor,
     output_final_state: bool,
     cu_seqlens: torch.LongTensor | None = None,
+    checkpoint_states: torch.Tensor | None = None,
+    checkpoint_cu_starts: torch.Tensor | None = None,
+    checkpoint_interval: int = 0,
 ):
     g = chunk_local_cumsum(g, chunk_size=64, cu_seqlens=cu_seqlens)
     # obtain WY representation. u is actually the new v.
@@ -52,6 +55,9 @@ def chunk_gated_delta_rule_fwd(
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
         chunk_size=64,
+        checkpoint_states=checkpoint_states,
+        checkpoint_cu_starts=checkpoint_cu_starts,
+        checkpoint_interval=checkpoint_interval,
     )
     o = chunk_fwd_o(
         q=q,
@@ -85,6 +91,9 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         output_final_state: bool,
         cu_seqlens: torch.LongTensor | None = None,
         use_qk_l2norm_in_kernel: bool = False,
+        checkpoint_states: torch.Tensor | None = None,
+        checkpoint_cu_starts: torch.Tensor | None = None,
+        checkpoint_interval: int = 0,
     ):
         if use_qk_l2norm_in_kernel:
             q = l2norm_fwd(q)
@@ -100,6 +109,9 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             initial_state=initial_state,
             output_final_state=output_final_state,
             cu_seqlens=cu_seqlens,
+            checkpoint_states=checkpoint_states,
+            checkpoint_cu_starts=checkpoint_cu_starts,
+            checkpoint_interval=checkpoint_interval,
         )
         ctx.scale = scale
         ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
@@ -119,6 +131,9 @@ def chunk_gated_delta_rule(
     cu_seqlens: torch.LongTensor | None = None,
     head_first: bool = False,
     use_qk_l2norm_in_kernel: bool = False,
+    checkpoint_states: torch.Tensor | None = None,
+    checkpoint_cu_starts: torch.Tensor | None = None,
+    checkpoint_interval: int = 0,
 ):
     r"""
     Args:
@@ -218,6 +233,9 @@ def chunk_gated_delta_rule(
         output_final_state,
         cu_seqlens,
         use_qk_l2norm_in_kernel,
+        checkpoint_states,
+        checkpoint_cu_starts,
+        checkpoint_interval,
     )
     if head_first:
         o = rearrange(o, "b t h ... -> b h t ...")

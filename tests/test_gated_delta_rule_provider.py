@@ -20,6 +20,7 @@ from sparseengine.operators.gated_delta_rule import (
     GATED_DELTA_RULE_REGISTRY,
     FlashInferGatedDeltaRuleProvider,
     GatedDeltaRuleOpSpec,
+    GatedDeltaRulePrefillCheckpoints,
     PreparedGatedDeltaRuleOp,
     TritonGatedDeltaRuleProvider,
 )
@@ -265,6 +266,39 @@ def test_flashinfer_adapter_normalizes_sequence_offsets(dtype, strided):
     assert kernel.call_args.kwargs["use_cp"] == "auto"
 
 
+def test_flashinfer_checkpoint_adapter_stores_k_major_states():
+    q = torch.empty(1, 131, 2, 128, dtype=torch.bfloat16)
+    v = torch.empty(1, 131, 4, 128, dtype=torch.bfloat16)
+    initial_state = torch.zeros(1, 4, 128, 128)
+    upstream_states = torch.arange(2 * 4 * 128 * 128, dtype=torch.float32).reshape(2, 4, 128, 128)
+    states = torch.empty_like(upstream_states, dtype=torch.bfloat16)
+    starts = torch.tensor([0, 2], dtype=torch.int64)
+
+    def run_upstream(**kwargs):
+        kwargs["state_checkpoints"].copy_(upstream_states)
+        return v.squeeze(0), initial_state
+
+    kernel = Mock(side_effect=run_upstream)
+    with (
+        patch("sparseengine.operators.gated_delta_rule.l2norm_fwd", side_effect=lambda x: x),
+        patch("sparseengine.kernels.external.flashinfer.gdn._gdn_prefill_op",
+              return_value=(kernel, "available")),
+        patch("sparseengine.kernels.external.flashinfer.gdn.torch.cuda.get_device_capability",
+              return_value=(9, 0)),
+    ):
+        FlashInferGatedDeltaRuleProvider().run_prefill(
+            _spec(recurrent_state_dtype=torch.bfloat16),
+            q=q, k=q, v=v, g=torch.zeros(1, 131, 4), beta=torch.ones(1, 131, 4),
+            initial_state=initial_state, cu_seqlens=torch.tensor([0, 131]),
+            checkpoints=GatedDeltaRulePrefillCheckpoints(states, starts, 64),
+        )
+
+    assert kernel.call_args.kwargs["checkpoint_cu_starts"] is starts
+    assert kernel.call_args.kwargs["checkpoint_every_n_tokens"] == 64
+    assert kernel.call_args.kwargs["use_cp"] is False
+    torch.testing.assert_close(states, upstream_states.transpose(-1, -2).bfloat16())
+
+
 def test_flashinfer_prefill_adapter_rejects_non_fp32_final_state():
     q = torch.randn(1, 2, 128, dtype=torch.bfloat16)
     v = torch.randn(1, 4, 128, dtype=torch.bfloat16)
@@ -396,6 +430,60 @@ def test_flashinfer_prefill_matches_independent_triton_provider(use_cp, token_co
     torch.testing.assert_close(
         actual_state.float(), expected_state.float(), rtol=0.02, atol=2e-3
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("provider_cls", [TritonGatedDeltaRuleProvider, FlashInferGatedDeltaRuleProvider])
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_prefill_checkpoints_match_tokenwise_gdn_recurrence(provider_cls, state_dtype):
+    if provider_cls is FlashInferGatedDeltaRuleProvider:
+        capability = torch.cuda.get_device_capability()
+        if capability not in {(9, 0), (10, 0), (10, 3), (12, 0), (12, 1)}:
+            pytest.skip("FlashInfer GDN prefill is unavailable on this device")
+        available, reason = flashinfer_gdn_prefill_support(capability)
+        if not available:
+            pytest.skip(reason)
+
+    torch.manual_seed(23)
+    lengths = (17, 137, 128)
+    tokens = sum(lengths)
+    q = torch.randn(1, tokens, 2, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn(1, tokens, 4, 128, device="cuda", dtype=torch.bfloat16) * 0.2
+    g = -torch.rand(1, tokens, 4, device="cuda") * 0.2 - 0.01
+    beta = torch.rand_like(g) * 0.5
+    initial = (torch.randn(3, 4, 128, 128, device="cuda") * 0.01).to(state_dtype)
+    states = torch.full((4, 4, 128, 128), float("nan"), device="cuda", dtype=state_dtype)
+    inputs = dict(q=q, k=k, v=v, g=g, beta=beta, initial_state=initial,
+                  cu_seqlens=torch.tensor([0, 17, 154, 282], device="cuda", dtype=torch.int32))
+    provider = provider_cls()
+    spec = _spec(recurrent_state_dtype=state_dtype)
+    _, final_state = provider.run_prefill(
+        spec, **inputs, checkpoints=GatedDeltaRulePrefillCheckpoints(
+            states, torch.tensor([0, 0, 2, 4], device="cuda", dtype=torch.int64), 64,
+        ),
+    )
+
+    keys = torch.nn.functional.normalize(k[0].float(), dim=-1).bfloat16().float()
+    keys = keys.repeat_interleave(2, dim=1)
+    expected_checkpoints = []
+    expected_final = []
+    start = 0
+    for seq_idx, length in enumerate(lengths):
+        state = initial[seq_idx].float()
+        for offset in range(length):
+            token = start + offset
+            key = keys[token]
+            decayed = state * g[0, token].exp()[:, None, None]
+            delta = (v[0, token].float() - (key[:, :, None] * decayed).sum(dim=1)) * beta[0, token, :, None]
+            state = decayed + key[:, :, None] * delta[:, None, :]
+            if (offset + 1) % 64 == 0:
+                expected_checkpoints.append(state.to(state_dtype).float())
+        expected_final.append(state)
+        start += length
+
+    torch.testing.assert_close(states.float(), torch.stack(expected_checkpoints), rtol=0.03, atol=8e-4)
+    torch.testing.assert_close(final_state, torch.stack(expected_final), rtol=0.03, atol=8e-4)
 
 
 def test_bound_decode_calls_fused_raw_gating_kernel_without_dispatch():
